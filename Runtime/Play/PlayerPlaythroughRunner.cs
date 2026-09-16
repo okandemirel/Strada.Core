@@ -193,7 +193,17 @@ namespace Strada.Core.Play
             /// </summary>
             public string identitySource = "unverified";
             /// <summary>The index the game reported as active, when it can report one; 0 otherwise.</summary>
-            public int observedIndex;
+            /// <summary>
+            /// The index the game REPORTED as active, or -1 when nothing
+            /// observed it — a game that registers no IActiveSession.
+            ///
+            /// A plain int defaults to zero, and zero is the contract's "no
+            /// session is running": a correct game without the identity
+            /// service reported "identity accepted" and "no session running"
+            /// in one record, which every receiver read as a contradiction
+            /// (Codex 2026-09-13 AI#7). Absence is now its own value.
+            /// </summary>
+            public int observedIndex = -1;
             /// <summary>
             /// What the RUNNER saw of the content, independently of what the
             /// game said it started: the active scene, the names of the root
@@ -227,13 +237,6 @@ namespace Strada.Core.Play
         /// so a judge can tell which content was actually seen.
         /// </summary>
         const int MaxFramesPerSession = 12;
-        /// <summary>
-        /// How long the runner waits for the session it asked for to become
-        /// active. An asynchronous load takes more than one frame, and
-        /// sampling identity once marked the level unverified for ever (Codex
-        /// 2026-09-13 AG#4).
-        /// </summary>
-        const float SessionReadySeconds = 5f;
 
         /// <summary>The session a capture belongs to, and how many it has had.</summary>
         int capturingSession;
@@ -411,7 +414,7 @@ namespace Strada.Core.Play
                             try { observed = active.ActiveSession; }
                             catch (Exception e) { if (record.errors.Count < 20) record.errors.Add("[ActiveSession] " + e.GetType().Name + ": " + e.Message); }
                         }
-                        s.observedIndex = observed;
+                        s.observedIndex = active != null ? observed : -1;
                         // A PRESENT SERVICE REPORTING ZERO means NO session is
                         // running — the contract says so — and reading that as
                         // "cannot tell" verified the session we hoped for (Codex
@@ -435,6 +438,14 @@ namespace Strada.Core.Play
                     if (si == 0) Mirror(s);
                     yield return null;
                     if (!s.startAccepted) { s.outcome = "None"; if (si == 0) Mirror(s); allEnded = false; break; }
+                    // THE SESSION'S OWN ALLOWANCE, from the moment it was
+                    // accepted: waiting for identity and playing share ONE
+                    // budget — the one the document stated. A separate
+                    // five-second identity limit marked a legitimate session
+                    // whose asynchronous load took six seconds permanently
+                    // unverified, inside a deadline it was well within (Codex
+                    // 2026-09-13 AI#4).
+                    var sessionDeadline = Time.realtimeSinceStartup + deadlineSeconds;
                     // WHAT IS ACTUALLY RUNNING, asked after the session is
                     // under way — for a session the framework started too.
                     // Accepting our own request as proof let a driver that
@@ -454,20 +465,29 @@ namespace Strada.Core.Play
                             // asynchronous load reported "no session running"
                             // and the level was permanently unverified even
                             // though it then played and won (Codex 2026-09-13
-                            // AG#4). The requested session is waited for,
-                            // briefly; anything else is believed at once.
-                            var readyDeadline = Time.realtimeSinceStartup + SessionReadySeconds;
+                            // AG#4). The requested session is waited for
+                            // within the session's own allowance; anything
+                            // else is believed at once.
+                            var readyTimedOut = false;
                             while (true)
                             {
                                 try { running = activeNow.ActiveSession; }
                                 catch (Exception e) { if (record.errors.Count < 20) record.errors.Add("[ActiveSession] " + e.GetType().Name + ": " + e.Message); break; }
                                 if (running == s.requestedIndex) break;
                                 if (running != 0) break; // a DIFFERENT session is running: that is the answer
-                                if (Time.realtimeSinceStartup >= readyDeadline) break;
+                                if (Time.realtimeSinceStartup >= sessionDeadline) { readyTimedOut = true; break; }
                                 yield return null;
                             }
+                            // WHY it is unverified: never became active, as
+                            // opposed to a different session running. The two
+                            // were one flag (AI#4).
+                            if (readyTimedOut && record.errors.Count < 20)
+                            {
+                                record.errors.Add("[ActiveSession] session " + s.requestedIndex + " never became active within its "
+                                    + deadlineSeconds.ToString("0.#") + " s allowance");
+                            }
                         }
-                        s.observedIndex = running;
+                        s.observedIndex = activeNow != null ? running : -1;
                         // A PRESENT SERVICE REPORTING ZERO is no session running,
                         // not "cannot tell": accepting it verified a session the
                         // game had not started (Codex 2026-09-12 AA#3). Only a
@@ -483,7 +503,7 @@ namespace Strada.Core.Play
                         if (running > 0) s.index = running;
                     }
 
-                    var playDeadline = Time.realtimeSinceStartup + deadlineSeconds;
+                    var playDeadline = sessionDeadline;
                     var playStarted = Time.realtimeSinceStartup;
                     var last = "";
                     var skipDelta = true;
