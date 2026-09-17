@@ -38,7 +38,12 @@ namespace Strada.Core.ECS.Jobs
             where TJob : struct, IJobComponent<T1>
             where T1 : unmanaged, IComponent
         {
-            ref var set = ref storage.GetSparseSet();
+            // The storage's own pending jobs join the dependency: a job over a storage waits
+            // for every job already scheduled over it, so two systems that touch the same
+            // component chain instead of racing on the same memory (ECS-01). The raw accessor
+            // is used because scheduling must not itself wait for those jobs.
+            dependency = JobHandle.CombineDependencies(dependency, storage.PendingJobs);
+            ref var set = ref storage.GetSparseSetForSchedule();
             if (set.Count == 0) return dependency;
 
             unsafe
@@ -68,8 +73,9 @@ namespace Strada.Core.ECS.Jobs
             where T1 : unmanaged, IComponent
             where T2 : unmanaged, IComponent
         {
-            ref var set1 = ref storage1.GetSparseSet();
-            ref var set2 = ref storage2.GetSparseSet();
+            dependency = JobHandle.CombineDependencies(dependency, storage1.PendingJobs, storage2.PendingJobs);
+            ref var set1 = ref storage1.GetSparseSetForSchedule();
+            ref var set2 = ref storage2.GetSparseSetForSchedule();
             if (set1.Count == 0 || set2.Count == 0) return dependency;
 
             bool iterateFirst = set1.Count <= set2.Count;
@@ -107,9 +113,11 @@ namespace Strada.Core.ECS.Jobs
             where T2 : unmanaged, IComponent
             where T3 : unmanaged, IComponent
         {
-            ref var set1 = ref storage1.GetSparseSet();
-            ref var set2 = ref storage2.GetSparseSet();
-            ref var set3 = ref storage3.GetSparseSet();
+            dependency = JobHandle.CombineDependencies(dependency,
+                JobHandle.CombineDependencies(storage1.PendingJobs, storage2.PendingJobs, storage3.PendingJobs));
+            ref var set1 = ref storage1.GetSparseSetForSchedule();
+            ref var set2 = ref storage2.GetSparseSetForSchedule();
+            ref var set3 = ref storage3.GetSparseSetForSchedule();
             if (set1.Count == 0 || set2.Count == 0 || set3.Count == 0) return dependency;
 
             int minCount = set1.Count;
@@ -156,10 +164,13 @@ namespace Strada.Core.ECS.Jobs
             where T3 : unmanaged, IComponent
             where T4 : unmanaged, IComponent
         {
-            ref var set1 = ref storage1.GetSparseSet();
-            ref var set2 = ref storage2.GetSparseSet();
-            ref var set3 = ref storage3.GetSparseSet();
-            ref var set4 = ref storage4.GetSparseSet();
+            dependency = JobHandle.CombineDependencies(
+                JobHandle.CombineDependencies(dependency, storage1.PendingJobs, storage2.PendingJobs),
+                JobHandle.CombineDependencies(storage3.PendingJobs, storage4.PendingJobs));
+            ref var set1 = ref storage1.GetSparseSetForSchedule();
+            ref var set2 = ref storage2.GetSparseSetForSchedule();
+            ref var set3 = ref storage3.GetSparseSetForSchedule();
+            ref var set4 = ref storage4.GetSparseSetForSchedule();
             if (set1.Count == 0 || set2.Count == 0 || set3.Count == 0 || set4.Count == 0) return dependency;
 
             int minCount = set1.Count;

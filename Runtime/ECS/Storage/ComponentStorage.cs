@@ -86,16 +86,40 @@ namespace Strada.Core.ECS.Storage
     {
         private SparseSet<T> _sparseSet;
         private JobHandle _pendingJobs;
+        // Cheaper than asking the job system whether a default handle is complete on every
+        // Get/Set; set by AddDependency, cleared by CompletePendingJobs.
+        private bool _hasPendingJobs;
 
         public int Count => _sparseSet.Count;
 
         /// <summary>
+        /// The jobs currently holding pointers into this storage, as one handle. A job that
+        /// reads or writes this storage must depend on it, which is what
+        /// <see cref="Jobs.EntityJobs"/> does when it schedules; two systems that each
+        /// scheduled a job over the same component used to run concurrently on the same
+        /// memory (ECS-01).
+        /// </summary>
+        public JobHandle PendingJobs => _pendingJobs;
+
+        /// <summary>
         /// Records a job that holds pointers into this storage, so that a later structural
-        /// change can wait for it. Combined with any handle already registered.
+        /// change or synchronous access can wait for it. Combined with any handle already
+        /// registered.
         /// </summary>
         public void AddDependency(JobHandle handle)
         {
             _pendingJobs = JobHandle.CombineDependencies(_pendingJobs, handle);
+            _hasPendingJobs = true;
+        }
+
+        /// <summary>
+        /// The sparse set without completing pending jobs: for a scheduler that has already
+        /// taken <see cref="PendingJobs"/> as its dependency and must not turn scheduling into
+        /// a synchronous wait. Everything else goes through <see cref="GetSparseSet"/>.
+        /// </summary>
+        internal ref SparseSet<T> GetSparseSetForSchedule()
+        {
+            return ref _sparseSet;
         }
 
         /// <summary>
@@ -105,8 +129,11 @@ namespace Strada.Core.ECS.Storage
         public long AllocatedBytes => _sparseSet.AllocatedBytes;
 
         /// <inheritdoc/>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CompletePendingJobs()
         {
+            if (!_hasPendingJobs) return;
+            _hasPendingJobs = false;
             _pendingJobs.Complete();
             _pendingJobs = default;
         }
@@ -133,37 +160,58 @@ namespace Strada.Core.ECS.Storage
             return _sparseSet.Contains(entityIndex);
         }
 
+        // Synchronous access is the boundary between the main thread and the jobs that hold
+        // pointers into this storage: a Get that ran while a job was still writing returned
+        // whatever the race left, and a Set could be overwritten by the job a moment later.
+        // Each of these completes the pending jobs first (a no-op when there are none).
+
         public T Get(int entityIndex)
         {
+            CompletePendingJobs();
             return _sparseSet.Get(entityIndex);
         }
 
         public ref T GetRef(int entityIndex)
         {
+            CompletePendingJobs();
             return ref _sparseSet.GetRef(entityIndex);
         }
 
         public bool TryGet(int entityIndex, out T component)
         {
+            CompletePendingJobs();
             return _sparseSet.TryGet(entityIndex, out component);
         }
 
         public void Set(int entityIndex, T component)
         {
+            CompletePendingJobs();
             _sparseSet.Set(entityIndex, component);
         }
 
+        /// <summary>
+        /// The sparse set for main-thread iteration (queries). Completes pending jobs first;
+        /// a scheduler uses <see cref="GetSparseSetForSchedule"/> instead.
+        /// </summary>
         public ref SparseSet<T> GetSparseSet()
         {
+            CompletePendingJobs();
             return ref _sparseSet;
         }
 
         /// <inheritdoc/>
-        object IBoxedComponentAccess.GetBoxed(int entityIndex) => _sparseSet.Get(entityIndex);
+        object IBoxedComponentAccess.GetBoxed(int entityIndex)
+        {
+            CompletePendingJobs();
+            return _sparseSet.Get(entityIndex);
+        }
 
         /// <inheritdoc/>
-        void IBoxedComponentAccess.SetBoxed(int entityIndex, object value) =>
+        void IBoxedComponentAccess.SetBoxed(int entityIndex, object value)
+        {
+            CompletePendingJobs();
             _sparseSet.Set(entityIndex, (T)value);
+        }
 
         /// <inheritdoc/>
         bool IBoxedComponentAccess.AcceptsBoxed(object value) => value is T;
