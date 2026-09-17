@@ -23,12 +23,24 @@ namespace Strada.Core.DI
         private volatile bool _disposed;
         private readonly object _disposeLock = new object();
 
-        // [TrackTransientDisposal] transients created through this scope. Allocated on first use —
-        // the attribute is opt-in and most scopes never see one.
-        private List<IDisposable> _trackedTransients;
+        // Every disposable this scope owns — scoped instances and [TrackTransientDisposal]
+        // transients alike — in the order it acquired them. Dispose walks it backwards, so a
+        // dependent (acquired after the dependency it asked for) is released before that
+        // dependency. The old walk went by registration index, which is unrelated to who
+        // depends on whom, and a dependent's Dispose could find its dependency already gone
+        // (DI-04). Allocated on first use.
+        private List<IDisposable> _acquired;
 
         // The handle the owning container holds us by, so Dispose() can drop it.
         private WeakReference<ContainerScope> _ownerHandle;
+
+        /// <summary>
+        /// Raised once, at the start of <see cref="Dispose"/>, before any owned instance is
+        /// released. A wrapper that caches instances of its own (AsyncContainerScope) hooks
+        /// this so the root container's teardown, which only knows this scope, reaches the
+        /// wrapper's instances too.
+        /// </summary>
+        internal event Action Disposing;
 
         public IContainer Parent => _parent;
 
@@ -66,7 +78,7 @@ namespace Strada.Core.DI
                     throw new ObjectDisposedException(nameof(ContainerScope));
                 }
 
-                (_trackedTransients ??= new List<IDisposable>(4)).Add(disposable);
+                (_acquired ??= new List<IDisposable>(8)).Add(disposable);
             }
         }
 
@@ -155,6 +167,23 @@ namespace Strada.Core.DI
                     throw new ObjectDisposedException(nameof(ContainerScope));
                 }
 
+                // Published. Record the acquisition so teardown releases it in reverse order.
+                if (instance is IDisposable owned)
+                {
+                    lock (_disposeLock)
+                    {
+                        if (_disposed)
+                        {
+                            // The disposer ran between the check above and this lock; it walked
+                            // the slots (and found this one) but not the list. Release here.
+                            var claimed = Interlocked.CompareExchange(ref _scopedInstances[index], DisposedSlot, instance);
+                            if (ReferenceEquals(claimed, instance)) owned.Dispose();
+                            throw new ObjectDisposedException(nameof(ContainerScope));
+                        }
+                        (_acquired ??= new List<IDisposable>(8)).Add(owned);
+                    }
+                }
+
                 return instance;
             }
 
@@ -209,6 +238,8 @@ namespace Strada.Core.DI
             if (_disposed)
                 return;
 
+            List<IDisposable> acquired;
+            var unlisted = new List<IDisposable>(0);
             lock (_disposeLock)
             {
                 if (_disposed)
@@ -216,24 +247,52 @@ namespace Strada.Core.DI
 
                 _disposed = true;
 
+                try { Disposing?.Invoke(); }
+                catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                Disposing = null;
+
+                acquired = _acquired;
+                _acquired = null;
+
                 for (int i = 0; i < _scopedInstances.Length; i++)
                 {
                     // Swap in the sentinel rather than null: a concurrent resolve that already
                     // passed the _disposed check must fail its CAS on a slot we have walked past.
                     var instance = Interlocked.Exchange(ref _scopedInstances[i], DisposedSlot);
-                    (instance as IDisposable)?.Dispose();
-                }
-
-                if (_trackedTransients != null)
-                {
-                    for (int i = _trackedTransients.Count - 1; i >= 0; i--)
-                        _trackedTransients[i].Dispose();
-                    _trackedTransients.Clear();
+                    // An instance in a slot but not on the list was published by a resolve that
+                    // had not yet recorded it; that resolve will see _disposed and throw, so it
+                    // is released here.
+                    if (instance is IDisposable d && !ReferenceEquals(instance, DisposedSlot)
+                        && (acquired == null || !acquired.Contains(d)))
+                        unlisted.Add(d);
                 }
             }
 
+            // Newest first, each isolated: one Dispose that throws used to abort the walk,
+            // leaking every instance after it, and since _disposed was already set the scope
+            // could not be disposed again (DI-04). User Dispose() code runs outside the lock.
+            if (acquired != null)
+            {
+                for (int i = acquired.Count - 1; i >= 0; i--)
+                    DisposeIsolated(acquired[i]);
+            }
+            for (int i = 0; i < unlisted.Count; i++)
+                DisposeIsolated(unlisted[i]);
+
             _parent.UnregisterScope(_ownerHandle);
             _ownerHandle = null;
+        }
+
+        private static void DisposeIsolated(IDisposable disposable)
+        {
+            try
+            {
+                disposable.Dispose();
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogException(e);
+            }
         }
     }
 }

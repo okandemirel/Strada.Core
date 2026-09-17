@@ -55,6 +55,19 @@ namespace Strada.Core.DI
                         _initialized.Add(instance, Initialized);
                 }
             }
+
+            // The root container tears down the scopes it created, and it only knows the inner
+            // scope. Hooking its disposal is how the root's Dispose reaches the instances this
+            // wrapper caches from its async factories; without it they outlived the container
+            // and kept resolving after it was gone (DI-05).
+            if (innerScope is ContainerScope inner)
+                inner.Disposing += OnInnerScopeDisposing;
+        }
+
+        private void OnInnerScopeDisposing()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            DisposeAsyncFactoryInstances();
         }
 
         private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -133,8 +146,18 @@ namespace Strada.Core.DI
                 cached = _asyncInstances[asyncIndex];
                 if (cached == null)
                 {
-                    cached = await _asyncFactories[asyncIndex](type, cancellation).ConfigureAwait(false);
-                    Volatile.Write(ref _asyncInstances[asyncIndex], cached);
+                    var created = await _asyncFactories[asyncIndex](type, cancellation).ConfigureAwait(false);
+                    // The scope may have been disposed while the factory was running. Its
+                    // teardown has already walked the cache, so a result written now would
+                    // never be released; the late result is released here and the caller
+                    // learns the scope is gone (DI-05).
+                    if (IsDisposed)
+                    {
+                        Release(created);
+                        throw new ObjectDisposedException(nameof(AsyncContainerScope));
+                    }
+                    Volatile.Write(ref _asyncInstances[asyncIndex], created);
+                    cached = created;
                 }
             }
             finally
@@ -157,6 +180,12 @@ namespace Strada.Core.DI
                     return;
 
                 await asyncInit.InitializeAsync(cancellation).ConfigureAwait(false);
+
+                // The instance belongs to the inner scope, which disposed it if the scope went
+                // away during InitializeAsync; nothing to release here, but the caller must not
+                // receive an object that has already been torn down.
+                if (IsDisposed)
+                    throw new ObjectDisposedException(nameof(AsyncContainerScope));
 
                 // Recorded only after success, so a failed initialization can be retried.
                 _initialized.Add(instance, Initialized);
@@ -197,7 +226,38 @@ namespace Strada.Core.DI
         private void DisposeAsyncFactoryInstances()
         {
             for (int i = 0; i < _asyncInstances.Length; i++)
-                (Interlocked.Exchange(ref _asyncInstances[i], null) as IDisposable)?.Dispose();
+                Release(Interlocked.Exchange(ref _asyncInstances[i], null));
+        }
+
+        /// <summary>
+        /// Releases one cached instance on the synchronous path. An instance that is only
+        /// IAsyncDisposable used to be skipped entirely here; its DisposeAsync is started and
+        /// observed instead, so the release is at least begun and any failure is logged.
+        /// </summary>
+        private static void Release(object instance)
+        {
+            if (instance == null) return;
+            try
+            {
+                if (instance is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+                else if (instance is IAsyncDisposable asyncDisposable)
+                {
+                    var pending = asyncDisposable.DisposeAsync();
+                    if (!pending.IsCompletedSuccessfully)
+                    {
+                        pending.AsTask().ContinueWith(
+                            t => UnityEngine.Debug.LogException(t.Exception),
+                            TaskContinuationOptions.OnlyOnFaulted);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogException(e);
+            }
         }
     }
 }

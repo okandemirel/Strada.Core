@@ -1,0 +1,200 @@
+using System;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using NUnit.Framework;
+using Strada.Core.DI;
+using UnityEngine;
+using UnityEngine.TestTools;
+
+namespace Strada.Core.Tests.Tests.Runtime.DI
+{
+    /// <summary>
+    /// Ownership at teardown: who releases what, exactly once, whatever else is happening.
+    ///   DI-03: a singleton factory still running when the root was disposed published its
+    ///          result into the dead container and nothing ever disposed it.
+    ///   DI-04: one scoped Dispose that threw aborted the scope's teardown; and scoped
+    ///          instances were released by registration index, not by acquisition order.
+    ///   DI-05: an async factory completing after DisposeAsync cached a live result; the
+    ///          root's Dispose never reached the async wrapper's cache.
+    /// </summary>
+    [TestFixture]
+    public class ContainerTeardownTests
+    {
+        public sealed class Tracked : IDisposable
+        {
+            public int Disposed;
+            public void Dispose() => Disposed++;
+        }
+
+        public sealed class Throwing : IDisposable
+        {
+            public void Dispose() => throw new InvalidOperationException("dispose boom");
+        }
+
+        public sealed class Dependency : IDisposable
+        {
+            public static List<string> Order;
+            public void Dispose() => Order?.Add("dependency");
+        }
+
+        public sealed class Consumer : IDisposable
+        {
+            public static List<string> Order;
+            public Consumer(Dependency dependency) { }
+            public void Dispose() => Order?.Add("consumer");
+        }
+
+        public sealed class AsyncOnly : IAsyncDisposable
+        {
+            public int Disposed;
+            public ValueTask DisposeAsync() { Disposed++; return default; }
+        }
+
+        // --- DI-03 ------------------------------------------------------------------------------
+
+        [Test]
+        public void RootDisposedWhileSingletonFactoryRuns_LateResultIsDisposed_AndCallerSeesDisposed()
+        {
+            var started = new ManualResetEventSlim();
+            var proceed = new ManualResetEventSlim();
+            Tracked created = null;
+            var builder = new ContainerBuilder();
+            builder.RegisterFactory<Tracked>(_ =>
+            {
+                started.Set();
+                proceed.Wait(5000);
+                return created = new Tracked();
+            }, Lifetime.Singleton);
+            var container = builder.Build();
+
+            Exception seen = null;
+            object result = null;
+            var worker = new Thread(() =>
+            {
+                try { result = container.Resolve<Tracked>(); }
+                catch (Exception e) { seen = e; }
+            });
+            worker.Start();
+            Assert.That(started.Wait(5000), Is.True);
+
+            container.Dispose();
+            proceed.Set();
+            Assert.That(worker.Join(5000), Is.True);
+
+            Assert.That(result, Is.Null, "a container that is gone must not hand out a live object");
+            Assert.That(seen, Is.InstanceOf<ObjectDisposedException>());
+            Assert.That(created, Is.Not.Null);
+            Assert.That(created.Disposed, Is.EqualTo(1), "the late result must be released exactly once");
+        }
+
+        // --- DI-04 ------------------------------------------------------------------------------
+
+        [Test]
+        public void ScopeDispose_OneInstanceThrows_TheOthersAreStillReleased()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Throwing>(Lifetime.Scoped);
+            builder.Register<Tracked>(Lifetime.Scoped);
+            using var container = builder.Build();
+            var scope = container.CreateScope();
+            scope.Resolve<Throwing>();
+            var tracked = scope.Resolve<Tracked>();
+            LogAssert.Expect(LogType.Exception, new Regex("dispose boom"));
+
+            Assert.DoesNotThrow(() => scope.Dispose());
+
+            Assert.That(tracked.Disposed, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void ScopeDispose_ReleasesTheDependentBeforeItsDependency()
+        {
+            var order = new List<string>();
+            Dependency.Order = order;
+            Consumer.Order = order;
+            try
+            {
+                // Consumer is registered (and indexed) before Dependency, so a walk by
+                // registration index would release the dependency first.
+                var builder = new ContainerBuilder();
+                builder.Register<Consumer>(Lifetime.Scoped);
+                builder.Register<Dependency>(Lifetime.Scoped);
+                using var container = builder.Build();
+                var scope = container.CreateScope();
+                scope.Resolve<Consumer>();
+
+                scope.Dispose();
+
+                Assert.That(order, Is.EqualTo(new[] { "consumer", "dependency" }));
+            }
+            finally
+            {
+                Dependency.Order = null;
+                Consumer.Order = null;
+            }
+        }
+
+        // --- DI-05 ------------------------------------------------------------------------------
+
+        [Test]
+        public async Task AsyncFactoryCompletingAfterDispose_ResultIsReleased_AndCallerSeesDisposed()
+        {
+            var gate = new TaskCompletionSource<bool>();
+            Tracked created = null;
+            using var container = new ContainerBuilder().Build();
+            var scope = await container.CreateAsyncScopeBuilder()
+                .RegisterAsync<Tracked>(async (_, ct) =>
+                {
+                    // ConfigureAwait(false): the continuation must not be posted to the Unity
+                    // main thread, which this test occupies while it waits below.
+                    await gate.Task.ConfigureAwait(false);
+                    return created = new Tracked();
+                })
+                .BuildAsync();
+
+            var resolving = scope.ResolveAsync<Tracked>().AsTask();
+            await scope.DisposeAsync();
+            gate.SetResult(true);
+
+            Exception seen = null;
+            try { await resolving; } catch (Exception e) { seen = e; }
+
+            Assert.That(seen, Is.InstanceOf<ObjectDisposedException>(), "a result completed after DisposeAsync must not be handed out");
+            Assert.That(created, Is.Not.Null);
+            Assert.That(created.Disposed, Is.EqualTo(1));
+        }
+
+        [Test]
+        public async Task RootDispose_ReachesTheAsyncScopesCachedInstances()
+        {
+            var container = new ContainerBuilder().Build();
+            var scope = await container.CreateAsyncScopeBuilder()
+                .RegisterAsync<Tracked>((_, ct) => new ValueTask<Tracked>(new Tracked()))
+                .BuildAsync();
+            var instance = await scope.ResolveAsync<Tracked>();
+
+            container.Dispose();
+
+            Assert.That(instance.Disposed, Is.EqualTo(1), "the root's teardown must reach the wrapper's cache");
+            Exception seen = null;
+            try { await scope.ResolveAsync<Tracked>(); } catch (Exception e) { seen = e; }
+            Assert.That(seen, Is.InstanceOf<ObjectDisposedException>());
+        }
+
+        [Test]
+        public async Task SyncDispose_BeginsReleaseOfAnAsyncOnlyInstance()
+        {
+            using var container = new ContainerBuilder().Build();
+            var scope = await container.CreateAsyncScopeBuilder()
+                .RegisterAsync<AsyncOnly>((_, ct) => new ValueTask<AsyncOnly>(new AsyncOnly()))
+                .BuildAsync();
+            var instance = await scope.ResolveAsync<AsyncOnly>();
+
+            scope.Dispose();
+
+            Assert.That(instance.Disposed, Is.EqualTo(1), "an IAsyncDisposable-only instance must not be skipped by the synchronous path");
+        }
+    }
+}
