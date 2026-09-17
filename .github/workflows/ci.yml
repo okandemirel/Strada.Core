@@ -83,6 +83,14 @@ jobs:
         run: ./Tools/ci/tests/run-tests-gate.sh
       - name: Unity-free unit tests
         run: dotnet test Tools/dotnet-tests~ --nologo
+      # H-06: the naming rule in .editorconfig, and dotnet format on the one project the
+      # SDK can build without Unity (it compiles several Runtime/Editor sources).
+      - name: Naming gate
+        run: ./Tools/ci/naming-gate.sh
+      - name: Whitespace format (play-through sources)
+        run: |
+          dotnet format whitespace --folder Runtime/Play --verify-no-changes
+          dotnet format whitespace --folder Runtime/Playthrough --verify-no-changes
 
   tests:
     name: compile and test (Unity)

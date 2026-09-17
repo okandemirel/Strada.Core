@@ -203,7 +203,7 @@ public class GameModuleConfig : ModuleConfig
 
     public override void Initialize(IServiceLocator services)
     {
-        var gameService = services.Resolve<IGameService>();
+        var gameService = services.Get<IGameService>();
         gameService.SetSpeed(_gameSpeed);
     }
 }
@@ -449,7 +449,7 @@ protected override void Configure(IModuleBuilder builder)
         .RegisterService<ISpawnService, SpawnService>()
         .RegisterController<WaveController>()
         .RegisterFactory(services => new EnemyPool(
-            services.Resolve<IEnemyFactory>(),
+            services.Get<IEnemyFactory>(),
             initialSize: 50
         ));
 }
@@ -529,7 +529,7 @@ public class GameModuleConfig : ModuleConfig
 
     public override void Initialize(IServiceLocator services)
     {
-        var service = services.Resolve<IGameService>();
+        var service = services.Get<IGameService>();
     }
 }
 ```
@@ -590,12 +590,39 @@ Use `Configure()` for:
 ### 5. Use IServiceLocator in Initialize
 
 ```csharp
-public override void Initialize(IServiceLocator services)
+// doc-sample: compiles
+using Strada.Core.Modules;
+
+public interface IGameService : Strada.Core.Patterns.Interfaces.IService { }
+
+public class GameModule : ModuleConfig
 {
-    // Read-only access - cannot register new services
-    var game = services.Resolve<IGameService>();
+    public override void Initialize(IServiceLocator services)
+    {
+        // Read-only access: Get<T>() throws for an unknown service, TryGet<T>() does not.
+        var game = services.Get<IGameService>();
+        if (services.TryGet<IGameService>(out var maybe)) { }
+    }
 }
 ```
+
+### 6. Generated service interfaces extend `IService`
+
+The module generator's `I{Name}Service` now derives from `Strada.Core.Patterns.Interfaces.IService`,
+so the pattern manager can initialize and dispose the service with the others. A project
+that implemented an older generated interface with an explicit member
+
+```csharp
+void IInventoryService.Initialize() { ... }
+```
+
+must change it to the interface that now declares the member:
+
+```csharp
+void IService.Initialize() { ... }
+```
+
+Implicit implementations (`public void Initialize()`) need no change.
 
 ---
 

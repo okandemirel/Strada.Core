@@ -65,8 +65,10 @@ namespace Strada.Core.Play
             var allEnded = true;
             for (var i = 0; i < sessions.Length; i++)
             {
-                if (!sessions[i].StartAccepted) allStarted = false;
-                if (!sessions[i].ReachedOutcome) allEnded = false;
+                if (!sessions[i].StartAccepted)
+                    allStarted = false;
+                if (!sessions[i].ReachedOutcome)
+                    allEnded = false;
             }
 
             if (!allStarted)

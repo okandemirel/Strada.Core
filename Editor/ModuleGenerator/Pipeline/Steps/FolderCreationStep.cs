@@ -45,22 +45,8 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
                 }
             }
 
-            var components = context.Definition.Components;
-            var optionalFolders = new (bool Enabled, string Name)[]
-            {
-                (components.FolderResources, "Resources"),
-                (components.FolderPrefabs, "Prefabs"),
-                (components.FolderScenes, "Scenes"),
-                (components.FolderSprites, "Sprites"),
-                (components.FolderArt, "Art"),
-                (components.FolderAudio, "Audio"),
-            };
-
-            foreach (var (enabled, folderName) in optionalFolders)
-            {
-                if (enabled) CreateOptionalFolder(basePath, folderName, context);
-            }
-
+            // The optional folders come from the same list as the rest: a second, hard-coded
+            // list here used to ignore the config's Art sub-folders, Scriptables and Settings.
             AssetDatabase.Refresh();
 
             return StepResult.Ok($"Created {context.CreatedFolders.Count} folders");
@@ -84,16 +70,6 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             }
 
             AssetDatabase.Refresh();
-        }
-
-        private void CreateOptionalFolder(string basePath, string folderName, GenerationContext context)
-        {
-            var path = $"{basePath}/{folderName}";
-            if (!Directory.Exists(path))
-            {
-                Directory.CreateDirectory(path);
-                context.AddCreatedFolder(path);
-            }
         }
     }
 }

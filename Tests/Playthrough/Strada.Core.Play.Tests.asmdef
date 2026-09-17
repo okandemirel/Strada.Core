@@ -1,0 +1,24 @@
+{
+    "name": "Strada.Core.Play.Tests",
+    "rootNamespace": "Strada.Core.Play.Tests",
+    "references": [
+        "Strada.Core",
+        "Strada.Core.Play",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "nunit.framework.dll"
+    ],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS",
+        "STRADA_PLAYTHROUGH"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

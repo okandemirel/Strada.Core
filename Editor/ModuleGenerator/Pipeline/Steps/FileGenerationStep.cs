@@ -44,8 +44,12 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             var options = ToOptions(context.Definition.Components, context.Definition.ModuleType, _settings);
             var files = ModuleSourceTemplates.Files(name, ns, options);
 
+            // The project's config decides the folder of each component; the template only
+            // knows the default. The same config drove the folder step, so a file always
+            // lands in a folder that step created.
+            var config = DirectoryStructureConfig.GetOrCreateConfig();
             foreach (var file in files)
-                CreateFile($"{basePath}/{file.RelativePath}", file.Source, context);
+                CreateFile($"{basePath}/{config.FolderFor(file.Component)}/{file.FileName}", file.Source, context);
 
             AssetDatabase.Refresh();
 

@@ -1,0 +1,92 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
+using NUnit.Framework;
+using Strada.Core.DotnetTests.Support;
+
+namespace Strada.Core.DotnetTests.Templates
+{
+    /// <summary>
+    /// DOC-01: the messaging examples in README.md and Documentation~/Messaging.md compile
+    /// against the real Strada.Core.dll. They used to name a MessageBus, RegisterCommandHandler
+    /// and pooled ICommand objects that do not exist. Each sample is a fenced csharp block
+    /// that starts with a marker comment; top-level type declarations are hoisted and the
+    /// statements are wrapped in a method. Needs the Unity toolchain, like the template tests.
+    /// </summary>
+    [TestFixture]
+    public class DocumentationSnippetTests
+    {
+        const string Marker = "// doc-sample: compiles";
+
+        static string RepoRoot()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null && !File.Exists(Path.Combine(dir.FullName, "package.json"))) dir = dir.Parent;
+            Assert.That(dir, Is.Not.Null, "package.json not found above the test directory");
+            return dir.FullName;
+        }
+
+        static IEnumerable<TestCaseData> Samples()
+        {
+            foreach (var relative in new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md" })
+            {
+                var text = File.ReadAllText(Path.Combine(RepoRoot(), relative));
+                int n = 0;
+                foreach (Match m in Regex.Matches(text, "```csharp\\r?\\n(.*?)```", RegexOptions.Singleline))
+                {
+                    var body = m.Groups[1].Value;
+                    if (!body.StartsWith(Marker, StringComparison.Ordinal)) continue;
+                    n++;
+                    yield return new TestCaseData(relative, body).SetName($"{{m}}({relative}#{n})");
+                }
+            }
+        }
+
+        [Test]
+        public void EveryDocumentHasAtLeastOneMarkedSample()
+        {
+            var files = Samples().Select(c => (string)c.Arguments[0]).Distinct().ToList();
+            Assert.That(files, Is.SupersetOf(new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md" }));
+        }
+
+        [TestCaseSource(nameof(Samples))]
+        public void Sample_Compiles(string file, string body)
+        {
+            var references = FrameworkReferences.Require();
+
+            var usings = new List<string>();
+            var types = new List<string>();
+            var statements = new List<string>();
+            var lines = body.Replace("\r\n", "\n").Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                var line = lines[i];
+                if (line.StartsWith("using ", StringComparison.Ordinal) && line.TrimEnd().EndsWith(";")) { usings.Add(line); continue; }
+                // A type declaration at column 0 runs to the matching closing brace at column 0
+                // (or is a one-liner).
+                if (Regex.IsMatch(line, @"^(public |internal )?(sealed |static |abstract )*(class|struct|interface|enum|record) "))
+                {
+                    var block = new List<string> { line };
+                    if (!(line.Contains("{") && line.TrimEnd().EndsWith("}")))
+                    {
+                        while (++i < lines.Length) { block.Add(lines[i]); if (lines[i].StartsWith("}", StringComparison.Ordinal)) break; }
+                    }
+                    types.Add(string.Join("\n", block));
+                    continue;
+                }
+                statements.Add(line);
+            }
+
+            var source = string.Join("\n", usings) + "\nusing System;\nusing UnityEngine;\n"
+                + string.Join("\n\n", types)
+                + "\n\npublic class __DocSample\n{\n    void Run()\n    {\n" + string.Join("\n", statements.Select(s => "        " + s)) + "\n    }\n"
+                + "    void SpawnEnemyAt(float x, float y) { }\n    void SpawnAt(float x, float y) { }\n    void HandleDamage(object e) { }\n}\n";
+
+            var errors = FrameworkReferences.Compile(new[] { ($"{file}.sample.cs", source) }, references);
+            if (errors.Count > 0)
+                Assert.Fail($"{file}: {errors.Count} compiler error(s):\n" + string.Join("\n", errors.Select(e => e.GetMessage())) + "\n\n" + source);
+        }
+    }
+}

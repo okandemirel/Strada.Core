@@ -390,6 +390,8 @@ namespace Strada.Core.Editor.ModuleGenerator
                 components.FolderSprites = EditorGUILayout.Toggle("Sprites", components.FolderSprites);
                 components.FolderArt = EditorGUILayout.Toggle("Art", components.FolderArt);
                 components.FolderAudio = EditorGUILayout.Toggle("Audio", components.FolderAudio);
+                components.FolderScriptables = EditorGUILayout.Toggle("Scriptables", components.FolderScriptables);
+                components.FolderSettings = EditorGUILayout.Toggle("Settings", components.FolderSettings);
                 EditorGUI.indentLevel--;
             }
 
@@ -613,6 +615,11 @@ namespace Strada.Core.Editor.ModuleGenerator
             EditorGUILayout.TextArea(codePreview, Styles.PreviewCodeStyle, GUILayout.ExpandHeight(true));
         }
 
+        /// <summary>
+        /// The tree generation would produce, derived from the same layout table and the
+        /// same template list the pipeline uses — a hand-maintained copy here had already
+        /// drifted from what was written (CFG-01/03).
+        /// </summary>
         private string GenerateStructurePreview()
         {
             var sb = new StringBuilder();
@@ -623,122 +630,25 @@ namespace Strada.Core.Editor.ModuleGenerator
             sb.AppendLine($"   <color=#888888>Namespace: {_moduleDefinition.FullNamespace}</color>");
             sb.AppendLine();
 
-            sb.AppendLine("   <color=#ffcc44>📁 Scripts/</color>");
+            var entries = Config.DirectoryStructureConfig.CurrentEntries();
+            var paths = new System.Collections.Generic.List<string>();
+            foreach (var folder in Config.ModuleLayout.FoldersFor(entries, components))
+                paths.Add(folder + "/");
 
-            if (components.ServiceInterface)
-            {
-                sb.AppendLine("      📁 Interfaces/");
-                sb.AppendLine($"         📄 I{name}Service.cs");
-            }
+            var options = Pipeline.Steps.FileGenerationStep.ToOptions(components, _moduleDefinition.ModuleType, _settings);
+            foreach (var file in Templates.ModuleSourceTemplates.Files(name, _moduleDefinition.FullNamespace, options))
+                paths.Add(Config.ModuleLayout.FolderFor(file.Component, entries) + "/" + file.FileName);
 
-            if (components.Controller)
-            {
-                sb.AppendLine("      📁 Controllers/");
-                sb.AppendLine($"         📄 {name}Controller.cs");
-            }
-
-            if (components.Service)
-            {
-                sb.AppendLine("      📁 Services/");
-                sb.AppendLine($"         📄 {name}Service.cs");
-            }
-
-            if (components.Model)
-            {
-                sb.AppendLine("      📁 Models/");
-                sb.AppendLine($"         📄 {name}Model.cs");
-            }
-
-            if (components.View)
-            {
-                sb.AppendLine("      📁 Views/");
-                sb.AppendLine($"         📄 {name}View.cs");
-            }
-
-            if (components.EcsSystem)
-            {
-                sb.AppendLine("      📁 Systems/");
-                sb.AppendLine($"         📄 {name}System.cs");
-            }
-
-            if (components.EcsComponent)
-            {
-                sb.AppendLine("      📁 Components/");
-                sb.AppendLine($"         📄 {name}Component.cs");
-            }
-
-            if (components.Events || components.Signals)
-            {
-                sb.AppendLine("      📁 Events/");
-                if (components.Events)
-                    sb.AppendLine($"         📄 {name}Events.cs");
-                if (components.Signals)
-                    sb.AppendLine($"         📄 {name}Signals.cs");
-            }
-
-            if (components.ConfigData || components.ValueObject)
-            {
-                sb.AppendLine("      📁 Data/");
-                if (components.ConfigData)
-                {
-                    sb.AppendLine("         📁 UnityObjects/");
-                    sb.AppendLine($"            📄 CD_{name}.cs");
-                }
-                if (components.ValueObject)
-                {
-                    sb.AppendLine("         📁 ValueObjects/");
-                    sb.AppendLine($"            📄 {name}Config.cs");
-                }
-            }
-
-            sb.AppendLine();
-
-            if (components.ModuleConfig)
-                sb.AppendLine($"   <color=#44ff88>📄 {name}ModuleConfig.cs</color>");
-
-            if (components.AssemblyDefinition)
-                sb.AppendLine($"   📄 {name}.asmdef");
-
+            if (components.AssemblyDefinition && _moduleDefinition.ModuleType == ModuleType.Main)
+                paths.Add($"{name}.asmdef");
             if (components.EditorScripts)
-            {
-                sb.AppendLine();
-                sb.AppendLine("   📁 Editor/");
-                sb.AppendLine($"      📄 {name}.Editor.asmdef");
-            }
+                paths.Add(Config.ModuleLayout.FolderFor(Config.ComponentType.EditorScripts, entries) + $"/{name}.Editor.asmdef");
+            if (components.RuntimeTests)
+                paths.Add(Config.ModuleLayout.FolderFor(Config.ComponentType.RuntimeTests, entries) + $"/{name}.Tests.asmdef");
+            if (components.EditorTests)
+                paths.Add(Config.ModuleLayout.FolderFor(Config.ComponentType.EditorTests, entries) + $"/{name}.Editor.Tests.asmdef");
 
-            if (components.RuntimeTests || components.EditorTests)
-            {
-                sb.AppendLine();
-                sb.AppendLine("   📁 Tests/");
-                if (components.RuntimeTests)
-                {
-                    sb.AppendLine("      📁 Runtime/");
-                    sb.AppendLine($"         📄 {name}Tests.cs");
-                    sb.AppendLine($"         📄 {name}.Tests.asmdef");
-                }
-                if (components.EditorTests)
-                {
-                    sb.AppendLine("      📁 Editor/");
-                    sb.AppendLine($"         📄 {name}EditorTests.cs");
-                    sb.AppendLine($"         📄 {name}.Editor.Tests.asmdef");
-                }
-            }
-
-            var hasOptionalFolders = components.FolderResources || components.FolderPrefabs ||
-                                     components.FolderScenes || components.FolderSprites ||
-                                     components.FolderArt || components.FolderAudio;
-
-            if (hasOptionalFolders)
-            {
-                sb.AppendLine();
-                sb.AppendLine("   <color=#aaaaaa>Optional Folders:</color>");
-                if (components.FolderResources) sb.AppendLine("   📁 Resources/");
-                if (components.FolderPrefabs) sb.AppendLine("   📁 Prefabs/");
-                if (components.FolderScenes) sb.AppendLine("   📁 Scenes/");
-                if (components.FolderSprites) sb.AppendLine("   📁 Sprites/");
-                if (components.FolderArt) sb.AppendLine("   📁 Art/");
-                if (components.FolderAudio) sb.AppendLine("   📁 Audio/");
-            }
+            AppendTree(sb, paths);
 
             if (_moduleDefinition.Dependencies.Count > 0)
             {
@@ -753,25 +663,55 @@ namespace Strada.Core.Editor.ModuleGenerator
             return sb.ToString();
         }
 
+        private sealed class PreviewNode
+        {
+            public readonly System.Collections.Generic.SortedDictionary<string, PreviewNode> Folders = new System.Collections.Generic.SortedDictionary<string, PreviewNode>(System.StringComparer.Ordinal);
+            public readonly System.Collections.Generic.SortedSet<string> Files = new System.Collections.Generic.SortedSet<string>(System.StringComparer.Ordinal);
+        }
+
+        private static void AppendTree(StringBuilder sb, System.Collections.Generic.List<string> paths)
+        {
+            var root = new PreviewNode();
+            foreach (var path in paths)
+            {
+                var parts = path.Split('/');
+                var node = root;
+                bool isFolder = path.EndsWith("/");
+                int last = isFolder ? parts.Length - 2 : parts.Length - 1;
+                for (int i = 0; i < last; i++)
+                {
+                    if (!node.Folders.TryGetValue(parts[i], out var child))
+                        node.Folders[parts[i]] = child = new PreviewNode();
+                    node = child;
+                }
+                if (isFolder)
+                {
+                    if (!node.Folders.ContainsKey(parts[last])) node.Folders[parts[last]] = new PreviewNode();
+                }
+                else
+                    node.Files.Add(parts[last]);
+            }
+            AppendNode(sb, root, 1);
+        }
+
+        private static void AppendNode(StringBuilder sb, PreviewNode node, int depth)
+        {
+            var indent = new string(' ', depth * 3);
+            foreach (var folder in node.Folders)
+            {
+                sb.AppendLine(depth == 1 ? $"{indent}<color=#ffcc44>📁 {folder.Key}/</color>" : $"{indent}📁 {folder.Key}/");
+                AppendNode(sb, folder.Value, depth + 1);
+            }
+            foreach (var file in node.Files)
+                sb.AppendLine(file.EndsWith("ModuleConfig.cs") ? $"{indent}<color=#44ff88>📄 {file}</color>" : $"{indent}📄 {file}");
+        }
+
         private string[] GetPreviewFileList()
         {
+            var options = Pipeline.Steps.FileGenerationStep.ToOptions(_moduleDefinition.Components, _moduleDefinition.ModuleType, _settings);
             var files = new System.Collections.Generic.List<string>();
-            var name = _moduleDefinition.ModuleName;
-            var components = _moduleDefinition.Components;
-
-            if (components.ModuleConfig) files.Add($"{name}ModuleConfig.cs");
-            if (components.ServiceInterface) files.Add($"I{name}Service.cs");
-            if (components.Service) files.Add($"{name}Service.cs");
-            if (components.Controller) files.Add($"{name}Controller.cs");
-            if (components.Model) files.Add($"{name}Model.cs");
-            if (components.View) files.Add($"{name}View.cs");
-            if (components.EcsSystem) files.Add($"{name}System.cs");
-            if (components.EcsComponent) files.Add($"{name}Component.cs");
-            if (components.ConfigData) files.Add($"CD_{name}.cs");
-            if (components.ValueObject) files.Add($"{name}Config.cs");
-            if (components.Events) files.Add($"{name}Events.cs");
-            if (components.Signals) files.Add($"{name}Signals.cs");
-
+            foreach (var file in Templates.ModuleSourceTemplates.Files(_moduleDefinition.ModuleName, _moduleDefinition.FullNamespace, options))
+                files.Add(file.FileName);
             return files.ToArray();
         }
 

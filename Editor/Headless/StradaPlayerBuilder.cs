@@ -29,14 +29,26 @@ namespace Strada.Core.Editor.Headless
     /// </summary>
     public static class StradaPlayerBuilder
     {
-        private const int ExitOk = 0;
-        private const int ExitArgError = 20;
-        private const int ExitNoScenes = 21;
-        private const int ExitBuildFailed = 22;
-        private const int ExitTargetUnsupported = 23;
+        internal const int ExitOk = 0;
+        internal const int ExitArgError = 20;
+        internal const int ExitNoScenes = 21;
+        internal const int ExitBuildFailed = 22;
+        internal const int ExitTargetUnsupported = 23;
 
-        private static readonly List<string> Errors = new List<string>();
+        /// <summary>The define that compiles the play-through runner (Strada.Core.Play) into a build.</summary>
+        public const string PlaythroughDefine = "STRADA_PLAYTHROUGH";
+
+        internal static readonly List<string> Errors = new List<string>();
         private static int _warnings;
+        private static bool _playthrough;
+
+        /// <summary>Clears the state one Build leaves behind, so a test can run several.</summary>
+        internal static void ResetState()
+        {
+            Errors.Clear();
+            _warnings = 0;
+            _playthrough = false;
+        }
 
         public static void Build()
         {
@@ -44,6 +56,10 @@ namespace Strada.Core.Editor.Headless
             string target = ReadArg("-stradaTarget");
             string output = ReadArg("-stradaOutput");
             string resultPath = ReadArg("-stradaResult");
+            // The play-through runner is not part of a normal build (H-05): it is compiled
+            // in only when the build asks for it, through the STRADA_PLAYTHROUGH define.
+            var playthroughArg = ReadArg("-stradaPlaythrough");
+            bool playthrough = playthroughArg == "1" || string.Equals(playthroughArg, "true", StringComparison.OrdinalIgnoreCase);
             var started = DateTime.UtcNow;
             int code;
             string outputPath = null;
@@ -52,7 +68,7 @@ namespace Strada.Core.Editor.Headless
             string resolvedTarget = target ?? string.Empty;
             try
             {
-                code = Run(target, output, out outputPath, out sizeBytes, scenes, out resolvedTarget);
+                code = Run(target, output, playthrough, out outputPath, out sizeBytes, scenes, out resolvedTarget);
             }
             catch (Exception e)
             {
@@ -63,8 +79,9 @@ namespace Strada.Core.Editor.Headless
             EditorApplication.Exit(code);
         }
 
-        private static int Run(string targetName, string output, out string outputPath, out long sizeBytes, List<string> scenes, out string resolvedTarget)
+        internal static int Run(string targetName, string output, bool playthrough, out string outputPath, out long sizeBytes, List<string> scenes, out string resolvedTarget)
         {
+            _playthrough = playthrough;
             outputPath = null;
             sizeBytes = 0;
             resolvedTarget = targetName ?? string.Empty;
@@ -98,6 +115,7 @@ namespace Strada.Core.Editor.Headless
                 target = target,
                 targetGroup = group,
                 options = BuildOptions.None,
+                extraScriptingDefines = playthrough ? new[] { PlaythroughDefine } : null,
             };
             BuildReport report = BuildPipeline.BuildPlayer(options);
             var summary = report.summary;
@@ -172,12 +190,13 @@ namespace Strada.Core.Editor.Headless
             return null;
         }
 
-        private static void WriteResult(string path, int code, string target, string outputPath, long sizeBytes, long durationMs, List<string> scenes)
+        internal static void WriteResult(string path, int code, string target, string outputPath, long sizeBytes, long durationMs, List<string> scenes)
         {
             if (string.IsNullOrEmpty(path)) return;
             var sb = new StringBuilder();
             sb.Append("{\"built\":").Append(code == ExitOk ? "true" : "false");
             sb.Append(",\"exitCode\":").Append(code);
+            sb.Append(",\"playthrough\":").Append(_playthrough ? "true" : "false");
             sb.Append(",\"target\":").Append(Quote(target));
             sb.Append(",\"outputPath\":").Append(Quote(outputPath ?? string.Empty));
             sb.Append(",\"sizeBytes\":").Append(sizeBytes);

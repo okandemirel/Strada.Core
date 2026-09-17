@@ -46,15 +46,14 @@ Strada combines enterprise-grade dependency injection with performance-critical 
 - **Source Generation**: Compile-time query generation for 9-16 components
 
 ### Messaging ([docs](Documentation~/Messaging.md))
-- **MessageBus**: Unified command/query/event bus with array-indexed dispatch (~15-20ns/dispatch)
-- **Pooled Commands**: Execute ICommand objects with automatic pool return
+- **EventBus**: One bus for events (publish/subscribe), signals (one handler, fire-and-forget) and queries (one handler, returns a value), with array-indexed dispatch and async variants
 - **Zero-alloc Publish**: Struct-based messages, no boxing
 - **Exception Isolation**: Handler failures don't interrupt other subscribers
 
 ### Patterns-ECS Sync ([docs](Documentation~/Sync.md))
 - **Event-Driven Integration**: ECS systems publish ComponentChanged events, Patterns controllers subscribe
-- **EntityMediator**: Binds ECS entities to UI views with auto-sync and MessageBus integration
-- **Bidirectional Flow**: Controllers send commands to ECS via MessageBus, receive events back
+- **EntityMediator**: Binds ECS entities to UI views with auto-sync and EventBus integration
+- **Bidirectional Flow**: Controllers send signals to ECS via the EventBus, receive events back
 
 ### Reactive Bindings ([docs](Documentation~/Sync.md))
 - **ReactiveProperty**: Observable values with change notification
@@ -90,8 +89,17 @@ Add to your Unity project's `Packages/manifest.json`:
 Or copy the `Packages/com.strada.core` folder directly into your project.
 
 **Requirements:**
-- Unity 6000.0+ (Unity 6)
+- Unity 6000.3.22f1 or newer (Unity 6)
 - .NET Standard 2.1
+
+**Verified environments.** `package.json` states the minimum; every combination the
+package is actually compiled and tested in is listed here. Older package versions are not
+tested and are not claimed to work.
+
+| Role | Unity | com.unity.entities | com.unity.burst | com.unity.collections | Where |
+|------|-------|--------------------|-----------------|-----------------------|-------|
+| Minimum (package.json) | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | Developer machine, full test suite |
+| CI host | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
 
 ---
 
@@ -159,24 +167,29 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### Messaging
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Communication;
 
 // Define messages as structs
 public struct PlayerDamaged { public int EntityId; public int Damage; }
 public struct SpawnEnemy { public float X, Y; }
+public struct EnemyCount : IQuery<int> { }
 
-// Setup bus
-var bus = new MessageBus();
+// One bus for events, signals and queries
+var bus = new EventBus();
 
-// Subscribe to events
-bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+// Events: any number of subscribers; the token removes this subscription
+var token = bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });   // zero allocation
+token.Dispose();
 
-// Publish events (zero allocation)
-bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });
-
-// Register command handlers
-bus.RegisterCommandHandler<SpawnEnemy>(cmd => SpawnEnemyAt(cmd.X, cmd.Y));
+// Signals: exactly one handler, fire-and-forget
+bus.RegisterSignalHandler<SpawnEnemy>(s => SpawnEnemyAt(s.X, s.Y));
 bus.Send(new SpawnEnemy { X = 10, Y = 20 });
+
+// Queries: exactly one handler, returns a value
+bus.RegisterQueryHandler<EnemyCount, int>(q => 3);
+int enemies = bus.Query<EnemyCount, int>(new EnemyCount());
 ```
 
 ### Reactive Properties
@@ -310,8 +323,8 @@ as unmeasured.
 │                └───────────┬───────────────────┘                        │
 │                            │                                            │
 │                ┌───────────▼───────────┐                                │
-│                │      MessageBus       │                                │
-│                │  (Events/Commands/    │                                │
+│                │       EventBus        │                                │
+│                │  (Events/Signals/     │                                │
 │                │       Queries)        │                                │
 │                └───────────┬───────────┘                                │
 │                            │                                            │
@@ -330,8 +343,8 @@ as unmeasured.
 ### Data Flow
 
 ```
-┌──────────────┐   Commands    ┌──────────────┐   Component     ┌──────────┐
-│  Controller  │──────────────▶│  MessageBus  │───Updates──────▶│   ECS    │
+┌──────────────┐   Signals     ┌──────────────┐   Component     ┌──────────┐
+│  Controller  │──────────────▶│   EventBus   │───Updates──────▶│   ECS    │
 │              │               │              │                 │  System  │
 └──────────────┘               └──────────────┘                 └──────────┘
        ▲                              │                               │
@@ -361,11 +374,9 @@ Packages/com.strada.core/
 │   │   ├── Systems/SystemBase.cs
 │   │   └── Jobs/ParallelComponentJob.cs
 │   ├── Communication/         # Unified Messaging
-│   │   └── MessageBus.cs
-│   ├── Commands/              # Command Pattern
-│   │   ├── ICommand.cs
-│   │   ├── CommandPool.cs
-│   │   └── CommandSequencer.cs
+│   │   └── EventBus.cs
+│   ├── Commands/              # Signal handler contracts
+│   │   └── ICommand.cs        # ISignalHandler<T>, IAsyncSignalHandler<T>
 │   ├── Sync/                  # Patterns-ECS Integration
 │   │   ├── ReactiveProperty.cs
 │   │   ├── ComputedProperty.cs
@@ -455,25 +466,33 @@ T GetComponent<T>(Entity entity) where T : unmanaged, IComponent;
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent;
 ```
 
-### MessageBus
+### EventBus
 
 ```csharp
-// Events (pub/sub)
-void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Unsubscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
+// Events (publish/subscribe)
+SubscriptionToken Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
 void Publish<TEvent>(TEvent evt) where TEvent : struct;
+void Publish<TEvent>(ref TEvent evt) where TEvent : struct;
+int GetSubscriberCount<TEvent>() where TEvent : struct;
 
-// Struct Commands (request/response)
-void RegisterCommandHandler<TCommand>(Action<TCommand> handler) where TCommand : struct;
-void Send<TCommand>(TCommand command) where TCommand : struct;
+// Signals (one handler, fire-and-forget; Send throws when no handler is registered)
+SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct;
+SubscriptionToken RegisterSignalHandler<TSignal>(ISignalHandler<TSignal> handler) where TSignal : struct;
+void Send<TSignal>(TSignal signal) where TSignal : struct;
+bool HasSignalHandler<TSignal>() where TSignal : struct;
 
-// Object Commands (pooled, async)
-void Execute(ICommand command);          // Auto-returns pooled commands
-void ExecuteAsync(IAsyncCommand command, Action onComplete = null);
-
-// Queries (request/response with return)
-void RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler);
+// Queries (one handler, returns a value; Query throws when no handler is registered)
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
+
+// Async
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken ct = default) where TSignal : struct;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct = default) where TQuery : struct, IAsyncQuery<TResult>;
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
+
+// Editor tooling hook (null when nothing is watching)
+IMessageObserver Observer { get; set; }
 ```
 
 ### ReactiveProperty

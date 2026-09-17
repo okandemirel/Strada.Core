@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using System.IO;
 using Strada.Core.Editor.ModuleGenerator.Models;
@@ -8,57 +7,32 @@ using UnityEngine;
 namespace Strada.Core.Editor.ModuleGenerator.Config
 {
     /// <summary>
-    /// Configuration for module folder structure.
+    /// A project's module folder layout: the entries of <see cref="ModuleLayout"/>, editable
+    /// per project, plus the schema stamp that says which numbering the stored component
+    /// values use. Loading an asset written under an older numbering runs
+    /// <see cref="DirectoryLayoutMigration"/>; an asset it cannot classify is left untouched
+    /// and reported through <see cref="PendingMigration"/> (CFG-02).
     /// </summary>
     public class DirectoryStructureConfig : ScriptableObject
     {
-        private const string ConfigPath = "Assets/Editor/StradaDirectoryConfig.asset";
+        // Tests point this at a throw-away asset.
+        internal static string ConfigPath = "Assets/Editor/StradaDirectoryConfig.asset";
 
-        // Two halves, and the line between them is what a module is made of:
-        // code lives under Scripts/ — Editor/ included, since edit-mode code is
-        // still code — and authored assets live at the module root, where an
-        // artist or designer can find them without walking through Scripts/.
-        [SerializeField] private List<FolderEntry> _folders = new List<FolderEntry>
-        {
-            // Code
-            new FolderEntry { Path = "Scripts", IsMandatory = true },
-            new FolderEntry { Path = "Scripts/Interfaces", RequiredComponent = ComponentType.ServiceInterface },
-            new FolderEntry { Path = "Scripts/Services", RequiredComponent = ComponentType.Service },
-            new FolderEntry { Path = "Scripts/Controllers", RequiredComponent = ComponentType.Controller },
-            new FolderEntry { Path = "Scripts/Commands", RequiredComponent = ComponentType.Commands },
-            new FolderEntry { Path = "Scripts/Models", RequiredComponent = ComponentType.Model },
-            new FolderEntry { Path = "Scripts/Views", RequiredComponent = ComponentType.View },
-            new FolderEntry { Path = "Scripts/Systems", RequiredComponent = ComponentType.EcsSystem },
-            new FolderEntry { Path = "Scripts/Components", RequiredComponent = ComponentType.EcsComponent },
-            new FolderEntry { Path = "Scripts/Events", RequiredComponent = ComponentType.Events },
-            new FolderEntry { Path = "Scripts/Signals", RequiredComponent = ComponentType.Signals },
-            new FolderEntry { Path = "Scripts/Data/UnityObjects", RequiredComponent = ComponentType.ConfigData },
-            new FolderEntry { Path = "Scripts/Data/ValueObjects", RequiredComponent = ComponentType.ValueObject },
-            new FolderEntry { Path = "Scripts/Editor", RequiredComponent = ComponentType.EditorScripts },
+        // Zero for assets written before the stamp existed (Unity leaves a missing field at
+        // its default), so an unstamped asset is recognisable as such.
+        [SerializeField] private int _schemaVersion;
+        [SerializeField] private List<FolderEntry> _folders = ModuleLayout.DefaultEntries();
 
-            // Tests: their own assemblies, so they sit beside Scripts/, not in it
-            new FolderEntry { Path = "Tests/Runtime", RequiredComponent = ComponentType.RuntimeTests },
-            new FolderEntry { Path = "Tests/Editor", RequiredComponent = ComponentType.EditorTests },
-
-            // Authored assets, at the module root — an artist or designer finds
-            // them without walking through Scripts/. Optional, like the folders
-            // they replace: which of them a module gets is the author's call.
-            new FolderEntry { Path = "Art/Models", IsOptional = true },
-            new FolderEntry { Path = "Art/Textures", IsOptional = true },
-            new FolderEntry { Path = "Art/Materials", IsOptional = true },
-            new FolderEntry { Path = "Art/Prefabs", IsOptional = true },
-            new FolderEntry { Path = "Prefabs", IsOptional = true },
-            new FolderEntry { Path = "Resources", IsOptional = true },
-            new FolderEntry { Path = "Scriptables", IsOptional = true },
-            new FolderEntry { Path = "Settings", IsOptional = true },
-            new FolderEntry { Path = "Sprites", IsOptional = true },
-            new FolderEntry { Path = "Audio", IsOptional = true },
-            new FolderEntry { Path = "Scenes", IsOptional = true },
-        };
-
+        public int SchemaVersion => _schemaVersion;
         public IReadOnlyList<FolderEntry> Folders => _folders;
 
+        /// <summary>Set when the stored entries could not be classified; null otherwise.</summary>
+        public MigrationResult PendingMigration { get; private set; }
+
         private static DirectoryStructureConfig _instance;
+
+        /// <summary>Forgets the cached instance so the next call loads from disk again.</summary>
+        internal static void ResetCache() => _instance = null;
 
         public static DirectoryStructureConfig GetOrCreateConfig()
         {
@@ -80,6 +54,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Config
             if (_instance == null)
             {
                 _instance = CreateInstance<DirectoryStructureConfig>();
+                _instance._schemaVersion = ModuleLayout.SchemaVersion;
 
                 var directory = Path.GetDirectoryName(ConfigPath);
                 if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
@@ -87,86 +62,81 @@ namespace Strada.Core.Editor.ModuleGenerator.Config
 
                 AssetDatabase.CreateAsset(_instance, ConfigPath);
                 AssetDatabase.SaveAssets();
+                return _instance;
             }
 
+            _instance.EnsureMigrated();
             return _instance;
         }
 
-        public List<string> GetFoldersForModule(ComponentSelection components)
+        /// <summary>
+        /// The entries to derive a preview from without creating the asset: the loaded
+        /// config's, or the defaults.
+        /// </summary>
+        internal static IReadOnlyList<FolderEntry> CurrentEntries()
         {
-            var result = new List<string>();
+            if (_instance != null) return _instance._folders;
+            var loaded = AssetDatabase.LoadAssetAtPath<DirectoryStructureConfig>(ConfigPath);
+            return loaded != null ? loaded._folders : ModuleLayout.DefaultEntries();
+        }
 
-            foreach (var folder in _folders)
+        private void EnsureMigrated()
+        {
+            var result = DirectoryLayoutMigration.Classify(_folders, _schemaVersion);
+            switch (result.Kind)
             {
-                if (folder.IsMandatory)
-                {
-                    result.Add(folder.Path);
-                    continue;
-                }
-
-                if (folder.RequiredComponent != ComponentType.None && IsComponentSelected(components, folder.RequiredComponent))
-                {
-                    result.Add(folder.Path);
-                }
+                case MigrationKind.UpToDate:
+                    if (_schemaVersion != ModuleLayout.SchemaVersion)
+                    {
+                        _schemaVersion = ModuleLayout.SchemaVersion;
+                        Save();
+                    }
+                    break;
+                case MigrationKind.Migrated:
+                    Apply(result);
+                    Debug.Log($"[Strada] Directory layout config migrated to schema {ModuleLayout.SchemaVersion}:\n  {string.Join("\n  ", result.Notes)}");
+                    break;
+                case MigrationKind.Ambiguous:
+                    PendingMigration = result;
+                    Debug.LogWarning($"[Strada] Directory layout config at '{AssetDatabase.GetAssetPath(this)}' needs a decision: {result.Notes[0]}");
+                    if (!Application.isBatchMode)
+                        EditorApplication.delayCall += () => DirectoryLayoutMigrationWindow.Open(this);
+                    break;
             }
-
-            return result;
         }
 
-        private bool IsComponentSelected(ComponentSelection components, ComponentType type)
+        /// <summary>Stores <paramref name="result"/>'s entries and stamps the schema.</summary>
+        internal void Apply(MigrationResult result)
         {
-            return type switch
-            {
-                ComponentType.ServiceInterface => components.ServiceInterface,
-                ComponentType.Service => components.Service,
-                ComponentType.Controller => components.Controller,
-                ComponentType.Commands => components.Commands,
-                ComponentType.Model => components.Model,
-                ComponentType.View => components.View,
-                ComponentType.EcsSystem => components.EcsSystem,
-                ComponentType.EcsComponent => components.EcsComponent,
-                ComponentType.EntityMediator => components.EntityMediator,
-                ComponentType.ConfigData => components.ConfigData,
-                ComponentType.ValueObject => components.ValueObject,
-                ComponentType.Events => components.Events,
-                ComponentType.Signals => components.Signals,
-                ComponentType.RuntimeTests => components.RuntimeTests,
-                ComponentType.EditorTests => components.EditorTests,
-                ComponentType.EditorScripts => components.EditorScripts,
-                _ => false
-            };
+            _folders = result.Entries;
+            _schemaVersion = ModuleLayout.SchemaVersion;
+            PendingMigration = null;
+            Save();
         }
-    }
 
-    [Serializable]
-    public class FolderEntry
-    {
-        public string Path;
-        public bool IsMandatory;
-        public bool IsOptional;
-        public ComponentType RequiredComponent = ComponentType.None;
-    }
+        private void Save()
+        {
+            EditorUtility.SetDirty(this);
+            AssetDatabase.SaveAssetIfDirty(this);
+        }
 
-    public enum ComponentType
-    {
-        None,
-        ModuleConfig,
-        AssemblyDefinition,
-        ServiceInterface,
-        Service,
-        Controller,
-        Commands,
-        Model,
-        View,
-        EcsSystem,
-        EcsComponent,
-        EntityMediator,
-        ConfigData,
-        ValueObject,
-        Events,
-        Signals,
-        RuntimeTests,
-        EditorTests,
-        EditorScripts
+        [MenuItem("Strada/Module Generator/Migrate Directory Config")]
+        private static void OpenMigration()
+        {
+            var config = GetOrCreateConfig();
+            if (config.PendingMigration == null)
+            {
+                EditorUtility.DisplayDialog("Strada", $"The directory layout config is at schema {config.SchemaVersion}; nothing to migrate.", "OK");
+                return;
+            }
+            DirectoryLayoutMigrationWindow.Open(config);
+        }
+
+        /// <summary>Every folder to create for <paramref name="components"/>, from this project's entries.</summary>
+        public List<string> GetFoldersForModule(ComponentSelection components) =>
+            ModuleLayout.FoldersFor(_folders, components);
+
+        /// <summary>The folder <paramref name="type"/>'s files go into, from this project's entries.</summary>
+        public string FolderFor(ComponentType type) => ModuleLayout.FolderFor(type, _folders);
     }
 }

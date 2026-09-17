@@ -67,6 +67,9 @@ PlayerSettings:
   scriptingBackend: {}
   gcIncremental: 1
   activeInputHandler: 0
+  # The play-through runner and its tests compile only behind this define (H-05).
+  scriptingDefineSymbols:
+    Standalone: STRADA_PLAYTHROUGH
 YAML
 
 # --- CI build helper (IL2CPP config cannot be set from the CLI) -------------

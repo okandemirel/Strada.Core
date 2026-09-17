@@ -28,7 +28,13 @@
   <ItemGroup>
     <!-- Package sources under test. Each must compile without UnityEngine. -->
     <Compile Include="../../Runtime/Play/PlaythroughVerdict.cs" Link="Runtime/Play/PlaythroughVerdict.cs" />
+    <Compile Include="../../Runtime/Play/PlaythroughIdentity.cs" Link="Runtime/Play/PlaythroughIdentity.cs" />
     <Compile Include="../../Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" Link="Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" />
+    <!-- The layout table the templates take their folders from, its selection model, and
+         the pure migration of older config assets to the current numbering. -->
+    <Compile Include="../../Editor/ModuleGenerator/Models/ModuleDefinition.cs" Link="Editor/ModuleGenerator/Models/ModuleDefinition.cs" />
+    <Compile Include="../../Editor/ModuleGenerator/Config/ModuleLayout.cs" Link="Editor/ModuleGenerator/Config/ModuleLayout.cs" />
+    <Compile Include="../../Editor/ModuleGenerator/Config/DirectoryLayoutMigration.cs" Link="Editor/ModuleGenerator/Config/DirectoryLayoutMigration.cs" />
     <!-- The factory generator itself, so its diagnostics can be exercised through a
          CSharpGeneratorDriver without a Unity project. -->
     <Compile Include="../../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="SourceGenerationECS/StradaFactoryGenerator.cs" />

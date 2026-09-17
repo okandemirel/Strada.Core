@@ -7,6 +7,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Correction plan, September 2026 (audit findings BLD/PLAY/DI/ECS/RT/ED/EDX/SG/CFG/DOC, H-01..H-07)
+
+#### Changed contracts
+
+- **ComponentStorage sync access completes pending jobs.** `Get`/`Set`/`Add`/`Remove`,
+  queries and `ForEach` on a storage with a scheduled job now `Complete` that job first
+  (`PendingJobs`); a second scheduled job takes the first as a dependency. Code that relied
+  on reading stale data while a job ran now waits (ECS-01).
+- **`IModuleBuilder.RegisterService<T>()` / `RegisterController<T>()`** register with member
+  injection; `IModuleBuilder`/`IContainerBuilder` gain `RegisterInstance(Type, object)`, and
+  `ModuleConfig.Install` registers the config under its concrete type — two assets of the
+  same config type in one bootstrapper are an error (DI-02).
+- **`IPoolable<T>.Pool`** replaces the pool lookup by GameObject: a pooled view is returned to
+  the pool that created it, and `ViewPool.Dispose` releases active views (RT-02/03).
+- **Reactive operator ownership.** Operators built through `Select`/`Where`/`CombineLatest`/
+  `Throttle`/`DistinctUntilChanged` are owned by the chain: a shared intermediate stays
+  alive while any branch or subscription uses it and disposes itself when the last one
+  goes. An operator constructed with `new` is never disposed by the chain (RT-05).
+- **`EventBus`**: tokens unsubscribe from the channel they subscribed to (a token issued
+  before `Clear()` can no longer remove a later subscription); `Clear()` empties retired
+  channels; new `Observer` hook (`IMessageObserver`) for tooling (RT-07, EDX-04).
+- **`EntityHandleRegistry`** attached to an `EntityManager` (as the bootstrapper and
+  `ECSBuilder` do) invalidates handles of destroyed entities (RT-06).
+- **`GameBootstrapper.State`** (`BootstrapState`: NotStarted/Initializing/Ready/Degraded/
+  Failed/ShutDown) replaces the single `IsInitialized` flag; a system that throws in
+  `Initialize` leaves the bootstrap `Degraded` and is listed in `InitializationFailures`;
+  a module that throws in `Initialize` still receives `Shutdown` (DI-07/08).
+- **Restore APIs** (`ComponentStore.RestoreComponentBoxed`, `EntityManager.ValidateRestoreState`,
+  Time Machine `WorldSnapshot.Restore`) validate the snapshot against the live world and
+  refuse a mismatch instead of writing a partial state (EDX-01).
+- **`ISystemTimingSource`** on `SystemScheduler` and `SystemRunner`; editor tools read both.
+- **Module generator layout** (CFG-01/02/03): one table, `ModuleLayout`, drives folders, files,
+  preview and validator. `ComponentType` values are explicit; **Commands is removed** (a
+  module has Controllers), its value 6 stays reserved; signal files are written to the
+  Events folder and the Signals folder entry is gone. `DirectoryStructureConfig` carries a
+  schema stamp; an unstamped asset that matches a default list the package once wrote is
+  migrated on load, anything else is left untouched and offered a migration window
+  (Strada ▸ Module Generator ▸ Migrate Directory Config).
+- **Generated `I{Name}Service` extends `IService`** (see Modules.md, best practice 6).
+- **Play-through runner moved to `Strada.Core.Play`** (`Runtime/Playthrough/`), compiled only
+  under `STRADA_PLAYTHROUGH`; `StradaPlayerBuilder -stradaPlaythrough 1` sets it for a build.
+  The contracts stay in `Strada.Core` (H-05).
+- **Source generators**: STRADA005 (by-ref constructor parameter) and STRADA006 (private/
+  protected containing type) replace a generated factory that did not compile; generated
+  9–16 component queries check for structural changes like the hand-written ones (SG-01/02).
+- **package.json**: minimum Unity 6000.3.22f1, entities 1.3.8, burst 1.8.24, collections
+  2.5.1, mathematics 1.3.2 — the versions the package is tested with; the three `Samples~`
+  entries that pointed at folders that do not exist are removed (DOC-02).
+
+#### Documentation
+
+- README and `Documentation~/Messaging.md` describe `EventBus` (events/signals/queries);
+  the `MessageBus`/`RegisterCommandHandler`/pooled `ICommand` examples never matched the
+  package. Marked samples are compiled against the shipped assembly in CI (DOC-01).
+- `Documentation~/Playthrough.md` documents the contracts, the runner, exit codes and the
+  headless builder (H-07).
+
+#### Tooling
+
+- CI: script gates (57 scenarios), generator DLL verification, Unity-free tests, naming gate
+  (`Tools/ci/naming-gate.sh`), whitespace format on the play-through sources; Unity job on
+  dispatch or `vars.STRADA_UNITY_CI`.
+
 ### BREAKING CHANGES — Phase 2B (v2.0)
 
 **This release drops the legacy reference-based unsubscribe API.** The

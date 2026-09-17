@@ -58,15 +58,23 @@ namespace Strada.Core.Editor.ModuleGenerator.Templates
             !Service ? null : ServiceInterface ? $"I{name}Service" : $"{name}Service";
     }
 
-    /// <summary>One generated file: its path relative to the module root, and its source.</summary>
+    /// <summary>
+    /// One generated file: which component it belongs to (that decides its folder), its
+    /// file name, its default path relative to the module root, and its source.
+    /// </summary>
     public readonly struct GeneratedFile
     {
+        public readonly Config.ComponentType Component;
+        public readonly string FileName;
+        /// <summary>Folder from the default <see cref="Config.ModuleLayout"/> plus the file name.</summary>
         public readonly string RelativePath;
         public readonly string Source;
 
-        public GeneratedFile(string relativePath, string source)
+        public GeneratedFile(Config.ComponentType component, string fileName, string source)
         {
-            RelativePath = relativePath;
+            Component = component;
+            FileName = fileName;
+            RelativePath = Config.ModuleLayout.FolderFor(component) + "/" + fileName;
             Source = source;
         }
     }
@@ -89,27 +97,30 @@ namespace Strada.Core.Editor.ModuleGenerator.Templates
         /// <summary>Every file the selection produces, in generation order.</summary>
         public static List<GeneratedFile> Files(string name, string ns, ModuleTemplateOptions o)
         {
+            // The folder of each file comes from ModuleLayout through the component it
+            // belongs to, so the config, the folder step, this list and the preview cannot
+            // disagree about where a file goes (CFG-03).
             var files = new List<GeneratedFile>(16);
-            void Add(bool enabled, string path, Func<string> source)
+            void Add(bool enabled, Config.ComponentType component, string fileName, Func<string> source)
             {
-                if (enabled) files.Add(new GeneratedFile(path, source()));
+                if (enabled) files.Add(new GeneratedFile(component, fileName, source()));
             }
 
-            Add(o.ModuleConfig, $"Scripts/{name}ModuleConfig.cs", () => ModuleConfig(name, ns, o));
-            Add(o.ServiceInterface, $"Scripts/Interfaces/I{name}Service.cs", () => ServiceInterface(name, ns, o));
-            Add(o.Service, $"Scripts/Services/{name}Service.cs", () => Service(name, ns, o));
-            Add(o.Controller, $"Scripts/Controllers/{name}Controller.cs", () => Controller(name, ns, o));
-            Add(o.Model, $"Scripts/Models/{name}Model.cs", () => Model(name, ns, o));
-            Add(o.View, $"Scripts/Views/{name}View.cs", () => View(name, ns, o));
-            Add(o.EcsSystem, $"Scripts/Systems/{name}System.cs", () => System(name, ns, o));
-            Add(o.EcsComponent, $"Scripts/Components/{name}Component.cs", () => Component(name, ns, o));
-            Add(o.EntityMediator, $"Scripts/Views/{name}Mediator.cs", () => Mediator(name, ns, o));
-            Add(o.ConfigData, $"Scripts/Data/UnityObjects/CD_{name}.cs", () => ConfigData(name, ns, o));
-            Add(o.ValueObject, $"Scripts/Data/ValueObjects/{name}Config.cs", () => ValueObject(name, ns, o));
-            Add(o.Events, $"Scripts/Events/{name}Events.cs", () => Events(name, ns, o));
-            Add(o.Signals, $"Scripts/Events/{name}Signals.cs", () => Signals(name, ns, o));
-            Add(o.RuntimeTests, $"Tests/Runtime/{name}Tests.cs", () => RuntimeTests(name, ns));
-            Add(o.EditorTests, $"Tests/Editor/{name}EditorTests.cs", () => EditorTests(name, ns));
+            Add(o.ModuleConfig, Config.ComponentType.ModuleConfig, $"{name}ModuleConfig.cs", () => ModuleConfig(name, ns, o));
+            Add(o.ServiceInterface, Config.ComponentType.ServiceInterface, $"I{name}Service.cs", () => ServiceInterface(name, ns, o));
+            Add(o.Service, Config.ComponentType.Service, $"{name}Service.cs", () => Service(name, ns, o));
+            Add(o.Controller, Config.ComponentType.Controller, $"{name}Controller.cs", () => Controller(name, ns, o));
+            Add(o.Model, Config.ComponentType.Model, $"{name}Model.cs", () => Model(name, ns, o));
+            Add(o.View, Config.ComponentType.View, $"{name}View.cs", () => View(name, ns, o));
+            Add(o.EcsSystem, Config.ComponentType.EcsSystem, $"{name}System.cs", () => System(name, ns, o));
+            Add(o.EcsComponent, Config.ComponentType.EcsComponent, $"{name}Component.cs", () => Component(name, ns, o));
+            Add(o.EntityMediator, Config.ComponentType.EntityMediator, $"{name}Mediator.cs", () => Mediator(name, ns, o));
+            Add(o.ConfigData, Config.ComponentType.ConfigData, $"CD_{name}.cs", () => ConfigData(name, ns, o));
+            Add(o.ValueObject, Config.ComponentType.ValueObject, $"{name}Config.cs", () => ValueObject(name, ns, o));
+            Add(o.Events, Config.ComponentType.Events, $"{name}Events.cs", () => Events(name, ns, o));
+            Add(o.Signals, Config.ComponentType.Signals, $"{name}Signals.cs", () => Signals(name, ns, o));
+            Add(o.RuntimeTests, Config.ComponentType.RuntimeTests, $"{name}Tests.cs", () => RuntimeTests(name, ns));
+            Add(o.EditorTests, Config.ComponentType.EditorTests, $"{name}EditorTests.cs", () => EditorTests(name, ns));
             return files;
         }
 
