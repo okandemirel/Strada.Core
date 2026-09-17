@@ -37,13 +37,26 @@ namespace Strada.Core.ECS.Reactive
             _entityManager.Clearing += OnClearing;
         }
 
+        // How many removal passes a destroy makes before giving up on an OnRemove callback
+        // that re-adds a component every time it is removed.
+        private const int MaxDestroyPasses = 8;
+
         private void OnEntityDestroying(Entity entity)
         {
-            // By index and up to the count at entry: a callback may add a storage, which is
-            // empty for this entity and needs no visit.
-            int count = _storageList.Count;
-            for (int i = 0; i < count; i++)
-                _storageList[i].Remove(entity.Index);
+            // An OnRemove callback can add a component back — to a storage this walk already
+            // passed, or to a storage it creates — and a single pass by index left it behind
+            // for the next entity issued this index. Walk again until a pass removes nothing.
+            for (int pass = 0; pass < MaxDestroyPasses; pass++)
+            {
+                bool removedAny = false;
+                for (int i = 0; i < _storageList.Count; i++)
+                    removedAny |= _storageList[i].Remove(entity.Index);
+                if (!removedAny)
+                    return;
+            }
+
+            UnityEngine.Debug.LogError(
+                $"[ReactiveEntityManager] An OnRemove callback keeps re-adding a component to entity {entity.Index} while it is being destroyed; gave up after {MaxDestroyPasses} passes.");
         }
 
         private void OnClearing()

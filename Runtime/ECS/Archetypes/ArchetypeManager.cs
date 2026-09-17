@@ -109,19 +109,24 @@ namespace Strada.Core.ECS.Archetypes
             // All or nothing: a descriptor that throws on the n-th entity rolls the first n-1
             // back too, so the caller's buffer never holds a mix of live handles and defaults
             // and the tracking count never drifts from the list.
+            // `created` counts entities actually written to the buffer, and is advanced only
+            // after the write: rolling back `<= created` used to reach one slot past the last
+            // write when CreateEntity itself threw, destroying whatever stale handle the
+            // caller's buffer held there.
             int created = 0;
             try
             {
-                for (; created < buffer.Length; created++)
+                while (created < buffer.Length)
                 {
                     var entity = _entities.CreateEntity();
                     buffer[created] = entity;
+                    created++;
                     descriptor.InitializeComponents(_entities, entity);
                 }
             }
             catch
             {
-                for (int i = 0; i <= created && i < buffer.Length; i++)
+                for (int i = 0; i < created; i++)
                 {
                     _entities.DestroyEntity(buffer[i]);
                     buffer[i] = default;

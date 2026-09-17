@@ -252,15 +252,27 @@ namespace Strada.Core.Sync
             _totalCreated = 0;
         }
 
+        private bool _disposing;
+
         public void Dispose()
         {
-            if (_disposed) return;
+            if (_disposed || _disposing) return;
 
             // Clear BEFORE the flag: Clear despawns the active views through Despawn, which
             // returns immediately once _disposed is set — so the flag-first order left every
-            // active view bound, registered and parented wherever it was (RT-02).
-            Clear();
-            _disposed = true;
+            // active view bound, registered and parented wherever it was (RT-02). A separate
+            // in-progress flag stops the chain Dispose → Clear → Unbind → OnUnbind →
+            // pool.Dispose from re-entering without end.
+            _disposing = true;
+            try
+            {
+                Clear();
+            }
+            finally
+            {
+                _disposed = true;
+                _disposing = false;
+            }
         }
     }
 

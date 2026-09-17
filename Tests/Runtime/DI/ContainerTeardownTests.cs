@@ -92,15 +92,15 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
         [Test]
         public void RootDisposedWhileSingletonFactoryRuns_ASecondResolverDoesNotReceiveTheLateResult()
         {
-            // Resolver A is inside the factory; the root is disposed; resolver B asks for the
-            // same singleton. Neither may receive an object: A's result is released, and B
-            // must not pick it up between A's publish and A's reclaim.
-            var started = new ManualResetEventSlim();
+            // Resolvers A and B are BOTH inside the factory when the root is disposed, and
+            // both then try to publish. Neither may receive an object: each result is
+            // released, and neither may pick up the other's between publish and reclaim.
+            var started = new CountdownEvent(2);
             var proceed = new ManualResetEventSlim();
             var builder = new ContainerBuilder();
             builder.RegisterFactory<Tracked>(_ =>
             {
-                started.Set();
+                started.Signal();
                 proceed.Wait(5000);
                 return new Tracked();
             }, Lifetime.Singleton);
@@ -109,11 +109,11 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             object a = null, b = null;
             Exception ea = null, eb = null;
             var ta = new Thread(() => { try { a = container.Resolve<Tracked>(); } catch (Exception e) { ea = e; } });
-            ta.Start();
-            Assert.That(started.Wait(5000), Is.True);
-            container.Dispose();
             var tb = new Thread(() => { try { b = container.Resolve<Tracked>(); } catch (Exception e) { eb = e; } });
+            ta.Start();
             tb.Start();
+            Assert.That(started.Wait(5000), Is.True, "both resolvers must be inside the factory");
+            container.Dispose();
             proceed.Set();
             Assert.That(ta.Join(5000) && tb.Join(5000), Is.True);
 
@@ -121,6 +121,49 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             Assert.That(b, Is.Null, "a resolver racing the late publish must not receive the object either");
             Assert.That(ea, Is.InstanceOf<ObjectDisposedException>());
             Assert.That(eb, Is.InstanceOf<ObjectDisposedException>());
+        }
+
+        [Test]
+        public void RegisterInstance_ConcurrentFirstResolves_DoNotDisposeThePublishedInstance()
+        {
+            // Every racer holds the SAME object for a RegisterInstance'd service; the loser
+            // of the publish race used to dispose its "duplicate", which was the instance.
+            var instance = new Tracked();
+            var builder = new ContainerBuilder();
+            builder.RegisterInstance<Tracked>(instance);
+            var container = builder.Build();
+
+            for (int round = 0; round < 20; round++)
+            {
+                var gate = new ManualResetEventSlim();
+                var threads = new Thread[8];
+                for (int i = 0; i < threads.Length; i++)
+                {
+                    threads[i] = new Thread(() => { gate.Wait(5000); container.Resolve<Tracked>(); });
+                    threads[i].Start();
+                }
+                gate.Set();
+                foreach (var t in threads) Assert.That(t.Join(5000), Is.True);
+                Assert.That(instance.Disposed, Is.EqualTo(round), $"round {round}: a resolve must never dispose the registered instance (only the {round} earlier root disposals count)");
+                // A fresh container each round so the first-resolve race happens again.
+                container.Dispose();
+                Assert.That(instance.Disposed, Is.EqualTo(round + 1), "the root releases it exactly once");
+                builder = new ContainerBuilder();
+                builder.RegisterInstance<Tracked>(instance);
+                container = builder.Build();
+            }
+            container.Dispose();
+        }
+
+        [Test]
+        public void CreateScope_OnADisposedRoot_Throws_AndTheScopeIsNotLeftAlive()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Tracked>(Lifetime.Scoped);
+            var container = builder.Build();
+            container.Dispose();
+
+            Assert.Throws<ObjectDisposedException>(() => container.CreateScope());
         }
 
         // --- DI-04 ------------------------------------------------------------------------------

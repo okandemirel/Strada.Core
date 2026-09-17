@@ -254,5 +254,62 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             protected override void OnBind() { }
             protected override void OnUnbind() { }
         }
+
+        private class DisposesItsPoolView : EntityView
+        {
+            public static System.Action OnUnbindHook;
+            public int UnbindCalls;
+            protected override void OnBind() { }
+            protected override void OnUnbind() { UnbindCalls++; OnUnbindHook?.Invoke(); }
+        }
+
+        /// <summary>
+        /// Dispose → Clear → Despawn → Unbind → OnUnbind → pool.Dispose again: the pool's
+        /// disposed flag is set only after Clear (RT-02), so this chain re-entered without end.
+        /// </summary>
+        [Test]
+        public void Dispose_ReenteredFromOnUnbind_CompletesOnce()
+        {
+            var prefab = new GameObject("ReentrantPrefab");
+            prefab.AddComponent<DisposesItsPoolView>();
+            try
+            {
+                var pool = new ViewPool<DisposesItsPoolView>(prefab, _container, _entityManager, _registry, _poolRoot, _activeRoot);
+                var view = pool.Spawn(_entityManager.CreateEntity());
+                DisposesItsPoolView.OnUnbindHook = () => pool.Dispose();
+
+                pool.Dispose();
+
+                Assert.That(view.UnbindCalls, Is.EqualTo(1));
+                Assert.That(pool.ActiveCount, Is.EqualTo(0));
+            }
+            finally
+            {
+                DisposesItsPoolView.OnUnbindHook = null;
+                Object.DestroyImmediate(prefab);
+            }
+        }
+
+        [Test]
+        public void Unbind_ReenteredFromOnUnbind_RunsOnce()
+        {
+            var go = new GameObject("ReentrantView");
+            try
+            {
+                var view = go.AddComponent<DisposesItsPoolView>();
+                view.Bind(_container, _entityManager, _entityManager.CreateEntity());
+                DisposesItsPoolView.OnUnbindHook = () => view.Unbind();
+
+                view.Unbind();
+
+                Assert.That(view.UnbindCalls, Is.EqualTo(1));
+                Assert.That(view.IsBound, Is.False);
+            }
+            finally
+            {
+                DisposesItsPoolView.OnUnbindHook = null;
+                Object.DestroyImmediate(go);
+            }
+        }
     }
 }

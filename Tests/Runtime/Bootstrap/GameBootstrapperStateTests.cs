@@ -41,6 +41,32 @@ namespace Strada.Core.Tests.Tests.Runtime.Bootstrap
             public override void Initialize(IServiceLocator services) => throw new InvalidOperationException("module refused to start");
         }
 
+        /// <summary>Acquires something (a counter stands in for it), then throws.</summary>
+        public class ThrowsAfterAcquiringModule : ModuleConfig
+        {
+            public static int ShutdownCalls;
+            public override void Initialize(IServiceLocator services) => throw new InvalidOperationException("threw after acquiring");
+            public override void Shutdown() => ShutdownCalls++;
+        }
+
+        /// <summary>Re-enters the bootstrapper's Shutdown from its own Shutdown.</summary>
+        public class ReentrantShutdownModule : ModuleConfig
+        {
+            public static GameBootstrapper Target;
+            public static int ShutdownCalls;
+            public override void Shutdown()
+            {
+                ShutdownCalls++;
+                typeof(GameBootstrapper).GetMethod("Shutdown", BindingFlags.NonPublic | BindingFlags.Instance).Invoke(Target, null);
+            }
+        }
+
+        /// <summary>Declares a system whose Initialize throws.</summary>
+        public class BrokenSystemModule : ModuleConfig
+        {
+            public void Declare() => EditorAddSystem(new SystemEntry(typeof(ThrowingSystem)));
+        }
+
         /// <summary>Destroys the bootstrapper from inside Initialize: an interrupted bootstrap.</summary>
         public class SelfDestructModule : ModuleConfig
         {
@@ -144,9 +170,52 @@ namespace Strada.Core.Tests.Tests.Runtime.Bootstrap
             Assert.That(GameBootstrapper.Services, Is.Null);
         }
 
+        [UnityTest]
+        public IEnumerator AModuleThatThrowsInInitialize_StillHasItsShutdownCalled()
+        {
+            LogAssert.ignoreFailingMessages = true;
+            ThrowsAfterAcquiringModule.ShutdownCalls = 0;
+            var b = Bootstrap(async: true, Module<ServiceModule>(0), Module<ThrowsAfterAcquiringModule>(1));
+            yield return UntilSettled(b);
+
+            Assert.That(b.State, Is.EqualTo(BootstrapState.Failed));
+            Assert.That(ThrowsAfterAcquiringModule.ShutdownCalls, Is.EqualTo(1),
+                "whatever the module acquired before it threw must get its release call");
+        }
+
+        [UnityTest]
+        public IEnumerator ShutdownReenteredFromAModule_TearsDownOnce()
+        {
+            ReentrantShutdownModule.ShutdownCalls = 0;
+            var b = Bootstrap(async: true, Module<ServiceModule>(0), Module<ReentrantShutdownModule>(1));
+            ReentrantShutdownModule.Target = b;
+            yield return UntilSettled(b);
+            Assert.That(b.State, Is.EqualTo(BootstrapState.Ready));
+
+            UnityEngine.Object.DestroyImmediate(_go);
+
+            Assert.That(ReentrantShutdownModule.ShutdownCalls, Is.EqualTo(1), "a re-entered Shutdown must not run the module list again");
+            Assert.That(TrackedService.Last.Disposed, Is.True);
+            Assert.That(GameBootstrapper.Services, Is.Null);
+        }
+
+        [UnityTest]
+        public IEnumerator ASystemThatFailsToInitialize_LeavesTheBootstrapDegraded()
+        {
+            LogAssert.ignoreFailingMessages = true;
+            var broken = Module<BrokenSystemModule>(0);
+            broken.Declare();
+            var b = Bootstrap(async: true, broken);
+            yield return UntilSettled(b);
+
+            Assert.That(b.State, Is.EqualTo(BootstrapState.Degraded));
+            Assert.That(b.IsInitialized, Is.True, "degraded still runs");
+            Assert.That(b.InitializationFailures, Is.Not.Empty);
+        }
+
         // --- DI-08: system initialization failures are reported, not swallowed -------------------
 
-        private sealed class ThrowingSystem : ISystem
+        public sealed class ThrowingSystem : ISystem
         {
             public void Initialize() => throw new InvalidOperationException("system refused to start");
             public void Update(float deltaTime) { }

@@ -150,19 +150,44 @@ namespace Strada.Core.ECS.Core
         /// <summary>Raised at the start of <see cref="Clear"/>, before any state is dropped.</summary>
         internal event Action Clearing;
 
+        // Indices whose EntityDestroying callbacks are running right now. A callback that
+        // destroys the same entity again (directly, or through another entity's callback)
+        // used to find it still live, recycle the index a second time and decrement the
+        // count twice; the second call is now a no-op.
+        private readonly HashSet<int> _destroying = new HashSet<int>();
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void DestroyEntity(Entity entity)
         {
             if (!Exists(entity))
                 return;
 
-            EntityDestroying?.Invoke(entity);
+            var destroying = EntityDestroying;
+            if (destroying != null && !RaiseDestroying(destroying, entity))
+                return;
 
             _store.RemoveEntity(entity.Index);
             _active[entity.Index] = 0;
             _recycledIndices.Add(entity.Index);
             _entityCount--;
             _destroyVersion++;
+        }
+
+        /// <summary>Runs the destroy callbacks; false when this entity is already mid-destroy.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool RaiseDestroying(Action<Entity> callbacks, Entity entity)
+        {
+            if (!_destroying.Add(entity.Index))
+                return false;
+            try
+            {
+                callbacks(entity);
+            }
+            finally
+            {
+                _destroying.Remove(entity.Index);
+            }
+            return true;
         }
 
         /// <summary>

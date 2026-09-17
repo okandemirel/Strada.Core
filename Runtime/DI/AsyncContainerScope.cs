@@ -189,6 +189,12 @@ namespace Strada.Core.DI
             await _initLock.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
+                // The scope may have died while this waited for the lock. The cached-initialized
+                // early return used to skip the check below, handing back an object the
+                // teardown had already disposed.
+                if (IsDisposed)
+                    throw new ObjectDisposedException(nameof(AsyncContainerScope));
+
                 if (_initialized.TryGetValue(instance, out _))
                     return;
 

@@ -353,6 +353,12 @@ namespace Strada.Core.Communication
             {
                 Array.Clear(_signalHandlers, 0, _signalHandlers.Length);
                 Array.Clear(_queryHandlers, 0, _queryHandlers.Length);
+                // Empty each retired channel too. A token issued before the Clear keeps its
+                // channel reachable (it unsubscribes from that channel, see Subscribe), and
+                // with the handlers left in place that one token kept every other handler on
+                // the channel — and whatever they captured — alive as well.
+                for (int i = 0; i < _eventChannels.Length; i++)
+                    (_eventChannels[i] as IEventChannel)?.Clear();
                 Array.Clear(_eventChannels, 0, _eventChannels.Length);
                 Array.Clear(_asyncSignalHandlers, 0, _asyncSignalHandlers.Length);
                 Array.Clear(_asyncQueryHandlers, 0, _asyncQueryHandlers.Length);
@@ -600,9 +606,20 @@ namespace Strada.Core.Communication
             }
         }
 
-        private sealed class EventChannel<T>
+        private interface IEventChannel
+        {
+            void Clear();
+        }
+
+        private sealed class EventChannel<T> : IEventChannel
         {
             private const int MaxLoggedFailures = 3;
+
+            public void Clear()
+            {
+                lock (_lock)
+                    Volatile.Write(ref _snapshot, HandlerSnapshot<T>.Empty);
+            }
 
             private HandlerSnapshot<T> _snapshot = HandlerSnapshot<T>.Empty;
             private readonly object _lock = new object();

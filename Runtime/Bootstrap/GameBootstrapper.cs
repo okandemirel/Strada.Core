@@ -370,6 +370,15 @@ namespace Strada.Core.Bootstrap
                 {
                     StradaLog.LogError($"Failed to initialize module {module.ModuleName}: {ex.Message}", LogModule.Bootstrap);
                     _initializationError = ex;
+                    // The module may have acquired something before it threw — a player-loop
+                    // callback, a subscription. It never reached the shutdown list, so its
+                    // Shutdown was never called and those stayed behind. Contract: Shutdown
+                    // must tolerate a partially completed Initialize.
+                    try { module.Shutdown(); }
+                    catch (Exception shutdownEx)
+                    {
+                        StradaLog.LogError($"Error shutting down module {module.ModuleName} after a failed Initialize: {shutdownEx.Message}", LogModule.Bootstrap);
+                    }
                     yield break;
                 }
 
@@ -481,6 +490,8 @@ namespace Strada.Core.Bootstrap
 
         private void Shutdown()
         {
+            if (_tearingDown) return;
+
             switch (_state)
             {
                 case BootstrapState.NotStarted:
@@ -507,7 +518,26 @@ namespace Strada.Core.Bootstrap
             Log("=== Strada Framework Shutdown Complete ===");
         }
 
+        // True while DisposeResources runs. The terminal state is assigned only afterwards,
+        // so a module Shutdown (or a service Dispose) that destroyed this object re-entered
+        // Shutdown through OnDestroy and started the whole teardown again from the top.
+        private bool _tearingDown;
+
         private void DisposeResources()
+        {
+            if (_tearingDown) return;
+            _tearingDown = true;
+            try
+            {
+                DisposeResourcesCore();
+            }
+            finally
+            {
+                _tearingDown = false;
+            }
+        }
+
+        private void DisposeResourcesCore()
         {
             for (int i = _initializedModuleConfigs.Count - 1; i >= 0; i--)
             {

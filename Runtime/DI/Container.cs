@@ -171,7 +171,21 @@ namespace Strada.Core.DI
             var scope = new ContainerScope(this, _factories, _scopedFactories, _lifetimes, _typeIdToIndex, _maxTypeId, _singletons);
             var handle = new WeakReference<ContainerScope>(scope);
             scope.AttachOwnerHandle(handle);
-            lock (_lock) _scopes.Add(handle);
+            // The disposed check and the registration are one atomic step: with the check
+            // outside the lock, a Dispose that ran in between had already walked the
+            // outstanding scopes, and this one stayed alive, resolving scoped services from
+            // a dead container.
+            bool dead;
+            lock (_lock)
+            {
+                dead = _disposed;
+                if (!dead) _scopes.Add(handle);
+            }
+            if (dead)
+            {
+                scope.Dispose();
+                ThrowDisposed();
+            }
             return scope;
         }
 
@@ -558,7 +572,11 @@ namespace Strada.Core.DI
                             }
                             ThrowDisposed();
                         }
-                        if (duplicate is IDisposable d) d.Dispose();
+                        // The loser releases only an object of its own making. For a
+                        // RegisterInstance'd service both racers hold the SAME object, and
+                        // disposing the "duplicate" disposed the published instance.
+                        if (containerOwnsInstance && duplicate is IDisposable d && !ReferenceEquals(duplicate, published))
+                            d.Dispose();
 
                         return published;
                     };

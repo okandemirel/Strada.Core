@@ -148,41 +148,34 @@ namespace Strada.Core.DI
 
                 var instance = _scopedFactories[index](this);
 
-                var prev = Interlocked.CompareExchange(ref _scopedInstances[index], instance, null);
+                // Publish and record as ONE step under the disposer's lock. Publishing first
+                // (CAS) and recording afterwards left a window in which another thread could
+                // find this instance in its slot, build a consumer of it and record THAT
+                // first — so teardown released the dependency before its consumer. It also
+                // meant a slot could hold an instance the list did not know about. Creation
+                // stays outside the lock: the factory is user code.
+                object prev;
+                bool dead;
+                lock (_disposeLock)
+                {
+                    dead = _disposed;
+                    prev = dead ? DisposedSlot : Volatile.Read(ref _scopedInstances[index]);
+                    if (!dead && prev == null)
+                    {
+                        Volatile.Write(ref _scopedInstances[index], instance);
+                        if (instance is IDisposable owned)
+                            (_acquired ??= new List<IDisposable>(8)).Add(owned);
+                    }
+                }
+
                 if (prev != null)
                 {
+                    // Lost to a concurrent resolve, or the scope died while the factory ran:
+                    // this instance was never published, so it is released here, exactly once.
                     (instance as IDisposable)?.Dispose();
                     if (ReferenceEquals(prev, DisposedSlot))
                         throw new ObjectDisposedException(nameof(ContainerScope));
                     return prev;
-                }
-
-                // Dispose() may have started between the _disposed check above and the CAS. If it
-                // has, claim the slot back so this instance is disposed exactly once — either here,
-                // or by the disposer if it already swapped the sentinel in.
-                if (_disposed)
-                {
-                    var claimed = Interlocked.CompareExchange(ref _scopedInstances[index], DisposedSlot, instance);
-                    if (ReferenceEquals(claimed, instance))
-                        (instance as IDisposable)?.Dispose();
-                    throw new ObjectDisposedException(nameof(ContainerScope));
-                }
-
-                // Published. Record the acquisition so teardown releases it in reverse order.
-                if (instance is IDisposable owned)
-                {
-                    lock (_disposeLock)
-                    {
-                        if (_disposed)
-                        {
-                            // The disposer ran between the check above and this lock; it walked
-                            // the slots (and found this one) but not the list. Release here.
-                            var claimed = Interlocked.CompareExchange(ref _scopedInstances[index], DisposedSlot, instance);
-                            if (ReferenceEquals(claimed, instance)) owned.Dispose();
-                            throw new ObjectDisposedException(nameof(ContainerScope));
-                        }
-                        (_acquired ??= new List<IDisposable>(8)).Add(owned);
-                    }
                 }
 
                 return instance;
@@ -266,9 +259,9 @@ namespace Strada.Core.DI
                     // Swap in the sentinel rather than null: a concurrent resolve that already
                     // passed the _disposed check must fail its CAS on a slot we have walked past.
                     var instance = Interlocked.Exchange(ref _scopedInstances[i], DisposedSlot);
-                    // An instance in a slot but not on the list was published by a resolve that
-                    // had not yet recorded it; that resolve will see _disposed and throw, so it
-                    // is released here.
+                    // Publish and record happen together under this lock, so a slot instance
+                    // missing from the list cannot occur any more; kept as a backstop so a
+                    // future change to the publish path cannot turn into a leak.
                     if (instance is IDisposable d && !ReferenceEquals(instance, DisposedSlot)
                         && (listed == null || !listed.Contains(d)))
                         unlisted.Add(d);

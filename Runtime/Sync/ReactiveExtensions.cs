@@ -18,7 +18,10 @@ namespace Strada.Core.Sync
         /// disposes itself only when nothing subscribes to it any more: an intermediate shared
         /// by two branches (<c>shared = src.Select(f); left = shared.Where(p); right =
         /// shared.Select(g)</c>) used to be disposed by the first branch to go, which silently
-        /// froze the other (RT-05).
+        /// froze the other (RT-05). Once released, the LAST remaining subscription to go
+        /// completes the disposal — a deferred release used to be forgotten, leaving the
+        /// intermediate subscribed to its root forever. An operator the caller built with
+        /// <c>new</c> (not <c>OwnedByChain</c>) ignores the call: it is the caller's to dispose.
         /// </summary>
         void ReleaseDownstream();
     }
@@ -30,7 +33,9 @@ namespace Strada.Core.Sync
             this IReadOnlyReactiveProperty<TSource> source,
             Func<TSource, TResult> selector)
         {
-            return new MappedProperty<TSource, TResult>(source, selector, ownsSource: true);
+            var op = new MappedProperty<TSource, TResult>(source, selector, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -38,7 +43,9 @@ namespace Strada.Core.Sync
             this IReadOnlyReactiveProperty<T> source,
             Func<T, bool> predicate)
         {
-            return new FilteredProperty<T>(source, predicate, ownsSource: true);
+            var op = new FilteredProperty<T>(source, predicate, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -47,7 +54,9 @@ namespace Strada.Core.Sync
             IReadOnlyReactiveProperty<T2> source2,
             Func<T1, T2, TResult> combiner)
         {
-            return new CombinedProperty<T1, T2, TResult>(source1, source2, combiner, ownsSources: true);
+            var op = new CombinedProperty<T1, T2, TResult>(source1, source2, combiner, ownsSources: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -57,7 +66,9 @@ namespace Strada.Core.Sync
             IReadOnlyReactiveProperty<T3> source3,
             Func<T1, T2, T3, TResult> combiner)
         {
-            return new CombinedProperty<T1, T2, T3, TResult>(source1, source2, source3, combiner, ownsSources: true);
+            var op = new CombinedProperty<T1, T2, T3, TResult>(source1, source2, source3, combiner, ownsSources: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -65,14 +76,18 @@ namespace Strada.Core.Sync
             this IReadOnlyReactiveProperty<T> source,
             float intervalSeconds)
         {
-            return new ThrottledProperty<T>(source, intervalSeconds, ownsSource: true);
+            var op = new ThrottledProperty<T>(source, intervalSeconds, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static DistinctProperty<T> DistinctUntilChanged<T>(
             this IReadOnlyReactiveProperty<T> source)
         {
-            return new DistinctProperty<T>(source, ownsSource: true);
+            var op = new DistinctProperty<T>(source, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -95,8 +110,8 @@ namespace Strada.Core.Sync
         /// <summary>
         /// Lets go of <paramref name="source"/> if it is an operator this API created: the
         /// source disposes itself once no subscriber remains. A source the caller owns — a
-        /// plain ReactiveProperty, or an operator the caller built with <c>new</c> — is left
-        /// alone.
+        /// plain ReactiveProperty, or an operator the caller built with <c>new</c>, which is
+        /// never marked <c>OwnedByChain</c> — is left alone.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static void ReleaseIfOperator(object source)
@@ -154,7 +169,7 @@ namespace Strada.Core.Sync
             return new Strada.Core.SubscriptionToken(() =>
             {
                 _handlers = ReactiveHandlers.Remove(_handlers, handler);
-                _subscribers--;
+                if (--_subscribers <= 0 && _released) Dispose();
             });
         }
 
@@ -166,10 +181,16 @@ namespace Strada.Core.Sync
         }
 
         private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
 
         /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
         void IReactiveOperator.ReleaseDownstream()
         {
+            if (!OwnedByChain) return;
+            _released = true;
             if (_subscribers <= 0) Dispose();
         }
 
@@ -231,7 +252,7 @@ namespace Strada.Core.Sync
             return new Strada.Core.SubscriptionToken(() =>
             {
                 _handlers = ReactiveHandlers.Remove(_handlers, handler);
-                _subscribers--;
+                if (--_subscribers <= 0 && _released) Dispose();
             });
         }
 
@@ -243,10 +264,16 @@ namespace Strada.Core.Sync
         }
 
         private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
 
         /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
         void IReactiveOperator.ReleaseDownstream()
         {
+            if (!OwnedByChain) return;
+            _released = true;
             if (_subscribers <= 0) Dispose();
         }
 
@@ -317,7 +344,7 @@ namespace Strada.Core.Sync
             return new Strada.Core.SubscriptionToken(() =>
             {
                 _handlers = ReactiveHandlers.Remove(_handlers, handler);
-                _subscribers--;
+                if (--_subscribers <= 0 && _released) Dispose();
             });
         }
 
@@ -329,10 +356,16 @@ namespace Strada.Core.Sync
         }
 
         private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
 
         /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
         void IReactiveOperator.ReleaseDownstream()
         {
+            if (!OwnedByChain) return;
+            _released = true;
             if (_subscribers <= 0) Dispose();
         }
 
@@ -414,7 +447,7 @@ namespace Strada.Core.Sync
             return new Strada.Core.SubscriptionToken(() =>
             {
                 _handlers = ReactiveHandlers.Remove(_handlers, handler);
-                _subscribers--;
+                if (--_subscribers <= 0 && _released) Dispose();
             });
         }
 
@@ -426,10 +459,16 @@ namespace Strada.Core.Sync
         }
 
         private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
 
         /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
         void IReactiveOperator.ReleaseDownstream()
         {
+            if (!OwnedByChain) return;
+            _released = true;
             if (_subscribers <= 0) Dispose();
         }
 
@@ -536,7 +575,7 @@ namespace Strada.Core.Sync
             return new Strada.Core.SubscriptionToken(() =>
             {
                 _handlers = ReactiveHandlers.Remove(_handlers, handler);
-                _subscribers--;
+                if (--_subscribers <= 0 && _released) Dispose();
             });
         }
 
@@ -548,10 +587,16 @@ namespace Strada.Core.Sync
         }
 
         private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
 
         /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
         void IReactiveOperator.ReleaseDownstream()
         {
+            if (!OwnedByChain) return;
+            _released = true;
             if (_subscribers <= 0) Dispose();
         }
 
@@ -609,7 +654,7 @@ namespace Strada.Core.Sync
             return new Strada.Core.SubscriptionToken(() =>
             {
                 _handlers = ReactiveHandlers.Remove(_handlers, handler);
-                _subscribers--;
+                if (--_subscribers <= 0 && _released) Dispose();
             });
         }
 
@@ -621,10 +666,16 @@ namespace Strada.Core.Sync
         }
 
         private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
 
         /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
         void IReactiveOperator.ReleaseDownstream()
         {
+            if (!OwnedByChain) return;
+            _released = true;
             if (_subscribers <= 0) Dispose();
         }
 

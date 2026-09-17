@@ -58,20 +58,32 @@ namespace Strada.Core.Sync
             OnBind();
         }
 
+        private bool _unbinding;
+
         public void Unbind()
         {
-            if (!_bound) return;
+            // _bound stays true during OnUnbind so the override can still read the entity;
+            // the separate flag keeps an OnUnbind that unbinds again (directly, or through a
+            // pool it disposes) from running the whole sequence twice.
+            if (!_bound || _unbinding) return;
+            _unbinding = true;
 
-            OnUnbind();
+            try
+            {
+                OnUnbind();
 
-            foreach (var binding in _bindings)
-                binding.Dispose();
-            _bindings.Clear();
-
-            _entity = default;
-            _entityManager = null;
-            _container = null;
-            _bound = false;
+                foreach (var binding in _bindings)
+                    binding.Dispose();
+                _bindings.Clear();
+            }
+            finally
+            {
+                _entity = default;
+                _entityManager = null;
+                _container = null;
+                _bound = false;
+                _unbinding = false;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
