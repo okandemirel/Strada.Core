@@ -865,9 +865,23 @@ namespace Strada.Core.Editor.Windows
 
             if (_liveSnapshot != null && World.Current != null)
             {
-                _liveSnapshot.Restore(World.Current);
+                ReportRestore(_liveSnapshot.Restore(World.Current), "live state");
                 _liveSnapshot = null;
             }
+        }
+
+        /// <summary>
+        /// A restore that could not be applied, or applied with losses, is a debugging tool
+        /// corrupting the state it is meant to show; it must be loud.
+        /// </summary>
+        private static void ReportRestore(RestoreResult result, string what)
+        {
+            if (result.Succeeded) return;
+            var detail = string.Join("\n  ", result.Errors);
+            if (!result.Applied)
+                Debug.LogError($"[TimeMachine] Snapshot rejected; the {what} was left unchanged:\n  {detail}");
+            else
+                Debug.LogError($"[TimeMachine] Restored {what} with {result.Errors.Count} component error(s) ({result.ComponentsRestored} restored):\n  {detail}");
         }
 
         private void Step(int frames)
@@ -936,7 +950,7 @@ namespace Strada.Core.Editor.Windows
         private void RestoreSnapshot(WorldSnapshot snapshot)
         {
             if (World.Current == null) return;
-            snapshot.Restore(World.Current);
+            ReportRestore(snapshot.Restore(World.Current), $"frame {_playbackFrame}");
         }
     }
 
@@ -1031,24 +1045,72 @@ namespace Strada.Core.Editor.Windows
             }
         }
 
-        public void Restore(World world)
+        /// <summary>
+        /// Puts the world back to this snapshot, in two steps: everything is validated
+        /// against the live store first, and only a snapshot that passes replaces the world.
+        /// A snapshot that fails validation leaves the live world untouched. Errors during
+        /// the apply step (a component the storage refuses) are collected, not swallowed.
+        /// </summary>
+        /// <remarks>
+        /// This used to call RestoreState — which clears every component storage — and then
+        /// SetComponentBoxed for each captured value. Set requires the entity to already hold
+        /// the component, so on the emptied storage it threw for every value, the wrapper
+        /// turned each throw into a warning, and the entity came back with no components at
+        /// all (EDX-01).
+        /// </remarks>
+        public RestoreResult Restore(World world)
         {
             var entityManager = world.EntityManager;
+            var result = new RestoreResult();
 
+            // Step 1: validate, touching nothing.
+            var problem = EntityManager.ValidateRestoreState(NextEntityIndex, ActiveIndices, Versions);
+            if (problem != null)
+            {
+                result.Errors.Add("entity state: " + problem);
+                return result;
+            }
+            var live = new HashSet<int>(ActiveIndices);
+            foreach (var kvp in _entityData)
+            {
+                if (!live.Contains(kvp.Key))
+                {
+                    result.Errors.Add($"entity {kvp.Key} has component data but is not in the active set");
+                    continue;
+                }
+                foreach (var compKvp in kvp.Value)
+                {
+                    var reason = entityManager.Store.ValidateRestoreComponentBoxed(compKvp.Key, compKvp.Value);
+                    if (reason != null) result.Errors.Add($"entity {kvp.Key}: {reason}");
+                }
+            }
+            if (result.Errors.Count > 0) return result;
+
+            // Step 2: apply.
             entityManager.RestoreState(NextEntityIndex, ActiveIndices, Versions);
+            result.Applied = true;
 
             foreach (var kvp in _entityData)
             {
-                int entityId = kvp.Key;
-                var components = kvp.Value;
-
-                foreach (var compKvp in components)
+                foreach (var compKvp in kvp.Value)
                 {
-                    var type = compKvp.Key;
-                    var value = compKvp.Value;
-                    entityManager.Store.SetComponentBoxed(entityId, type, value);
+                    if (entityManager.Store.RestoreComponentBoxed(kvp.Key, compKvp.Key, compKvp.Value, out var error))
+                        result.ComponentsRestored++;
+                    else
+                        result.Errors.Add($"entity {kvp.Key}: {error}");
                 }
             }
+            return result;
         }
+    }
+
+    /// <summary>What a <see cref="WorldSnapshot.Restore"/> did, and what it could not do.</summary>
+    public sealed class RestoreResult
+    {
+        /// <summary>False when validation rejected the snapshot and the live world was left as it was.</summary>
+        public bool Applied;
+        public int ComponentsRestored;
+        public readonly List<string> Errors = new List<string>();
+        public bool Succeeded => Applied && Errors.Count == 0;
     }
 }

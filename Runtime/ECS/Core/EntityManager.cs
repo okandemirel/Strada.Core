@@ -421,37 +421,78 @@ namespace Strada.Core.ECS.Core
             _versions = newVersions;
             _active = newActive;
         }
+        /// <summary>
+        /// Checks a snapshot's entity state without touching this manager. Returns null when
+        /// <see cref="RestoreState"/> would accept it, otherwise the reason it would not.
+        /// A caller that restores in two steps (validate everything, then apply) uses this
+        /// so a bad snapshot never costs the world that was live before the restore.
+        /// </summary>
+        public static string ValidateRestoreState(int nextEntityIndex, int[] activeIndices, int[] versions)
+        {
+            if (activeIndices == null) return "activeIndices is null";
+            if (versions == null) return "versions is null";
+            if (nextEntityIndex < 1 || nextEntityIndex > MaxEntityCapacity)
+                return $"nextEntityIndex must be in [1, {MaxEntityCapacity}] (got {nextEntityIndex})";
+            // CaptureState writes exactly [0, nextEntityIndex) versions; anything shorter
+            // leaves live entities without a version, anything longer describes indices the
+            // snapshot says were never issued.
+            if (versions.Length != nextEntityIndex)
+                return $"versions.Length must equal nextEntityIndex ({nextEntityIndex}), got {versions.Length}";
+            if (activeIndices.Length >= nextEntityIndex)
+                return $"{activeIndices.Length} active indices cannot fit below nextEntityIndex {nextEntityIndex}";
+
+            var seen = new HashSet<int>(activeIndices.Length);
+            for (int i = 0; i < activeIndices.Length; i++)
+            {
+                int idx = activeIndices[i];
+                // Index 0 is never issued; anything at or above nextEntityIndex was never
+                // issued either; a duplicate would count one entity twice.
+                if (idx < 1 || idx >= nextEntityIndex)
+                    return $"active index {idx} is outside [1, {nextEntityIndex})";
+                if (!seen.Add(idx))
+                    return $"active index {idx} appears more than once";
+                if (versions[idx] < 1)
+                    return $"active index {idx} has version {versions[idx]}; a live entity's version is at least 1";
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Replaces this manager's entity state with a snapshot's. The whole input is validated
+        /// before anything is cleared (<see cref="ValidateRestoreState"/>): a duplicate index,
+        /// an index at or beyond nextEntityIndex, or a versions array of the wrong length used
+        /// to be accepted after the live world had already been wiped, leaving EntityCount,
+        /// Exists and enumeration disagreeing with each other (ECS-05). Component data is not
+        /// restored here; see <see cref="ComponentStore.RestoreComponentBoxed"/>.
+        /// </summary>
         public void RestoreState(int nextEntityIndex, int[] activeIndices, int[] versions)
         {
-            if (activeIndices == null) throw new ArgumentNullException(nameof(activeIndices));
-            if (versions == null) throw new ArgumentNullException(nameof(versions));
-            if (nextEntityIndex < 1 || nextEntityIndex > MaxEntityCapacity)
-                throw new ArgumentOutOfRangeException(nameof(nextEntityIndex),
-                    $"nextEntityIndex must be in [1, {MaxEntityCapacity}] (got {nextEntityIndex}).");
+            var problem = ValidateRestoreState(nextEntityIndex, activeIndices, versions);
+            if (problem != null) throw new ArgumentException($"Snapshot rejected: {problem}.");
 
             Clear();
 
             EnsureCapacity(nextEntityIndex);
             _nextEntityIndex = nextEntityIndex;
 
+            for (int i = 0; i < versions.Length; i++)
+                _versions[i] = versions[i];
+
             for (int i = 0; i < activeIndices.Length; i++)
             {
-                int idx = activeIndices[i];
-                // Unsigned compare rejects negatives and the upper bound in one branch — a
-                // negative index here would otherwise be an arbitrary-offset 1-byte write.
-                if ((uint)idx < (uint)_active.Length)
-                {
-                    _active[idx] = 1;
-                    _entityCount++;
-                }
+                _active[activeIndices[i]] = 1;
+                _entityCount++;
             }
 
-            for (int i = 0; i < versions.Length; i++)
+            // Every index below nextEntityIndex that is not live was issued once and destroyed
+            // before the snapshot. Clear() emptied the free list, so without this the next
+            // CreateEntity took a fresh index past nextEntityIndex and every restore grew the
+            // index space and the sparse sets a little more (ECS-04). Pushed in descending
+            // order so the lowest index is reissued first, as it would have been.
+            for (int i = nextEntityIndex - 1; i >= 1; i--)
             {
-                if (i < _versions.Length)
-                {
-                    _versions[i] = versions[i];
-                }
+                if (_active[i] == 0)
+                    _recycledIndices.Add(i);
             }
         }
         public void CaptureState(out int nextEntityIndex, out int[] activeIndices, out int[] versions)

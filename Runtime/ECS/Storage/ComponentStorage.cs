@@ -21,6 +21,10 @@ namespace Strada.Core.ECS.Storage
     {
         object GetBoxed(int entityIndex);
         void SetBoxed(int entityIndex, object value);
+        /// <summary>True when <paramref name="value"/> is a boxed instance of this storage's component type.</summary>
+        bool AcceptsBoxed(object value);
+        /// <summary>Writes the value whether or not the entity already holds the component: Set when it does, Add when it does not.</summary>
+        void RestoreBoxed(int entityIndex, object value);
     }
 
     /// <summary>
@@ -160,6 +164,19 @@ namespace Strada.Core.ECS.Storage
         /// <inheritdoc/>
         void IBoxedComponentAccess.SetBoxed(int entityIndex, object value) =>
             _sparseSet.Set(entityIndex, (T)value);
+
+        /// <inheritdoc/>
+        bool IBoxedComponentAccess.AcceptsBoxed(object value) => value is T;
+
+        /// <inheritdoc/>
+        void IBoxedComponentAccess.RestoreBoxed(int entityIndex, object value)
+        {
+            var typed = (T)value;
+            if (_sparseSet.Contains(entityIndex))
+                _sparseSet.Set(entityIndex, typed);
+            else
+                Add(entityIndex, typed);
+        }
 
         public IReadOnlyList<int> GetEntityIndices()
         {
@@ -410,6 +427,69 @@ namespace Strada.Core.ECS.Storage
             catch (Exception e)
             {
                 UnityEngine.Debug.LogWarning($"[Strada] Failed to set component {componentType.Name} for entity {entityIndex}: {e.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Checks that <paramref name="value"/> could be restored as a <paramref name="componentType"/>
+        /// component, without touching the store. Null when it can; otherwise the reason.
+        /// </summary>
+        public string ValidateRestoreComponentBoxed(Type componentType, object value)
+        {
+            if (componentType == null) return "component type is null";
+            if (value == null) return $"{componentType.Name}: value is null";
+            if (_storages.TryGetValue(componentType, out var storage))
+            {
+                if (!(storage is IBoxedComponentAccess boxed)) return $"{componentType.Name}: storage does not support boxed access";
+                if (!boxed.AcceptsBoxed(value)) return $"{componentType.Name}: value is a {value.GetType().Name}";
+                return null;
+            }
+            if (!componentType.IsValueType || !typeof(IComponent).IsAssignableFrom(componentType))
+                return $"{componentType.Name}: not an unmanaged IComponent";
+            if (!componentType.IsInstanceOfType(value))
+                return $"{componentType.Name}: value is a {value.GetType().Name}";
+            return null;
+        }
+
+        /// <summary>
+        /// Writes a boxed component onto an entity for a restore: adds the component when the
+        /// entity does not hold it, overwrites it when it does, and creates the storage when
+        /// the type has none yet. <see cref="SetComponentBoxed"/> could only overwrite, so a
+        /// snapshot restored after <see cref="EntityManager.RestoreState"/> (which clears every
+        /// storage) threw for every component, the wrapper turned the throw into a warning, and
+        /// the entity came back with no components at all (EDX-01). Returns false with the
+        /// reason instead of logging and continuing.
+        /// </summary>
+        public bool RestoreComponentBoxed(int entityIndex, Type componentType, object value, out string error)
+        {
+            error = ValidateRestoreComponentBoxed(componentType, value);
+            if (error != null) return false;
+
+            if (!_storages.TryGetValue(componentType, out var storage))
+            {
+                try
+                {
+                    // The generic GetOrCreateStorage<T> is the only place a storage is made;
+                    // a snapshot names its types as System.Type, so go through it by reflection.
+                    var create = typeof(ComponentStore).GetMethod(nameof(GetOrCreateStorage)).MakeGenericMethod(componentType);
+                    storage = (IComponentStorage)create.Invoke(this, null);
+                }
+                catch (Exception e)
+                {
+                    error = $"{componentType.Name}: could not create storage: {(e.InnerException ?? e).Message}";
+                    return false;
+                }
+            }
+
+            try
+            {
+                ((IBoxedComponentAccess)storage).RestoreBoxed(entityIndex, value);
+                return true;
+            }
+            catch (Exception e)
+            {
+                error = $"{componentType.Name} on entity {entityIndex}: {e.Message}";
+                return false;
             }
         }
     }
