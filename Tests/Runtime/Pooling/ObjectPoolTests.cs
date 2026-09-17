@@ -106,5 +106,123 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
             pool.Despawn(b);
             Assert.AreEqual(0, pool.ActiveCount);
         }
+
+        // --- the framework's own PooledObject<T>, whose Dispose IS ReturnToPool -------------------
+        // RT-01: a full pool discarding a PooledObject called Dispose, which called Despawn,
+        // which found the instance not in the pool, ran OnDespawn again, found the pool still
+        // full, called Dispose again... The fixture caps the recursion so the red state of this
+        // test reports a failure instead of taking the test runner down with a stack overflow.
+
+        private sealed class Pooled : PooledObject<Pooled>
+        {
+            public int Spawns;
+            public int Despawns;
+
+            public override void OnSpawn() => Spawns++;
+
+            public override void OnDespawn()
+            {
+                Despawns++;
+                if (Despawns > 8)
+                    throw new System.InvalidOperationException("OnDespawn re-entered: Despawn -> Dispose -> ReturnToPool -> Despawn");
+            }
+        }
+
+        private sealed class DisposableItem : System.IDisposable
+        {
+            public int Disposals;
+            public void Dispose() => Disposals++;
+        }
+
+        [Test]
+        public void FullPool_DiscardingAPooledObject_DoesNotRecurse()
+        {
+            var pool = new ObjectPool<Pooled>(() => new Pooled(), 0, maxSize: 1);
+
+            var a = pool.Spawn();
+            var b = pool.Spawn();
+            a.ReturnToPool();          // fills the pool
+            b.ReturnToPool();          // pool full: b is discarded
+
+            Assert.AreEqual(1, b.Despawns, "OnDespawn must run exactly once for the discarded instance");
+            Assert.IsFalse(b.IsPooled, "a discarded instance no longer belongs to the pool");
+            Assert.IsTrue(a.IsPooled);
+            Assert.AreEqual(1, pool.AvailableCount);
+            Assert.AreEqual(0, pool.ActiveCount);
+        }
+
+        [Test]
+        public void DiscardedPooledObject_ReturnToPoolAgain_IsANoOp()
+        {
+            var pool = new ObjectPool<Pooled>(() => new Pooled(), 0, maxSize: 1);
+
+            var a = pool.Spawn();
+            var b = pool.Spawn();
+            a.ReturnToPool();
+            b.ReturnToPool();
+            b.ReturnToPool();
+            b.Dispose();
+
+            Assert.AreEqual(1, b.Despawns);
+            Assert.AreEqual(1, pool.AvailableCount);
+            Assert.AreEqual(0, pool.ActiveCount);
+        }
+
+        [Test]
+        public void Clear_DetachesIdlePooledObjects_WithoutRunningOnDespawnAgain()
+        {
+            var pool = new ObjectPool<Pooled>(() => new Pooled(), 0, maxSize: 4);
+
+            var a = pool.Spawn();
+            a.ReturnToPool();
+            Assert.AreEqual(1, a.Despawns);
+
+            pool.Clear();
+
+            Assert.IsFalse(a.IsPooled);
+            Assert.AreEqual(1, a.Despawns, "an idle instance was already reset when it went idle");
+            Assert.AreEqual(0, pool.AvailableCount);
+            Assert.AreEqual(0, pool.TotalCreated);
+        }
+
+        [Test]
+        public void Dispose_DetachesIdlePooledObjects()
+        {
+            var pool = new ObjectPool<Pooled>(() => new Pooled(), 2, maxSize: 4);
+
+            var a = pool.Spawn();
+            a.ReturnToPool();
+            pool.Dispose();
+
+            Assert.IsFalse(a.IsPooled);
+            Assert.AreEqual(0, pool.AvailableCount);
+        }
+
+        [Test]
+        public void FullPool_DiscardingAPlainDisposable_DisposesItOnce()
+        {
+            var pool = new ObjectPool<DisposableItem>(() => new DisposableItem(), 0, maxSize: 1);
+
+            var a = pool.Spawn();
+            var b = pool.Spawn();
+            pool.Despawn(a);
+            pool.Despawn(b);
+
+            Assert.AreEqual(0, a.Disposals, "the retained instance is not disposed");
+            Assert.AreEqual(1, b.Disposals, "the discarded instance is disposed exactly once");
+        }
+
+        [Test]
+        public void Clear_DisposesPlainDisposablesOnce()
+        {
+            var pool = new ObjectPool<DisposableItem>(() => new DisposableItem(), 0, maxSize: 4);
+
+            var a = pool.Spawn();
+            pool.Despawn(a);
+            pool.Clear();
+            pool.Clear();
+
+            Assert.AreEqual(1, a.Disposals);
+        }
     }
 }

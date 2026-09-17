@@ -15,12 +15,18 @@ namespace Strada.Core.Pooling
 
         public virtual void OnDespawn() { }
 
+        /// <summary>
+        /// Returns this instance to the pool it was spawned from. Does nothing once the pool
+        /// has let the instance go (it was discarded because the pool was full, or the pool
+        /// was cleared or disposed): <see cref="IsPooled"/> is false from then on.
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ReturnToPool()
         {
             _pool?.Despawn((T)this);
         }
 
+        /// <summary>Same as <see cref="ReturnToPool"/>, so a pooled object can sit in a <c>using</c>.</summary>
         public void Dispose()
         {
             ReturnToPool();
