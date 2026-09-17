@@ -89,6 +89,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "${FAKE_XML:-}" ] && [ -n "$out" ] && cp "$FAKE_XML" "$out"
 [ -n "${FAKE_LOG:-}" ] && [ -n "$log" ] && cp "$FAKE_LOG" "$log"
+[ -n "${FAKE_LOG_CHMOD:-}" ] && [ -n "$log" ] && chmod "$FAKE_LOG_CHMOD" "$log"
 exit "${FAKE_EXIT:-0}"
 SH
 chmod +x "$WORK/bin/unity" "$WORK/bin/editor"
@@ -174,18 +175,20 @@ expect "compile: exit 1, CS1002 in log"                     1  "$(run_compile 1 
 expect "compile: exit 7, clean log"                         7  "$(run_compile 7 compile-ok.log)"
 expect "compile: exit 0, no log written"                    1  "$(run_compile 0 '')"
 expect "compile: exit 0, empty log"                         1  "$(run_compile 0 compile-empty.log)"
-# A log that exists but cannot be read proves nothing (skipped when running as root, who can read anything).
+# A log the editor wrote but that cannot be read proves nothing: grep exits 2, and that
+# must be a gate failure (2), not "no compiler errors". Skipped as root, who reads anything.
 if [ "$(id -u)" -ne 0 ]; then
-    printf 'Compilation succeeded\n' > "$WORK/fixtures/compile-unreadable.log"
-    chmod 000 "$WORK/fixtures/compile-unreadable.log"
-    # The stand-in editor copies the fixture with cp, which needs to read it; hand the script
-    # the unreadable file as the log path directly instead.
-    FAKE_EXIT=0 FAKE_LOG= STRADA_UNITY_CLI= UNITY="$WORK/bin/editor" \
-        "$CI_DIR/compile.sh" "$WORK/proj" "$WORK/fixtures/compile-unreadable.log" >"$WORK/last.out" 2>&1
+    FAKE_EXIT=0 FAKE_LOG="$WORK/fixtures/compile-ok.log" FAKE_LOG_CHMOD=000 STRADA_UNITY_CLI= UNITY="$WORK/bin/editor" \
+        "$CI_DIR/compile.sh" "$WORK/proj" "$WORK/compile.log" >"$WORK/last.out" 2>&1
     rc=$?
-    chmod 644 "$WORK/fixtures/compile-unreadable.log"
-    expect "compile: exit 0, log unreadable"                1  "$rc"
+    chmod 644 "$WORK/compile.log" 2>/dev/null
+    expect "compile: exit 0, log written but unreadable"    2  "$rc"
 fi
+# Root result other than Passed (e.g. Inconclusive) with a clean body is not a pass.
+xml rootinconclusive 1 1 0 0 0 "$PASS1" Inconclusive Passed
+xml badskipped 1 1 0 0 x "$PASS1"
+expect "cli: exit 0, root result Inconclusive"              1  "$(run_gate cli 0 rootinconclusive)"
+expect "cli: exit 0, skipped count not numeric"             2  "$(run_gate cli 0 badskipped)"
 
 echo
 if [ "$fails" -eq 0 ]; then

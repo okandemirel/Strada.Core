@@ -99,20 +99,26 @@ summarize_results() {
         echo "results: root element is <${root:-?}>, expected <test-run> ($xml)"
         GATE=2; return
     fi
-    attr() { xmllint --xpath "string(/test-run/@$1)" "$xml" 2>/dev/null; }
-    total=$(attr total)
-    passed=$(attr passed)
-    failed=$(attr failed)
-    skipped=$(attr skipped)
-    inconclusive=$(attr inconclusive)
-    duration=$(attr duration)
+    # An attribute read that fails is a parse failure, never an empty value.
+    attr() { xmllint --xpath "string(/test-run/@$1)" "$xml" 2>/dev/null || { echo "results: could not read test-run @$1 ($xml)"; GATE=2; return 1; }; }
+    total=$(attr total) || return
+    passed=$(attr passed) || return
+    failed=$(attr failed) || return
+    skipped=$(attr skipped) || return
+    inconclusive=$(attr inconclusive) || return
+    duration=$(attr duration) || return
     for v in "$total" "$passed" "$failed" "$inconclusive"; do
         if ! is_count "$v"; then
             echo "results: test-run counts are missing or not plausible numbers (total='$total' passed='$passed' failed='$failed' inconclusive='$inconclusive')"
             GATE=2; return
         fi
     done
-    is_count "$skipped" || skipped=0
+    # skipped may be absent (older NUnit shapes) but, when present, must be a number too.
+    if [ -n "$skipped" ] && ! is_count "$skipped"; then
+        echo "results: test-run skipped count is not a plausible number ('$skipped')"
+        GATE=2; return
+    fi
+    skipped=${skipped:-0}
     # The header is what the runner summarised; the test-case elements are what happened.
     # Count the body and hold the two to each other: a header claiming a pass over an empty
     # body, over a failed case, or over cases with no result at all is not a pass. An XPath
@@ -129,7 +135,7 @@ summarize_results() {
     bodypassed=$(count "//test-case[@result='Passed']") || { echo "results: could not count passed cases ($xml)"; GATE=2; return; }
     badcases=$(count "//test-case[not(@result='Passed') and not(@result='Skipped')]") || { echo "results: could not count failed cases ($xml)"; GATE=2; return; }
     badsuites=$(count "//test-suite[@result='Failed' or @result='Error']") || { echo "results: could not count suites ($xml)"; GATE=2; return; }
-    rootresult=$(attr result)
+    rootresult=$(attr result) || return
     echo "total=$total passed=$passed failed=$failed skipped=$skipped inconclusive=$inconclusive duration=${duration:-?}s"
     # A recorded failure is reported as a failure whatever the header says about it.
     if [ "$badcases" -gt 0 ]; then
@@ -154,9 +160,14 @@ summarize_results() {
         GATE=1; return
     fi
     # A fixture whose OneTimeSetUp threw fails as a suite while every case it holds
-    # reports nothing; the root carries the same verdict.
-    if [ "$badsuites" -gt 0 ] || [ "$rootresult" = "Failed" ] || [ "$rootresult" = "Error" ]; then
-        echo "results: a test suite or the run itself is marked failed although no case is"
+    # reports nothing; the root carries the same verdict. And the run's own result, when
+    # it states one, has to be Passed: Inconclusive, Warning or anything else is not.
+    if [ "$badsuites" -gt 0 ]; then
+        echo "results: a test suite is marked failed although no case is"
+        GATE=1; return
+    fi
+    if [ -n "$rootresult" ] && [ "$rootresult" != "Passed" ]; then
+        echo "results: the run's result is '$rootresult', not Passed"
         GATE=1; return
     fi
     GATE=0
