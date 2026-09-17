@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`EventBus`**: tokens unsubscribe from the channel they subscribed to (a token issued
   before `Clear()` can no longer remove a later subscription); `Clear()` empties retired
   channels; new `Observer` hook (`IMessageObserver`) for tooling (RT-07, EDX-04).
+  A publish is stated to walk a snapshot of the handlers subscribed when it began:
+  subscribing or unsubscribing from inside a handler — including another handler's token —
+  takes effect on the next publish, never the current one. An `IMessageObserver` is told
+  about every publish, including one of an event type nobody has ever subscribed to on that
+  bus.
+- **`ContainerBuilder.Build()`** is serialised against another `Build()` on the same builder.
+  Two concurrent builds of one builder could report a circular dependency that does not
+  exist. `Register` also refuses every open type — an array of an open generic and a bare
+  generic parameter as well as the definition itself.
 - **`EntityHandleRegistry`** attached to an `EntityManager` (as the bootstrapper and
   `ECSBuilder` do) invalidates handles of destroyed entities (RT-06).
 - **`GameBootstrapper.State`** (`BootstrapState`: NotStarted/Initializing/Ready/Degraded/
@@ -55,6 +64,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **package.json**: minimum Unity 6000.3.22f1, entities 1.3.8, burst 1.8.24, collections
   2.5.1, mathematics 1.3.2 — the versions the package is tested with; the three `Samples~`
   entries that pointed at folders that do not exist are removed (DOC-02).
+
+#### Performance
+
+Measured on Apple M1 Pro, Unity 6000.3.22f1, Editor/Mono, against the pre-correction
+baseline (`Tests/Runtime/Performance`, `Tests/Benchmarks`) and against VContainer, Reflex,
+Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
+
+- **Container build no longer pays reflection per registration.** `TypeRegistry.GetId(Type)`
+  allocates an id straight from the counter instead of instantiating `TypeId<T>` through
+  `MakeGenericType` + `GetField` + `GetValue`; `ConstructorPlan` caches the constructor, its
+  parameters and their type ids once per implementation type; `ContainerBuilder` caches
+  `IsAbstract`/`IsInterface`/`ContainsGenericParameters` per type and marks cycle-detection
+  state on the registration instead of in two `HashSet<Type>`s; a `Build()` shares one
+  `ConstructorPlan` across cycle detection, captive detection and the factory build, and the
+  factory resolves each constructor parameter through the integer type-id map rather than two
+  `Type`-keyed dictionary lookups. A generic `Register<T>()` records the service's type id at
+  registration time, where it is a static field read.
+- **Constructor factories tier up instead of compiling at build.** `TieredFactory` invokes the
+  constructor reflectively for its first few calls and compiles an expression tree only once a
+  type proves hot, so a hundred-type container no longer compiles a hundred expression trees
+  before anything is resolved.
+- **Generated factories are found by dictionary lookup.** `DirectFactoryTable` replaces the
+  `GetMethod` + `MakeGenericMethod` + `Invoke` probe that ran for every registration, and a
+  lock-free count makes the lookup free when no generator ran.
+- **EventBus publish.** Each channel keeps an `Action<T>[]` that is exactly as long as its
+  handler count instead of a multicast delegate. The array is replaced, never mutated, so a
+  publish still walks the snapshot it started on; publishing allocates nothing, tests no
+  terminator per handler, and goes straight to the handler when there is one.
+  `Publish` reinterprets the channel slot instead of a type check, and the observer hook is
+  off the path entirely when no observer is attached.
+- **Two-component parallel jobs.** When both storages share a dense entity order
+  (`ComponentStorage.IsAlignedWith`), `ComponentJobParallelAligned` indexes both arrays
+  directly instead of looking the second component up per entity. **Registering the aligned
+  job type for AOT is required** alongside `ComponentJobParallel` — see
+  `Documentation~/ECS.md` and `AotJobRegistrationTests`.
+- **Job scheduling** combines dependencies only when a storage actually has pending jobs, and
+  the default batch size is fixed at 64 (an adaptive size measured 3x slower).
+- **`SubscriptionToken`** gained a two-state constructor so a token that needs a subscriber and
+  its channel no longer allocates a closure.
 
 #### Documentation
 

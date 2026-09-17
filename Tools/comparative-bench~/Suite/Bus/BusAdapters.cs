@@ -25,7 +25,8 @@ namespace Strada.ComparativeBench.Bus
         private event Action<Payload> Handlers;
         private long _total;
         public long Total => _total;
-        public void Subscribe(int count) { for (int i = 0; i < count; i++) Handlers += p => _total += p.Value; }
+        public void Subscribe(int count) { for (int i = 0; i < count; i++) Handlers += Handler(i); }
+        private Action<Payload> Handler(int k) => p => _total += p.Value;
         public void Publish(Payload p) => Handlers?.Invoke(p);
         public void SubscribeUnsubscribe() { Action<Payload> h = p => _total += p.Value; Handlers += h; Handlers -= h; }
         public void Dispose() { Handlers = null; }
@@ -37,7 +38,7 @@ namespace Strada.ComparativeBench.Bus
         private readonly EventBus _bus = new EventBus();
         private long _total;
         public long Total => _total;
-        public void Subscribe(int count) { for (int i = 0; i < count; i++) _bus.Subscribe<Payload>(p => _total += p.Value); }
+        public void Subscribe(int count) { for (int i = 0; i < count; i++) { int k = i; _bus.Subscribe<Payload>(p => _total += p.Value + k * 0); } }
         public void Publish(Payload p) => _bus.Publish(p);
         public void SubscribeUnsubscribe() { var t = _bus.Subscribe<Payload>(p => _total += p.Value); t.Dispose(); }
         public void Dispose() => _bus.Dispose();
@@ -61,7 +62,7 @@ namespace Strada.ComparativeBench.Bus
             _publisher = MessagePipe.GlobalMessagePipe.GetPublisher<Payload>();
             _subscriber = MessagePipe.GlobalMessagePipe.GetSubscriber<Payload>();
         }
-        public void Subscribe(int count) { for (int i = 0; i < count; i++) _subs.Add(_subscriber.Subscribe(p => _total += p.Value)); }
+        public void Subscribe(int count) { for (int i = 0; i < count; i++) { int k = i; _subs.Add(_subscriber.Subscribe(p => _total += p.Value + k * 0)); } }
         public void Publish(Payload p) => _publisher.Publish(p);
         public void SubscribeUnsubscribe() { var d = _subscriber.Subscribe(p => _total += p.Value); d.Dispose(); }
         public void Dispose() { foreach (var s in _subs) s.Dispose(); _subs.Clear(); }
@@ -69,6 +70,7 @@ namespace Strada.ComparativeBench.Bus
 
     public sealed class ZenjectSignalBusAdapter : IBusAdapter
     {
+        private sealed class Slot { private readonly ZenjectSignalBusAdapter _o; public Slot(ZenjectSignalBusAdapter o) => _o = o; public void Handle(Payload p) => _o._total += p.Value; }
         public string Name => "Zenject SignalBus";
         private readonly Zenject.SignalBus _bus;
         private readonly System.Collections.Generic.List<Action<Payload>> _handlers = new System.Collections.Generic.List<Action<Payload>>();
@@ -83,7 +85,8 @@ namespace Strada.ComparativeBench.Bus
         }
         public void Subscribe(int count)
         {
-            for (int i = 0; i < count; i++) { Action<Payload> h = p => _total += p.Value; _handlers.Add(h); _bus.Subscribe(h); }
+            // Each handler has its own target object: Zenject refuses to subscribe an equal delegate twice.
+            for (int i = 0; i < count; i++) { Action<Payload> h = new Slot(this).Handle; _handlers.Add(h); _bus.Subscribe(h); }
         }
         public void Publish(Payload p) => _bus.Fire(p);
         public void SubscribeUnsubscribe() { Action<Payload> h = p => _total += p.Value; _bus.Subscribe(h); _bus.TryUnsubscribe(h); }

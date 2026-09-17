@@ -30,11 +30,11 @@ namespace Strada.Core.DI
             if (type.IsValueType)
                 return int.MaxValue;
 
-            return _typeCache.GetOrAdd(type, static t =>
-                (int)typeof(TypeId<>)
-                    .MakeGenericType(t)
-                    .GetField("Id")
-                    .GetValue(null));
+            // Allocated straight from the counter. This used to instantiate TypeId<T> through
+            // MakeGenericType + GetField + GetValue for every new Type — tens of microseconds
+            // each, and the largest single cost of a cold container build. TypeId<T> now
+            // reads its id from the same cache, so the two paths cannot disagree.
+            return _typeCache.GetOrAdd(type, static t => AllocateId());
         }
 
         internal static int AllocateId()
@@ -60,8 +60,9 @@ namespace Strada.Core.DI
 
             static TypeId()
             {
-                Id = AllocateId();
-                _typeCache[typeof(T)] = Id;
+                // Value types keep a private id (GetId(Type) refuses them); reference types
+                // share the Type-keyed cache with GetId(Type).
+                Id = typeof(T).IsValueType ? AllocateId() : GetId(typeof(T));
             }
         }
     }

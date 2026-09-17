@@ -4,8 +4,8 @@
 
 > **언어**: [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [한국어](README.ko.md)
 
-[![Tests](https://img.shields.io/badge/tests-324%20passing-brightgreen)]()
-[![Unity](https://img.shields.io/badge/Unity-6000.0%2B-blue)]()
+[![Tests](https://img.shields.io/badge/tests-814%20passing-brightgreen)]()
+[![Unity](https://img.shields.io/badge/Unity-6000.3%2B-blue)]()
 [![.NET](https://img.shields.io/badge/.NET-Standard%202.1-purple)]()
 
 Strada는 엔터프라이즈급 의존성 주입과 고성능 ECS를 결합하여 깔끔한 모듈러 아키텍처로 제공합니다. 익숙한 패턴으로 UI를 구축하면서 동시에 고성능 시뮬레이션에는 ECS를 활용할 수 있습니다. 패러다임 간의 선택을 강요하지 않습니다.
@@ -46,15 +46,14 @@ Strada는 엔터프라이즈급 의존성 주입과 고성능 ECS를 결합하�
 - **소스 생성**: 9-16개 컴포넌트에 대한 컴파일 타임 쿼리 생성
 
 ### 메시징 ([문서](Documentation~/Messaging.md))
-- **MessageBus**: 커맨드/쿼리/이벤트 통합 버스, 배열 인덱스 디스패치 (4ns/디스패치)
-- **풀링된 커맨드**: ICommand 객체 실행 후 자동 풀 반환
+- **EventBus**: 이벤트(발행/구독), 시그널(핸들러 하나, fire-and-forget), 쿼리(핸들러 하나, 값 반환)를 하나의 버스로 처리하며 배열 인덱스 디스패치와 비동기 버전을 제공
 - **Zero-alloc 퍼블리시**: 구조체 기반 메시지, 박싱 없음
 - **예외 격리**: 핸들러 실패가 다른 구독자에게 영향을 주지 않음
 
 ### Patterns-ECS 동기화 ([문서](Documentation~/Sync.md))
 - **이벤트 기반 통합**: ECS 시스템이 ComponentChanged 이벤트를 발행하고 Patterns 컨트롤러가 구독
-- **EntityMediator**: ECS 엔티티를 UI 뷰에 바인딩하며 자동 동기화 및 MessageBus 통합 지원
-- **양방향 흐름**: 컨트롤러가 MessageBus를 통해 ECS에 커맨드를 전송하고 이벤트를 수신
+- **EntityMediator**: ECS 엔티티를 UI 뷰에 바인딩하며 자동 동기화 및 EventBus 통합 지원
+- **양방향 흐름**: 컨트롤러가 EventBus를 통해 ECS에 시그널을 전송하고 이벤트를 수신
 
 ### 리액티브 바인딩 ([문서](Documentation~/Sync.md))
 - **ReactiveProperty**: 변경 알림이 포함된 관찰 가능한 값
@@ -90,8 +89,15 @@ Unity 프로젝트의 `Packages/manifest.json`에 다음을 추가하세요:
 또는 `Packages/com.strada.core` 폴더를 프로젝트에 직접 복사하세요.
 
 **요구 사항:**
-- Unity 6000.0+ (Unity 6)
+- Unity 6000.3.22f1 이상 (Unity 6)
 - .NET Standard 2.1
+
+**검증된 환경.** `package.json`은 최소 버전을 명시하며, 실제로 컴파일하고 테스트한 조합은 아래와 같습니다. 이보다 오래된 패키지 버전은 테스트되지 않았으며 동작을 보장하지 않습니다.
+
+| 역할 | Unity | com.unity.entities | com.unity.burst | com.unity.collections | 위치 |
+|------|-------|--------------------|-----------------|-----------------------|-------|
+| 최소 (package.json) | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | 개발 머신, 전체 테스트 스위트 |
+| CI 호스트 | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
 
 ---
 
@@ -159,24 +165,29 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### 메시징
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Communication;
 
 // 메시지를 구조체로 정의
 public struct PlayerDamaged { public int EntityId; public int Damage; }
 public struct SpawnEnemy { public float X, Y; }
+public struct EnemyCount : IQuery<int> { }
 
-// 버스 설정
-var bus = new MessageBus();
+// 이벤트, 시그널, 쿼리를 하나의 버스로
+var bus = new EventBus();
 
-// 이벤트 구독
-bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+// 이벤트: 구독자 수 제한 없음, 토큰으로 이 구독을 해제
+var token = bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });   // 무할당
+token.Dispose();
 
-// 이벤트 발행 (할당 없음)
-bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });
-
-// 커맨드 핸들러 등록
-bus.RegisterCommandHandler<SpawnEnemy>(cmd => SpawnEnemyAt(cmd.X, cmd.Y));
+// 시그널: 핸들러 정확히 하나, fire-and-forget
+bus.RegisterSignalHandler<SpawnEnemy>(s => SpawnEnemyAt(s.X, s.Y));
 bus.Send(new SpawnEnemy { X = 10, Y = 20 });
+
+// 쿼리: 핸들러 정확히 하나, 값을 반환
+bus.RegisterQueryHandler<EnemyCount, int>(q => 3);
+int enemies = bus.Query<EnemyCount, int>(new EnemyCount());
 ```
 
 ### 리액티브 프로퍼티
@@ -198,49 +209,37 @@ health.Value = 75; // healthBar가 자동으로 업데이트됩니다
 
 ## 성능
 
-Apple Silicon (Unity 6, Mono) 환경에서 측정한 **정직한 벤치마크**입니다:
+Strada가 경쟁하는 프레임워크들과 같은 머신에서 한 번의 인터리브 실행으로 측정했습니다 (2026-09-17 20:30). Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 모든 후보가 같은 작업을 수행하며 샘플마다 체크섬이 일치해야 합니다. 수동 `new()`, C# event, 일반 배열은 경쟁자가 아니라 하한선입니다. 스위트를 세 번 실행했고 모든 행의 우열은 세 번 모두 같았습니다. `Tools/comparative-bench~/`(README 참고)로 재현할 수 있고, 항목별 상세는 `Documentation~/Benchmarks.md`에 있습니다.
 
-### DI 컨테이너
+### 메시징
 
-| 연산 | 시간 | 비고 |
-|------|------|------|
-| 단순 Transient | **0.11μs** | 단일 클래스, 의존성 없음 |
-| 4단계 깊이 체인 | **0.27μs** | A→B→C→D 의존성 체인 |
-| 광범위 서비스 (5개 의존성) | **0.42μs** | 5개의 주입된 의존성을 가진 클래스 |
-| Singleton 조회 | **61ns** | 이미 생성된 싱글턴 |
-| Scoped 조회 | **21ns** | 기존 스코프 내에서 |
-| 컨테이너 빌드 (100개 타입) | **0.05ms** | 등록당 약 0.5μs |
-| **수동 `new()` 대비** | **1.56배** | 최고 수준의 Unity DI와 경쟁력 있는 성능 |
+| Scenario | C# event | Strada EventBus | MessagePipe | Zenject SignalBus | Strada vs best other |
+|---|---:|---:|---:|---:|---:|
+| Publish struct event, 1 subscriber | 3.7 ns | 10.1 ns | 14.0 ns | 1.02 µs (alloc) | 1.39x faster |
+| Publish struct event, 10 subscribers | 45.6 ns | 40.3 ns | 42.9 ns | 1.83 µs (alloc) | 1.07x faster |
+| Subscribe + unsubscribe churn | 183.6 ns | 477.6 ns | 489.4 ns | 1.46 µs | 1.02x faster |
+
+### 의존성 주입
+
+| Scenario | Manual new() | Strada | VContainer | Reflex | Zenject (Extenject) | Strada vs best other |
+|---|---:|---:|---:|---:|---:|---:|
+| Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
+| Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
+| Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
 ### ECS
 
-| 연산 | 시간 | 비고 |
-|------|------|------|
-| 엔티티 생성 | **54ns** | 빈 엔티티 |
-| 엔티티 + 3개 컴포넌트 | **374ns** | 전체 엔티티 설정 |
-| 단일 컴포넌트 쿼리 | **6.6ns/엔티티** | 100k 엔티티 |
-| 2개 컴포넌트 쿼리 | **18ns/엔티티** | 100k 엔티티 |
-| 3개 컴포넌트 쿼리 | **28ns/엔티티** | 100k 엔티티 |
-| GetComponent | **67ns** | 랜덤 액세스 |
-| 시뮬레이션 (100k, 10 프레임) | **1.62ms/프레임** | Position += Velocity |
-| **병렬 작업 속도 향상** | **17배** | 순차 ForEach 대비 |
+| Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
+|---|---:|---:|---:|---:|
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
+| Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
+| Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-### 메모리
-
-| 지표 | 값 |
-|------|-----|
-| 엔티티당 메모리 (2개 컴포넌트) | 56 바이트 |
-| GC 할당 (Singleton 리졸브) | 0 바이트 |
-| GC 할당 (Scoped 리졸브) | 0 바이트 |
-
-### 비교
-
-| 프레임워크 | 리졸브 속도 | 수동 대비 |
-|------------|------------|----------|
-| **Strada** | 0.11-0.27μs | **1.56배** |
-| VContainer | ~0.2-0.3μs | ~2배 |
-| Reflex | ~0.5-1.0μs | ~3-5배 |
-| Zenject | ~2-5μs | ~20-50배 |
+Editor/Mono 수치입니다. 패키지 내 스위트(`Tests/Runtime/Performance`, `Tests/Benchmarks`)는 모든 변경을 수정 전 베이스라인과 비교하여 25%를 넘는 성능 저하를 허용하지 않으며, 기능 테스트는 핫 패스에서 정상 상태 할당이 0임을 검증합니다(`Tests/Runtime/Allocation`).
 
 ---
 
@@ -251,7 +250,7 @@ Apple Silicon (Unity 6, Mono) 환경에서 측정한 **정직한 벤치마크**�
 | [모듈](Documentation~/Modules.md) | 모듈러 아키텍처, ModuleConfig, 인스펙터 구성 가능한 시스템 |
 | [DI 컨테이너](Documentation~/DI.md) | 의존성 주입, 수명 주기, 스코프 |
 | [ECS 시스템](Documentation~/ECS.md) | 엔티티, 컴포넌트, 쿼리, 시스템 |
-| [메시징](Documentation~/Messaging.md) | MessageBus, 커맨드, 이벤트, 쿼리 |
+| [메시징](Documentation~/Messaging.md) | EventBus: 이벤트, 시그널, 쿼리 |
 | [동기화](Documentation~/Sync.md) | 리액티브 프로퍼티, 바인딩, EntityMediator |
 | [풀링](Documentation~/Pooling.md) | 오브젝트 풀, 라이프사이클 훅 |
 | [상태 머신](Documentation~/StateMachine.md) | 전환이 포함된 FSM |
@@ -297,8 +296,8 @@ Apple Silicon (Unity 6, Mono) 환경에서 측정한 **정직한 벤치마크**�
 │                └───────────┬───────────────────┘                        │
 │                            │                                            │
 │                ┌───────────▼───────────┐                                │
-│                │      MessageBus       │                                │
-│                │  (Events/Commands/    │                                │
+│                │       EventBus        │                                │
+│                │  (Events/Signals/     │                                │
 │                │       Queries)        │                                │
 │                └───────────┬───────────┘                                │
 │                            │                                            │
@@ -317,8 +316,8 @@ Apple Silicon (Unity 6, Mono) 환경에서 측정한 **정직한 벤치마크**�
 ### 데이터 흐름
 
 ```
-┌──────────────┐   Commands    ┌──────────────┐   Component     ┌──────────┐
-│  Controller  │──────────────▶│  MessageBus  │───Updates──────▶│   ECS    │
+┌──────────────┐   Signals     ┌──────────────┐   Component     ┌──────────┐
+│  Controller  │──────────────▶│   EventBus   │───Updates──────▶│   ECS    │
 │              │               │              │                 │  System  │
 └──────────────┘               └──────────────┘                 └──────────┘
        ▲                              │                               │
@@ -348,11 +347,9 @@ Packages/com.strada.core/
 │   │   ├── Systems/SystemBase.cs
 │   │   └── Jobs/ParallelComponentJob.cs
 │   ├── Communication/         # 통합 메시징
-│   │   └── MessageBus.cs
-│   ├── Commands/              # 커맨드 패턴
-│   │   ├── ICommand.cs
-│   │   ├── CommandPool.cs
-│   │   └── CommandSequencer.cs
+│   │   └── EventBus.cs
+│   ├── Commands/              # 시그널 핸들러 계약
+│   │   └── ICommand.cs        # ISignalHandler<T>, IAsyncSignalHandler<T>
 │   ├── Sync/                  # Patterns-ECS 통합
 │   │   ├── ReactiveProperty.cs
 │   │   ├── ComputedProperty.cs
@@ -377,7 +374,7 @@ Packages/com.strada.core/
 │   ├── Modules.md             # 모듈러 아키텍처 가이드
 │   ├── DI.md                  # 의존성 주입 가이드
 │   ├── ECS.md                 # 엔티티 컴포넌트 시스템 가이드
-│   ├── Messaging.md           # MessageBus 메시징 가이드
+│   ├── Messaging.md           # EventBus ë©ìì§ ê°ì´ë
 │   ├── Sync.md                # 리액티브 바인딩 가이드
 │   ├── Pooling.md             # 오브젝트 풀링 가이드
 │   ├── StateMachine.md        # FSM 가이드
@@ -440,25 +437,33 @@ T GetComponent<T>(Entity entity) where T : unmanaged, IComponent;
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent;
 ```
 
-### MessageBus
+### EventBus
 
 ```csharp
-// 이벤트 (발행/구독)
-void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Unsubscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
+// Events (publish/subscribe)
+SubscriptionToken Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
 void Publish<TEvent>(TEvent evt) where TEvent : struct;
+void Publish<TEvent>(ref TEvent evt) where TEvent : struct;
+int GetSubscriberCount<TEvent>() where TEvent : struct;
 
-// 구조체 커맨드 (요청/응답)
-void RegisterCommandHandler<TCommand>(Action<TCommand> handler) where TCommand : struct;
-void Send<TCommand>(TCommand command) where TCommand : struct;
+// Signals (one handler, fire-and-forget; Send throws when no handler is registered)
+SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct;
+SubscriptionToken RegisterSignalHandler<TSignal>(ISignalHandler<TSignal> handler) where TSignal : struct;
+void Send<TSignal>(TSignal signal) where TSignal : struct;
+bool HasSignalHandler<TSignal>() where TSignal : struct;
 
-// 오브젝트 커맨드 (풀링, 비동기)
-void Execute(ICommand command);          // 풀링된 커맨드를 자동 반환합니다
-void ExecuteAsync(IAsyncCommand command, Action onComplete = null);
-
-// 쿼리 (반환값이 있는 요청/응답)
-void RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler);
+// Queries (one handler, returns a value; Query throws when no handler is registered)
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
+
+// Async
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken ct = default) where TSignal : struct;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct = default) where TQuery : struct, IAsyncQuery<TResult>;
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
+
+// Editor tooling hook (null when nothing is watching)
+IMessageObserver Observer { get; set; }
 ```
 
 ### ReactiveProperty

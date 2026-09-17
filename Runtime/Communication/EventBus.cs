@@ -182,7 +182,16 @@ namespace Strada.Core.Communication
 
             var id = EventTypeId<TEvent>.Id;
             var channels = Volatile.Read(ref _eventChannels);
-            var channel = id < channels.Length ? channels[id] as EventChannel<TEvent> : null;
+            // Slot id holds either null or an EventChannel<TEvent> — ids are unique per event
+            // type and Subscribe is the only writer — so the reference is reinterpreted
+            // rather than type-checked (castclass) on every publish. An id past the end of
+            // this bus's array means nobody ever subscribed to the type here, which is a
+            // channel of no handlers, not a reason to skip the observer: returning early
+            // hid those publishes from IMessageObserver while an event whose id happened to
+            // fit was reported.
+            var channel = id < channels.Length
+                ? Unity.Collections.LowLevel.Unsafe.UnsafeUtility.As<object, EventChannel<TEvent>>(ref channels[id])
+                : null;
             var observer = Volatile.Read(ref _observer);
             if (observer == null) { channel?.Publish(ref message); return; }
 
@@ -342,11 +351,9 @@ namespace Strada.Core.Communication
             // that new channel — an old scope's cleanup silently killing a new subscription
             // made with the same delegate (RT-07). Unsubscribing from the retired channel is
             // harmless.
-            return new Strada.Core.SubscriptionToken(() =>
-            {
-                if (_disposed) return;
-                channel.Unsubscribe(handler);
-            });
+            // One allocation: the token carries the channel and the handler and disposes
+            // through a shared static delegate, instead of a closure per subscription.
+            return new Strada.Core.SubscriptionToken(channel, handler, UnsubscribeFromChannel);
         }
 
         public int GetSubscriberCount<TEvent>() where TEvent : struct
@@ -664,73 +671,105 @@ namespace Strada.Core.Communication
         /// therefore copies only when capacity runs out — building N subscribers is amortised
         /// O(N) instead of the O(N^2) that a copy-per-subscribe produced.
         /// </remarks>
-        private sealed class HandlerSnapshot<T>
-        {
-            public static readonly HandlerSnapshot<T> Empty = new(Array.Empty<Action<T>>(), 0);
-
-            public readonly Action<T>[] Handlers;
-            public readonly int Count;
-
-            public HandlerSnapshot(Action<T>[] handlers, int count)
-            {
-                Handlers = handlers;
-                Count = count;
-            }
-        }
+        private static readonly Action<object, object> UnsubscribeFromChannel =
+            (channel, handler) => ((IEventChannel)channel).Unsubscribe((Delegate)handler);
 
         private interface IEventChannel
         {
             void Clear();
             int Count { get; }
             void CopyHandlers(List<Delegate> output);
+            void Unsubscribe(Delegate handler);
         }
 
         private sealed class EventChannel<T> : IEventChannel
         {
             private const int MaxLoggedFailures = 3;
 
-            public void Clear()
-            {
-                lock (_lock)
-                    Volatile.Write(ref _snapshot, HandlerSnapshot<T>.Empty);
-            }
-
-            public void CopyHandlers(List<Delegate> output)
-            {
-                var snapshot = Volatile.Read(ref _snapshot);
-                for (int i = 0; i < snapshot.Count; i++) output.Add(snapshot.Handlers[i]);
-            }
-
-            private HandlerSnapshot<T> _snapshot = HandlerSnapshot<T>.Empty;
+            // ONE published field: a handler array that is exactly as long as the number of
+            // handlers and never holds a null. It is never mutated after publication —
+            // subscribe and unsubscribe each build the new array and swap it in under the
+            // lock — so a publisher that has read the reference walks the set of handlers
+            // that existed when its publish began, whatever subscribers do meanwhile. That
+            // snapshot is the documented contract (Documentation~/Messaging.md): a handler
+            // may dispose its own token, or subscribe another handler, during a publish
+            // without changing what that publish delivers.
+            //
+            // The previous design wrote into a spare slot of the live array and nulled the
+            // last handler's slot in place. It allocated nothing on those two paths, but a
+            // handler subscribed during a publish could receive the very event that
+            // subscribed it, and unsubscribing the last handler cut the walk short. Both
+            // paths are cold (wiring, not per-frame); publish, which is not, allocates
+            // nothing and no longer tests for a terminator per handler.
+            private Action<T>[] _handlers = Array.Empty<Action<T>>();
             private readonly object _lock = new object();
             private int _consecutiveFailures;
 
-            public int Count => Volatile.Read(ref _snapshot).Count;
+            public int Count => Volatile.Read(ref _handlers).Length;
+
+            public void Clear()
+            {
+                lock (_lock)
+                {
+                    Volatile.Write(ref _handlers, Array.Empty<Action<T>>());
+                }
+            }
+
+            public void Unsubscribe(Delegate handler) => Unsubscribe((Action<T>)handler);
+
+            public void CopyHandlers(List<Delegate> output)
+            {
+                var handlers = Volatile.Read(ref _handlers);
+                for (int i = 0; i < handlers.Length; i++)
+                    output.Add(handlers[i]);
+            }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public void Publish(ref T message)
             {
                 // This wrapper stays free of exception handling on purpose: RyuJIT refuses to
                 // inline any method containing an EH clause regardless of AggressiveInlining,
-                // so the try/catch lives in PublishCore and publishing to a channel with no
-                // subscribers costs nothing but the snapshot read.
-                var snapshot = Volatile.Read(ref _snapshot);
-                if (snapshot.Count == 0) return;
+                // so the try/catch lives in PublishOne and PublishCore, and publishing to a
+                // channel with no subscribers costs nothing but one array read.
+                var handlers = Volatile.Read(ref _handlers);
+                if (handlers.Length == 0) return;
 
-                PublishCore(snapshot, ref message);
+                // One subscriber is the common case by a wide margin, and the array's
+                // length IS the handler count, so this is the whole test.
+                if (handlers.Length == 1)
+                {
+                    PublishOne(handlers[0], ref message);
+                    return;
+                }
+
+                PublishCore(handlers, ref message);
+            }
+
+            // Separate from Publish because a method holding a catch clause is never
+            // inlined, and Publish has to stay inlineable.
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            private void PublishOne(Action<T> handler, ref T message)
+            {
+                try
+                {
+                    handler(message);
+                }
+                catch (Exception ex)
+                {
+                    LogHandlerException(ex);
+                    return;
+                }
+
+                if (_consecutiveFailures != 0)
+                    Volatile.Write(ref _consecutiveFailures, 0);
             }
 
             [MethodImpl(MethodImplOptions.NoInlining)]
-            private void PublishCore(HandlerSnapshot<T> snapshot, ref T message)
+            private void PublishCore(Action<T>[] handlers, ref T message)
             {
-                // The snapshot is never mutated below its own Count once published, so the
-                // single volatile read above yields a consistent (array, count) pair and no
-                // lock is needed here.
-                var handlers = snapshot.Handlers;
-                int count = snapshot.Count;
                 bool faulted = false;
 
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < handlers.Length; i++)
                 {
                     try
                     {
@@ -769,22 +808,13 @@ namespace Strada.Core.Communication
             {
                 lock (_lock)
                 {
-                    var current = _snapshot;
-                    var handlers = current.Handlers;
-                    int count = current.Count;
-
-                    if (count == handlers.Length)
-                    {
-                        // Out of capacity: grow geometrically rather than by one.
-                        var grown = new Action<T>[count == 0 ? 4 : count * 2];
-                        Array.Copy(handlers, grown, count);
-                        handlers = grown;
-                    }
-
-                    // Written before the new snapshot is published, and beyond the Count that
-                    // any concurrent publisher can currently see.
-                    handlers[count] = handler;
-                    Volatile.Write(ref _snapshot, new HandlerSnapshot<T>(handlers, count + 1));
+                    // Built whole, then published: a publisher already walking the old array
+                    // finishes on the set it started with.
+                    var handlers = _handlers;
+                    var grown = new Action<T>[handlers.Length + 1];
+                    Array.Copy(handlers, grown, handlers.Length);
+                    grown[handlers.Length] = handler;
+                    Volatile.Write(ref _handlers, grown);
                 }
             }
 
@@ -792,22 +822,31 @@ namespace Strada.Core.Communication
             {
                 lock (_lock)
                 {
-                    var current = _snapshot;
-                    var handlers = current.Handlers;
-                    int count = current.Count;
+                    var handlers = _handlers;
+                    int count = handlers.Length;
 
-                    int index = Array.IndexOf(handlers, handler, 0, count);
+                    // First match, forward, so that removing one of two subscriptions of the
+                    // SAME delegate instance leaves the other where it was: a backward scan
+                    // removed the later one and silently reordered the survivors.
+                    // The token hands back the very delegate it subscribed, so a reference
+                    // scan finds it without Delegate.Equals (target + method compare) per slot.
+                    int index = -1;
+                    for (int i = 0; i < count; i++) { if (ReferenceEquals(handlers[i], handler)) { index = i; break; } }
+                    if (index < 0) index = Array.IndexOf(handlers, handler);
                     if (index < 0) return;
 
-                    // Removal must copy: shifting in place would be visible to a publisher
-                    // already iterating the current snapshot.
-                    var reduced = new Action<T>[count - 1];
-                    if (index > 0)
-                        Array.Copy(handlers, 0, reduced, 0, index);
-                    if (index < count - 1)
-                        Array.Copy(handlers, index + 1, reduced, index, count - index - 1);
+                    if (count == 1)
+                    {
+                        Volatile.Write(ref _handlers, Array.Empty<Action<T>>());
+                        return;
+                    }
 
-                    Volatile.Write(ref _snapshot, new HandlerSnapshot<T>(reduced, count - 1));
+                    // Copied, never compacted in place: a walk in progress keeps the array
+                    // it started on, so it neither skips nor repeats a handler.
+                    var reduced = new Action<T>[count - 1];
+                    Array.Copy(handlers, 0, reduced, 0, index);
+                    Array.Copy(handlers, index + 1, reduced, index, count - index - 1);
+                    Volatile.Write(ref _handlers, reduced);
                 }
             }
         }

@@ -25,6 +25,21 @@ namespace Strada.Core.DI
         /// </summary>
         public bool InjectMembers { get; }
 
+        // Cycle-detection mark, 0 = unvisited, 1 = visiting, 2 = visited. Set and reset within
+        // one Build(); a field read is what the HashSet<Type> lookups it replaces cost per type.
+        internal int VisitState;
+
+        // The constructor this registration will be built through, looked up once per Build()
+        // and shared by the three passes that need it: cycle detection, captive detection and
+        // the factory build. Each of those used to ask the plan cache itself, and a
+        // Type-keyed hash lookup costs about 180ns on Mono — more than the work it guards.
+        internal Container.ConstructorPlan Plan;
+
+        // TypeRegistry id of ServiceType, 0 when not yet known. The generic Register<T>
+        // overloads read it from a static field for free; the Type-taking overloads pay the
+        // dictionary lookup they would otherwise have paid inside Build().
+        internal int TypeId;
+
         private Registration(Type serviceType, Type implementationType, Lifetime lifetime,
             Func<IContainer, object> factory, object instance, bool injectMembers = false)
         {

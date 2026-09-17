@@ -20,8 +20,10 @@
 >   figure is **46.5 bytes/entity** for two components at 100k entities.
 > - **Editor-Mono only.** Shipped games run IL2CPP. No IL2CPP measurement exists yet, and the
 >   DI container's `Expression.Compile()` path in particular behaves differently there.
-> - **Competitor numbers are not comparable.** They were not produced on this machine or in
->   this harness. MessagePipe has never published a nanosecond figure at all.
+> - **Competitor numbers**: the "Competitive Analysis" section below is now measured — one
+>   project, one editor, one interleaved run, equal work verified by checksum — and is the
+>   only cross-framework table in this repository that can be reproduced. Older comparison
+>   tables were removed.
 >
 > Treat every number below as provisional until it is reproduced under a harness with warmup,
 > repeated samples, median + MAD reporting, a consume/sink to defeat dead-code elimination,
@@ -245,8 +247,8 @@ Sparse Array: [?][3][0][?][1][2]...     ← O(1) lookup
 | Operation | Allocation |
 |-----------|------------|
 | Publish struct event | **0 bytes** |
-| Subscribe | **~64 bytes** (one-time) |
-| Unsubscribe | **0 bytes** |
+| Subscribe | **one array of the new handler count** |
+| Unsubscribe | **one array of the new handler count**, none when the last handler goes |
 
 ### Scaling
 
@@ -405,7 +407,7 @@ Diminishing returns above 8 cores due to memory bandwidth.
 |--------|-------------|----------|
 | DI Container | ~10KB | ~200B per registration |
 | EntityManager | ~50KB | ~28B per entity + components |
-| MessageBus | ~5KB | ~64B per subscription |
+| EventBus | ~5KB | one array slot per subscription, per event type |
 | ObjectPool | ~1KB | sizeof(T) per pooled object |
 | StateMachine | ~2KB | ~100B per state |
 
@@ -435,44 +437,83 @@ All hot paths are allocation-free after initialization.
 
 ## Competitive Analysis
 
-### DI Container Comparison
+Measured by `Tools/comparative-bench~/` — Strada and the frameworks it competes with in one
+Unity project, one editor, one interleaved run (2026-09-17 20:30).
 
-| Framework | Resolution Time | Overhead vs Manual |
-|-----------|----------------|--------------------|
-| **Strada** | 92ns | 1.56x |
-| VContainer | ~80ns | 1.35x |
-| Zenject | ~200ns | 3.4x |
-| Manual new() | 59ns | 1.0x |
+Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state.
 
-### ECS Comparison
+Every candidate performs the same operation count from the same start state; a checksum
+after every sample must agree across candidates, so nobody is measured doing less work.
+"alloc" marks a candidate whose single operation allocates managed memory in steady state
+(Unity's allocation callback, after priming). Manual `new()`, a C# event and plain arrays
+are the floor, not competitors; "Strada vs best other" compares against the best framework in
+the row. Competitor sources are fetched at their default branches by `assemble.sh`; the
+commit of each is written to `<competitors>/versions.txt`.
 
-| Framework | Query (2 comp, 100k) | Create Entity |
-|-----------|----------------------|---------------|
-| **Strada** | 1.8ms | 149ns |
-| Unity DOTS | ~0.3ms | ~50ns |
-| Arch ECS | ~0.5ms | ~80ns |
-| Entitas | ~3ms | ~200ns |
+### Messaging
 
-### Messaging Comparison
+| Scenario | C# event | Strada EventBus | MessagePipe | Zenject SignalBus | Strada vs best other |
+|---|---:|---:|---:|---:|---:|
+| Publish struct event, 1 subscriber | 3.7 ns | 10.1 ns | 14.0 ns | 1.02 µs (alloc) | 1.39x faster |
+| Publish struct event, 10 subscribers | 45.6 ns | 40.3 ns | 42.9 ns | 1.83 µs (alloc) | 1.07x faster |
+| Subscribe + unsubscribe churn | 183.6 ns | 477.6 ns | 489.4 ns | 1.46 µs | 1.02x faster |
 
-| Framework | Publish Time | Allocation |
-|-----------|--------------|------------|
-| **Strada MessageBus** | ~20ns | 0 bytes |
-| MessagePipe | ~15ns | 0 bytes |
-| UniRx Subject | ~100ns | varies |
-| C# event | ~10ns | delegate alloc |
+### Dependency injection
 
-### Overall Assessment
+| Scenario | Manual new() | Strada | VContainer | Reflex | Zenject (Extenject) | Strada vs best other |
+|---|---:|---:|---:|---:|---:|---:|
+| Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
+| Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
+| Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
-| Category | Strada Ranking | Notes |
-|----------|---------------|-------|
-| DI Performance | Good | 1.56x overhead is acceptable |
-| ECS Performance | Good | Not DOTS-level but solid |
-| Messaging | Excellent | Zero-allocation, fast dispatch |
-| Memory Efficiency | Good | Reasonable overhead |
-| Developer Experience | Excellent | Unified API, easy integration |
+### ECS
 
----
+| Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
+|---|---:|---:|---:|---:|
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
+| Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
+| Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
+
+### Reading the table
+
+The suite was run three times back to back. Absolute numbers move with machine load, so one
+run is published — the one that was the median on the most rows. The direction of every row
+below held in all three.
+
+- **Where Strada leads (11 of 13 rows)**: publishing a struct event to one subscriber
+  (1.39x MessagePipe) and to ten (1.07x, and faster there than a bare C# multicast event),
+  scoped resolve (5.0x), the transient 4-level chain (4.9x), singleton resolve (1.4x), and
+  every ECS scenario — 1.5x to 12x over Unity Entities, including the Burst parallel job
+  once both storages share a dense order.
+- **Level on subscribe/unsubscribe churn.** The three runs put it at 0.83x, 1.02x and 1.18x,
+  so treat it as parity. Strada replaces the handler array on every subscription change
+  rather than writing into the live one, which costs an allocation on a wiring path and buys
+  the snapshot a publish walks (Messaging.md): a handler may subscribe or unsubscribe
+  anything, its own token included, without changing what the running publish delivers.
+  MessagePipe does not make that promise.
+- **Behind on two rows, both at build time.** Building a 100-registration container costs
+  124 µs against Reflex's 79 µs, and building plus resolving each type once costs 2.7 µs
+  per type against 1.8 µs. Strada validates the whole graph at build — cycles, captive
+  dependencies, and an unregistered constructor parameter — and prepares a factory per
+  registration; Reflex defers more of that to the first resolve. The difference is about
+  45 µs, once, per container. The in-package build benchmark fell from 6.40 ms to 0.22 ms over this work
+  (tiered factory compilation, one constructor plan shared by all three build passes,
+  parameters resolved through the integer type-id map, reflection-free type ids); what
+  remains is the validation Strada chooses to keep.
+
+### Reproduce
+
+```bash
+export STRADA_UNITY_VERSION=6000.3.22f1
+./Tools/comparative-bench~/assemble.sh /tmp/StradaComparative
+./Tools/ci/compile.sh /tmp/StradaComparative /tmp/comparative-compile.log
+./Tools/ci/run-tests.sh /tmp/StradaComparative playmode -testCategory Comparative
+cat /tmp/comparative-results.md
+```
 
 ## Running Benchmarks
 

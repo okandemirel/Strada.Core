@@ -8,6 +8,7 @@ using Unity.Collections;
 using Unity.Entities;
 
 [assembly: Unity.Jobs.RegisterGenericJobType(typeof(ComponentJobParallel<Strada.ComparativeBench.Ecs.StradaMoveJob, Strada.ComparativeBench.Ecs.SPos, Strada.ComparativeBench.Ecs.SVel>))]
+[assembly: Unity.Jobs.RegisterGenericJobType(typeof(ComponentJobParallelAligned<Strada.ComparativeBench.Ecs.StradaMoveJob, Strada.ComparativeBench.Ecs.SPos, Strada.ComparativeBench.Ecs.SVel>))]
 
 namespace Strada.ComparativeBench.Ecs
 {

@@ -102,6 +102,43 @@ namespace Strada.Core.ECS.Storage
         /// </summary>
         public JobHandle PendingJobs => _pendingJobs;
 
+        /// <summary>Whether a scheduled job has not been completed through this storage yet.</summary>
+        public bool HasPendingJobs => _hasPendingJobs;
+
+        // Memo of the last alignment check against another storage: the other storage and
+        // the two structural versions the answer was computed for. A structural change to
+        // either invalidates it; nothing else can change the dense order.
+        private object _alignedOther;
+        private int _alignedVersionSelf = -1, _alignedVersionOther = -1;
+        private bool _aligned;
+
+        /// <summary>
+        /// True when this storage and <paramref name="other"/> hold exactly the same entities
+        /// in the same dense order, so index i refers to the same entity in both. Computed by
+        /// comparing the dense entity lists once per structural version of the pair.
+        /// </summary>
+        internal bool IsAlignedWith<TOther>(ComponentStorage<TOther> other) where TOther : unmanaged, IComponent
+        {
+            ref var mine = ref _sparseSet;
+            ref var theirs = ref other._sparseSet;
+            if (ReferenceEquals(_alignedOther, other) && _alignedVersionSelf == mine.StructuralVersion && _alignedVersionOther == theirs.StructuralVersion)
+                return _aligned;
+
+            bool aligned = mine.Count == theirs.Count;
+            if (aligned && mine.Count > 0)
+            {
+                unsafe
+                {
+                    aligned = Unity.Collections.LowLevel.Unsafe.UnsafeUtility.MemCmp(mine.GetDenseEntityPtr(), theirs.GetDenseEntityPtr(), (long)mine.Count * sizeof(int)) == 0;
+                }
+            }
+            _alignedOther = other;
+            _alignedVersionSelf = mine.StructuralVersion;
+            _alignedVersionOther = theirs.StructuralVersion;
+            _aligned = aligned;
+            return aligned;
+        }
+
         /// <summary>
         /// Records a job that holds pointers into this storage, so that a later structural
         /// change or synchronous access can wait for it. Combined with any handle already
@@ -109,7 +146,8 @@ namespace Strada.Core.ECS.Storage
         /// </summary>
         public void AddDependency(JobHandle handle)
         {
-            _pendingJobs = JobHandle.CombineDependencies(_pendingJobs, handle);
+            // The first pending handle needs no combine (a native call).
+            _pendingJobs = _hasPendingJobs ? JobHandle.CombineDependencies(_pendingJobs, handle) : handle;
             _hasPendingJobs = true;
         }
 

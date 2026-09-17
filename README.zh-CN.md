@@ -4,8 +4,8 @@
 
 > **语言**: [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [한국어](README.ko.md)
 
-[![Tests](https://img.shields.io/badge/tests-324%20passing-brightgreen)]()
-[![Unity](https://img.shields.io/badge/Unity-6000.0%2B-blue)]()
+[![Tests](https://img.shields.io/badge/tests-814%20passing-brightgreen)]()
+[![Unity](https://img.shields.io/badge/Unity-6000.3%2B-blue)]()
 [![.NET](https://img.shields.io/badge/.NET-Standard%202.1-purple)]()
 
 Strada 将企业级依赖注入与高性能 ECS 相结合，封装在简洁的模块化架构中。使用熟悉的模式构建 UI，同时利用 ECS 进行高性能仿真——无需在两种范式之间做出取舍。
@@ -46,15 +46,14 @@ Strada 将企业级依赖注入与高性能 ECS 相结合，封装在简洁的�
 - **源生成**：编译时查询生成，支持 9-16 个组件
 
 ### 消息系统 ([文档](Documentation~/Messaging.md))
-- **MessageBus**：统一的命令/查询/事件总线，基于数组索引分发（4ns/次分发）
-- **池化命令**：执行 ICommand 对象并自动归还对象池
+- **EventBus**：一条总线承载事件（发布/订阅）、信号（单个处理程序、即发即弃）和查询（单个处理程序、返回值），基于数组索引分发并提供异步版本
 - **零分配发布**：基于结构体的消息，无装箱操作
 - **异常隔离**：处理程序失败不会中断其他订阅者
 
 ### Patterns-ECS 同步 ([文档](Documentation~/Sync.md))
 - **事件驱动集成**：ECS 系统发布 ComponentChanged 事件，Patterns 控制器订阅
-- **EntityMediator**：将 ECS 实体绑定到 UI 视图，支持自动同步和 MessageBus 集成
-- **双向数据流**：控制器通过 MessageBus 向 ECS 发送命令，并接收事件回调
+- **EntityMediator**：将 ECS 实体绑定到 UI 视图，支持自动同步和 EventBus 集成
+- **双向数据流**：控制器通过 EventBus 向 ECS 发送信号，并接收事件回调
 
 ### 响应式绑定 ([文档](Documentation~/Sync.md))
 - **ReactiveProperty**：可观察值，支持变更通知
@@ -89,9 +88,16 @@ Strada 将企业级依赖注入与高性能 ECS 相结合，封装在简洁的�
 
 或者直接将 `Packages/com.strada.core` 文件夹复制到你的项目中。
 
-**系统要求：**
-- Unity 6000.0+（Unity 6）
+**要求：**
+- Unity 6000.3.22f1 或更高（Unity 6）
 - .NET Standard 2.1
+
+**已验证环境。** `package.json` 给出最低版本；实际编译并测试过的组合列于下表。更旧的包版本未经测试，不保证可用。
+
+| 角色 | Unity | com.unity.entities | com.unity.burst | com.unity.collections | 位置 |
+|------|-------|--------------------|-----------------|-----------------------|-------|
+| 最低（package.json） | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | 开发机，完整测试套件 |
+| CI 主机 | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`，GitHub Actions（dispatch） |
 
 ---
 
@@ -159,24 +165,29 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### 消息系统
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Communication;
 
 // 将消息定义为结构体
 public struct PlayerDamaged { public int EntityId; public int Damage; }
 public struct SpawnEnemy { public float X, Y; }
+public struct EnemyCount : IQuery<int> { }
 
-// 设置消息总线
-var bus = new MessageBus();
+// 一条总线承载事件、信号和查询
+var bus = new EventBus();
 
-// 订阅事件
-bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+// 事件：订阅者数量不限；通过令牌取消本次订阅
+var token = bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });   // 零分配
+token.Dispose();
 
-// 发布事件（零分配）
-bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });
-
-// 注册命令处理程序
-bus.RegisterCommandHandler<SpawnEnemy>(cmd => SpawnEnemyAt(cmd.X, cmd.Y));
+// 信号：恰好一个处理程序，即发即弃
+bus.RegisterSignalHandler<SpawnEnemy>(s => SpawnEnemyAt(s.X, s.Y));
 bus.Send(new SpawnEnemy { X = 10, Y = 20 });
+
+// 查询：恰好一个处理程序，返回值
+bus.RegisterQueryHandler<EnemyCount, int>(q => 3);
+int enemies = bus.Query<EnemyCount, int>(new EnemyCount());
 ```
 
 ### 响应式属性
@@ -198,49 +209,37 @@ health.Value = 75; // healthBar 自动更新
 
 ## 性能
 
-**真实基准测试**，在 Apple Silicon 上测量（Unity 6，Mono）：
+与 Strada 的竞争框架在同一台机器上、同一次交错运行中测得（2026-09-17 20:30）。Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 所有候选执行相同的工作，每个样本后的校验和必须一致。手动 `new()`、C# event 和普通数组是下限，不是竞争者。该套件运行了三次，每一行的优劣在三次中一致。可用 `Tools/comparative-bench~/`（见其 README）复现，逐项说明见 `Documentation~/Benchmarks.md`。
 
-### DI 容器
+### 消息系统
 
-| 操作 | 耗时 | 备注 |
-|------|------|------|
-| 简单 Transient | **0.11μs** | 单个类，无依赖 |
-| 4 层深度链 | **0.27μs** | A→B→C→D 依赖链 |
-| 宽服务（5 个依赖） | **0.42μs** | 具有 5 个注入依赖的类 |
-| Singleton 查找 | **61ns** | 已创建的单例 |
-| Scoped 查找 | **21ns** | 在现有作用域内 |
-| 容器构建（100 个类型） | **0.05ms** | 每次注册约 0.5μs |
-| **对比手动 `new()`** | **1.56 倍** | 与最佳 Unity DI 方案持平 |
+| Scenario | C# event | Strada EventBus | MessagePipe | Zenject SignalBus | Strada vs best other |
+|---|---:|---:|---:|---:|---:|
+| Publish struct event, 1 subscriber | 3.7 ns | 10.1 ns | 14.0 ns | 1.02 µs (alloc) | 1.39x faster |
+| Publish struct event, 10 subscribers | 45.6 ns | 40.3 ns | 42.9 ns | 1.83 µs (alloc) | 1.07x faster |
+| Subscribe + unsubscribe churn | 183.6 ns | 477.6 ns | 489.4 ns | 1.46 µs | 1.02x faster |
+
+### 依赖注入
+
+| Scenario | Manual new() | Strada | VContainer | Reflex | Zenject (Extenject) | Strada vs best other |
+|---|---:|---:|---:|---:|---:|---:|
+| Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
+| Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
+| Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
 ### ECS
 
-| 操作 | 耗时 | 备注 |
-|------|------|------|
-| 实体创建 | **54ns** | 空实体 |
-| 实体 + 3 个组件 | **374ns** | 完整实体创建 |
-| 单组件查询 | **6.6ns/实体** | 10 万实体 |
-| 双组件查询 | **18ns/实体** | 10 万实体 |
-| 三组件查询 | **28ns/实体** | 10 万实体 |
-| GetComponent | **67ns** | 随机访问 |
-| 仿真（10 万实体，10 帧） | **1.62ms/帧** | Position += Velocity |
-| **并行作业加速比** | **17 倍** | 对比顺序 ForEach |
+| Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
+|---|---:|---:|---:|---:|
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
+| Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
+| Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-### 内存
-
-| 指标 | 值 |
-|------|------|
-| 每实体内存占用（2 个组件） | 56 字节 |
-| GC 分配（Singleton 解析） | 0 字节 |
-| GC 分配（Scoped 解析） | 0 字节 |
-
-### 对比
-
-| 框架 | 解析速度 | 对比手动 |
-|------|----------|----------|
-| **Strada** | 0.11-0.27μs | **1.56 倍** |
-| VContainer | ~0.2-0.3μs | ~2 倍 |
-| Reflex | ~0.5-1.0μs | ~3-5 倍 |
-| Zenject | ~2-5μs | ~20-50 倍 |
+以上为 Editor/Mono 数据。包内套件（`Tests/Runtime/Performance`、`Tests/Benchmarks`）将每次改动与修正前基线比较，不允许任何指标退化超过 25%；功能测试断言热路径在稳态下零分配（`Tests/Runtime/Allocation`）。
 
 ---
 
@@ -251,7 +250,7 @@ health.Value = 75; // healthBar 自动更新
 | [模块系统](Documentation~/Modules.md) | 模块化架构、ModuleConfig、Inspector 可配置系统 |
 | [DI 容器](Documentation~/DI.md) | 依赖注入、生命周期、作用域 |
 | [ECS 系统](Documentation~/ECS.md) | 实体、组件、查询、系统 |
-| [消息系统](Documentation~/Messaging.md) | MessageBus、命令、事件、查询 |
+| [消息系统](Documentation~/Messaging.md) | EventBus：事件、信号、查询 |
 | [同步](Documentation~/Sync.md) | 响应式属性、绑定、EntityMediator |
 | [对象池](Documentation~/Pooling.md) | 对象池、生命周期钩子 |
 | [状态机](Documentation~/StateMachine.md) | 有限状态机与转换 |
@@ -297,8 +296,8 @@ health.Value = 75; // healthBar 自动更新
 │                └───────────┬───────────────────┘                        │
 │                            │                                            │
 │                ┌───────────▼───────────┐                                │
-│                │      MessageBus       │                                │
-│                │  (Events/Commands/    │                                │
+│                │       EventBus        │                                │
+│                │  (Events/Signals/     │                                │
 │                │       Queries)        │                                │
 │                └───────────┬───────────┘                                │
 │                            │                                            │
@@ -317,8 +316,8 @@ health.Value = 75; // healthBar 自动更新
 ### 数据流
 
 ```
-┌──────────────┐   Commands    ┌──────────────┐   Component     ┌──────────┐
-│  Controller  │──────────────▶│  MessageBus  │───Updates──────▶│   ECS    │
+┌──────────────┐   Signals     ┌──────────────┐   Component     ┌──────────┐
+│  Controller  │──────────────▶│   EventBus   │───Updates──────▶│   ECS    │
 │              │               │              │                 │  System  │
 └──────────────┘               └──────────────┘                 └──────────┘
        ▲                              │                               │
@@ -348,11 +347,9 @@ Packages/com.strada.core/
 │   │   ├── Systems/SystemBase.cs
 │   │   └── Jobs/ParallelComponentJob.cs
 │   ├── Communication/         # 统一消息系统
-│   │   └── MessageBus.cs
-│   ├── Commands/              # 命令模式
-│   │   ├── ICommand.cs
-│   │   ├── CommandPool.cs
-│   │   └── CommandSequencer.cs
+│   │   └── EventBus.cs
+│   ├── Commands/              # 信号处理器契约
+│   │   └── ICommand.cs        # ISignalHandler<T>, IAsyncSignalHandler<T>
 │   ├── Sync/                  # Patterns-ECS 集成
 │   │   ├── ReactiveProperty.cs
 │   │   ├── ComputedProperty.cs
@@ -377,7 +374,7 @@ Packages/com.strada.core/
 │   ├── Modules.md             # 模块化架构指南
 │   ├── DI.md                  # 依赖注入指南
 │   ├── ECS.md                 # 实体组件系统指南
-│   ├── Messaging.md           # MessageBus 消息系统指南
+│   ├── Messaging.md           # EventBus æ¶æ¯ç³»ç»æå
 │   ├── Sync.md                # 响应式绑定指南
 │   ├── Pooling.md             # 对象池指南
 │   ├── StateMachine.md        # 有限状态机指南
@@ -440,25 +437,33 @@ T GetComponent<T>(Entity entity) where T : unmanaged, IComponent;
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent;
 ```
 
-### MessageBus
+### EventBus
 
 ```csharp
-// 事件（发布/订阅）
-void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Unsubscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
+// Events (publish/subscribe)
+SubscriptionToken Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
 void Publish<TEvent>(TEvent evt) where TEvent : struct;
+void Publish<TEvent>(ref TEvent evt) where TEvent : struct;
+int GetSubscriberCount<TEvent>() where TEvent : struct;
 
-// 结构体命令（请求/响应）
-void RegisterCommandHandler<TCommand>(Action<TCommand> handler) where TCommand : struct;
-void Send<TCommand>(TCommand command) where TCommand : struct;
+// Signals (one handler, fire-and-forget; Send throws when no handler is registered)
+SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct;
+SubscriptionToken RegisterSignalHandler<TSignal>(ISignalHandler<TSignal> handler) where TSignal : struct;
+void Send<TSignal>(TSignal signal) where TSignal : struct;
+bool HasSignalHandler<TSignal>() where TSignal : struct;
 
-// 对象命令（池化，异步）
-void Execute(ICommand command);          // 自动归还池化命令
-void ExecuteAsync(IAsyncCommand command, Action onComplete = null);
-
-// 查询（带返回值的请求/响应）
-void RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler);
+// Queries (one handler, returns a value; Query throws when no handler is registered)
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
+
+// Async
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken ct = default) where TSignal : struct;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct = default) where TQuery : struct, IAsyncQuery<TResult>;
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
+
+// Editor tooling hook (null when nothing is watching)
+IMessageObserver Observer { get; set; }
 ```
 
 ### ReactiveProperty

@@ -49,8 +49,15 @@ namespace Strada.Core.DI
         private static readonly System.Collections.Generic.Dictionary<Type, Func<IContainer, object>> ByType = new System.Collections.Generic.Dictionary<Type, Func<IContainer, object>>();
         private static readonly object Lock = new object();
 
-        internal static void Set(Type type, Func<IContainer, object> factory) { lock (Lock) ByType[type] = factory; }
-        internal static void Remove(Type type) { lock (Lock) ByType.Remove(type); }
-        internal static bool TryGet(Type type, out Func<IContainer, object> factory) { lock (Lock) return ByType.TryGetValue(type, out factory); }
+        private static volatile int _count;
+
+        internal static void Set(Type type, Func<IContainer, object> factory) { lock (Lock) { ByType[type] = factory; _count = ByType.Count; } }
+        internal static void Remove(Type type) { lock (Lock) { ByType.Remove(type); _count = ByType.Count; } }
+        internal static bool TryGet(Type type, out Func<IContainer, object> factory)
+        {
+            // A project without generated factories (or a test) pays no lock per registration.
+            if (_count == 0) { factory = null; return false; }
+            lock (Lock) return ByType.TryGetValue(type, out factory);
+        }
     }
 }

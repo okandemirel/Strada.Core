@@ -60,6 +60,8 @@ namespace Strada.Core.DI
         {
             if (autoRegisterSelf && !registrations.ContainsKey(typeof(IContainer)))
             {
+                // Copied: a builder may be built twice, and the second container must not
+                // inherit the first one's self registration.
                 registrations = new Dictionary<Type, Registration>(registrations);
                 registrations[typeof(IContainer)] = Registration.FromInstance(typeof(IContainer), this);
             }
@@ -72,9 +74,13 @@ namespace Strada.Core.DI
             _singletons = new object[count];
             _lifetimes = new Lifetime[count];
 
-            var typeIdMap = BuildTypeIdMap(registrations, out _maxTypeId);
+            // One array of the registrations in index order, filled by the same pass that
+            // assigns the indices: the factory build reads a dependency's registration from
+            // it by index instead of hashing its Type again.
+            var byIndex = new Registration[count];
+            var typeIdMap = BuildTypeIdMap(registrations, byIndex, out _maxTypeId);
             _typeIdToIndex = BuildIndexArray(_maxTypeId, typeIdMap);
-            BuildFactories(registrations, typeIdMap);
+            BuildFactories(registrations, typeIdMap, byIndex);
         }
 
         /// <summary>
@@ -359,7 +365,7 @@ namespace Strada.Core.DI
             throw new InvalidOperationException($"Type '{type.Name}' is not registered");
         }
 
-        private Dictionary<int, int> BuildTypeIdMap(Dictionary<Type, Registration> registrations, out int maxId)
+        private Dictionary<int, int> BuildTypeIdMap(Dictionary<Type, Registration> registrations, Registration[] byIndex, out int maxId)
         {
             var map = new Dictionary<int, int>(registrations.Count);
             maxId = 0;
@@ -367,9 +373,15 @@ namespace Strada.Core.DI
 
             foreach (var kvp in registrations)
             {
-                int typeId = TypeRegistry.GetId(kvp.Key);
+                var registration = kvp.Value;
+                // Ids start at 1, so 0 means the registration never learned its own id —
+                // only the Type-taking overloads, which cannot read TypeId<T>.
+                int typeId = registration.TypeId != 0
+                    ? registration.TypeId
+                    : (registration.TypeId = TypeRegistry.GetId(kvp.Key));
                 map[typeId] = index;
                 _registeredTypes[index] = kvp.Key;
+                byIndex[index] = registration;
                 index++;
                 if (typeId > maxId) maxId = typeId;
             }
@@ -385,12 +397,15 @@ namespace Strada.Core.DI
             return arr;
         }
 
-        private void BuildFactories(Dictionary<Type, Registration> registrations, Dictionary<int, int> typeIdMap)
+        private void BuildFactories(Dictionary<Type, Registration> registrations, Dictionary<int, int> typeIdMap, Registration[] byIndex)
         {
+            // Same enumeration of the same (unmodified) dictionary as BuildTypeIdMap, so the
+            // index is the position — no second type-id lookup per registration.
+            int position = 0;
             foreach (var kvp in registrations)
             {
                 var reg = kvp.Value;
-                int index = typeIdMap[TypeRegistry.GetId(kvp.Key)];
+                int index = position++;
 
                 _lifetimes[index] = reg.Lifetime;
 
@@ -457,7 +472,7 @@ namespace Strada.Core.DI
                     var implementationType = reg.ImplementationType ?? kvp.Key;
                     _registeredImplementationTypes[index] = implementationType;
                     var directFactory = TryGetDirectFactory(implementationType);
-                    rawFactory = directFactory ?? new TieredFactory(reg.ImplementationType, registrations, typeIdMap).Invoke;
+                    rawFactory = directFactory ?? new TieredFactory(reg, registrations, typeIdMap, byIndex).Invoke;
 
                     if (reg.InjectMembers)
                     {
@@ -589,9 +604,21 @@ namespace Strada.Core.DI
                 else
                 {
                     // Transient: opt-in disposal tracking via [TrackTransientDisposal] attribute
-                    var typeForAttrCheck = reg.ImplementationType ?? reg.ServiceType;
-                    var trackDisposal = typeForAttrCheck != null
-                        && typeForAttrCheck.IsDefined(typeof(Strada.Core.DI.Attributes.TrackTransientDisposalAttribute), inherit: true);
+                    // The plan, when the build passes already looked one up for this
+                    // registration, answers the attribute question for free. A factory or
+                    // instance registration has no plan — its type may be an interface, which
+                    // has no constructor to plan — and still pays the cached lookup.
+                    var plan = reg.Plan;
+                    bool trackDisposal;
+                    if (plan != null)
+                    {
+                        trackDisposal = plan.TrackTransientDisposal;
+                    }
+                    else
+                    {
+                        var typeForAttrCheck = reg.ImplementationType ?? reg.ServiceType;
+                        trackDisposal = typeForAttrCheck != null && TracksTransientDisposal(typeForAttrCheck);
+                    }
 
                     if (trackDisposal)
                     {
@@ -666,27 +693,42 @@ namespace Strada.Core.DI
             private const int CompileAfter = 4;
             private readonly ConstructorInfo _ctor;
             private readonly int[] _paramIndex;      // -1 where _constants holds the value
-            private readonly object[] _constants;
+            private object[] _constants;     // null until a dependency is a registered instance
             private readonly Type _implType;
             private readonly Dictionary<Type, Registration> _regs;
             private readonly Dictionary<int, int> _typeIdMap;
             private Func<IIndexResolver, object> _compiled;
             private int _calls;
 
-            public TieredFactory(Type implType, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap)
+            public TieredFactory(Registration reg, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap, Registration[] byIndex)
             {
+                var implType = reg.ImplementationType;
                 _implType = implType; _regs = regs; _typeIdMap = typeIdMap;
-                _ctor = GetBestConstructor(implType);
-                var parameters = _ctor.GetParameters();
-                _paramIndex = new int[parameters.Length];
-                _constants = new object[parameters.Length];
+                var plan = reg.Plan ??= ConstructorPlan.For(implType);
+                _ctor = plan.Constructor;
+                var parameters = plan.Parameters;
+                // A parameterless constructor keeps the shared empty array, and the constants
+                // array exists only for a dependency that was registered as an instance â
+                // most graphs have none, and this runs once per registration per build.
+                _paramIndex = parameters.Length == 0 ? System.Array.Empty<int>() : new int[parameters.Length];
                 for (int i = 0; i < parameters.Length; i++)
                 {
-                    var pType = parameters[i].ParameterType;
-                    if (!regs.TryGetValue(pType, out var depReg))
-                        throw new InvalidOperationException($"Dependency '{pType.Name}' not registered for '{implType.Name}'");
-                    if (depReg.Instance != null) { _constants[i] = depReg.Instance; _paramIndex[i] = -1; }
-                    else _paramIndex[i] = typeIdMap[TypeRegistry.GetId(pType)];
+                    // By id, not by Type. The plan already holds each parameter's
+                    // TypeRegistry id, and this map is keyed by it, so the dependency and its
+                    // registration are found with one int-keyed lookup instead of the two
+                    // Type-keyed ones (a hash of a RuntimeType costs about 180ns on Mono) a
+                    // hundred-type build used to pay per parameter. A value-type parameter
+                    // carries id int.MaxValue, which is never a key here, so it still lands
+                    // on the same "not registered" message.
+                    if (!typeIdMap.TryGetValue(plan.ParameterTypeIds[i], out int depIndex))
+                        throw new InvalidOperationException($"Dependency '{parameters[i].ParameterType.Name}' not registered for '{implType.Name}'");
+                    var depReg = byIndex[depIndex];
+                    if (depReg.Instance != null)
+                    {
+                        (_constants ??= new object[parameters.Length])[i] = depReg.Instance;
+                        _paramIndex[i] = -1;
+                    }
+                    else _paramIndex[i] = depIndex;
                 }
             }
 
@@ -710,8 +752,9 @@ namespace Strada.Core.DI
 
         private static Func<IIndexResolver, object> CompileFactory(Type implType, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap)
         {
-            var ctor = GetBestConstructor(implType);
-            var parameters = ctor.GetParameters();
+            var plan = ConstructorPlan.For(implType);
+            var ctor = plan.Constructor;
+            var parameters = plan.Parameters;
             var resolverParam = Expression.Parameter(typeof(IIndexResolver), "resolver");
 
             if (parameters.Length == 0)
@@ -728,7 +771,56 @@ namespace Strada.Core.DI
             return Expression.Lambda<Func<IIndexResolver, object>>(Expression.New(ctor, args), resolverParam).Compile();
         }
 
-        internal static ConstructorInfo GetBestConstructor(Type type)
+        /// <summary>
+        /// What the container needs to know about a type to construct it, reflected once per
+        /// process. Every Build() used to call GetConstructors/GetParameters/IsDefined for
+        /// each registration — the detectors in ContainerBuilder and the factory each did it
+        /// again — which was most of a hundred-type build.
+        /// </summary>
+        internal sealed class ConstructorPlan
+        {
+            public readonly ConstructorInfo Constructor;
+            public readonly ParameterInfo[] Parameters;
+            /// <summary>TypeRegistry id of each parameter type (int.MaxValue for a value type), so a build does not look them up again.</summary>
+            public readonly int[] ParameterTypeIds;
+            public readonly bool TrackTransientDisposal;
+
+            private ConstructorPlan(ConstructorInfo constructor, ParameterInfo[] parameters, bool track)
+            {
+                Constructor = constructor; Parameters = parameters; TrackTransientDisposal = track;
+                ParameterTypeIds = new int[parameters.Length];
+                for (int i = 0; i < parameters.Length; i++)
+                    ParameterTypeIds[i] = TypeRegistry.GetId(parameters[i].ParameterType);
+            }
+
+            private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, ConstructorPlan> Cache =
+                new System.Collections.Concurrent.ConcurrentDictionary<Type, ConstructorPlan>();
+
+            public static ConstructorPlan For(Type type)
+            {
+                if (Cache.TryGetValue(type, out var plan)) return plan;
+                var ctor = FindBestConstructor(type);
+                plan = new ConstructorPlan(ctor, ctor.GetParameters(),
+                    type.IsDefined(typeof(Strada.Core.DI.Attributes.TrackTransientDisposalAttribute), inherit: true));
+                Cache.TryAdd(type, plan);
+                return plan;
+            }
+        }
+
+        internal static ConstructorInfo GetBestConstructor(Type type) => ConstructorPlan.For(type).Constructor;
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> TrackDisposalCache =
+            new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+
+        private static bool TracksTransientDisposal(Type type)
+        {
+            if (TrackDisposalCache.TryGetValue(type, out var tracks)) return tracks;
+            tracks = type.IsDefined(typeof(Strada.Core.DI.Attributes.TrackTransientDisposalAttribute), inherit: true);
+            TrackDisposalCache.TryAdd(type, tracks);
+            return tracks;
+        }
+
+        private static ConstructorInfo FindBestConstructor(Type type)
         {
             var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
             if (ctors.Length == 0)

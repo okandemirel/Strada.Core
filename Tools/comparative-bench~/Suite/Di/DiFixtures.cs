@@ -18,7 +18,14 @@ namespace Strada.ComparativeBench.Di
     public static class ManyTypes
     {
         public static readonly System.Type[] Tags = { typeof(T0), typeof(T1), typeof(T2), typeof(T3), typeof(T4), typeof(T5), typeof(T6), typeof(T7), typeof(T8), typeof(T9) };
-        public static System.Type[] Hundred()
+        // Built once and handed to every adapter. MakeGenericType costs about a microsecond
+        // per type on Mono, so constructing this list inside a timed build body added ~114us
+        // of reflection to each candidate — a constant that flattered whoever was slowest.
+        private static readonly System.Type[] _hundred = Build();
+
+        public static System.Type[] Hundred() => _hundred;
+
+        private static System.Type[] Build()
         {
             var list = new System.Type[100];
             int i = 0;

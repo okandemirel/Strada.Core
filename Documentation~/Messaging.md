@@ -80,7 +80,10 @@ bus.GetSubscriberCount<HealthChanged>();   // 1
 token.Dispose();
 ```
 
-A handler disposing its own token during a publish is safe: the publish walks a snapshot.
+A publish walks a snapshot of the handlers that were subscribed when it began. A handler may
+dispose its own token, dispose another handler's token, or subscribe a new handler while the
+publish is running: none of that changes what this publish delivers, and all of it is in
+effect for the next one.
 
 ## Signals
 

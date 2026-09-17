@@ -22,12 +22,26 @@ namespace Strada.Core.ECS.Jobs
     /// <code>
     /// [assembly: Unity.Jobs.RegisterGenericJobType(
     ///     typeof(Strada.Core.ECS.Jobs.ComponentJobParallel&lt;MoveJob, Position, Velocity&gt;))]
+    /// [assembly: Unity.Jobs.RegisterGenericJobType(
+    ///     typeof(Strada.Core.ECS.Jobs.ComponentJobParallelAligned&lt;MoveJob, Position, Velocity&gt;))]
     /// </code>
+    /// <para>Two-component jobs have two shapes: the aligned one runs when both storages hold the
+    /// same entities in the same order (see <see cref="ComponentJobParallelAligned{TJob, T1, T2}"/>);
+    /// register both.</para>
     /// </para>
     /// </remarks>
     public static class EntityJobs
     {
+        /// <summary>
+        /// 64 entities per batch. Measured, not guessed: batches sized from the worker count
+        /// (a few thousand entities each) made the 100k parallel move job 3x SLOWER in the
+        /// editor — the scheduler spreads small batches across workers far better than it
+        /// spreads a handful of large ones. Zero or a negative request means this default.
+        /// </summary>
         public const int DefaultBatchSize = 64;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static int ResolveBatchSize(int requested, int count) => requested > 0 ? requested : DefaultBatchSize;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static JobHandle Schedule<TJob, T1>(
@@ -42,7 +56,7 @@ namespace Strada.Core.ECS.Jobs
             // for every job already scheduled over it, so two systems that touch the same
             // component chain instead of racing on the same memory (ECS-01). The raw accessor
             // is used because scheduling must not itself wait for those jobs.
-            dependency = JobHandle.CombineDependencies(dependency, storage.PendingJobs);
+            if (storage.HasPendingJobs) dependency = JobHandle.CombineDependencies(dependency, storage.PendingJobs);
             ref var set = ref storage.GetSparseSetForSchedule();
             if (set.Count == 0) return dependency;
 
@@ -55,7 +69,7 @@ namespace Strada.Core.ECS.Jobs
                     Components1 = set.GetDataPtr(),
                     SparseIndex1 = set.GetSparsePtr(),
                     MaxSparse1 = set.SparseCapacity
-                }.Schedule(set.Count, batchSize, dependency);
+                }.Schedule(set.Count, ResolveBatchSize(batchSize, set.Count), dependency);
                 // Structural changes to these storages must now wait for this job.
                 storage.AddDependency(handle);
                 return handle;
@@ -73,7 +87,10 @@ namespace Strada.Core.ECS.Jobs
             where T1 : unmanaged, IComponent
             where T2 : unmanaged, IComponent
         {
-            dependency = JobHandle.CombineDependencies(dependency, storage1.PendingJobs, storage2.PendingJobs);
+            // Combining handles is a native call; skip it when nothing is pending (the
+            // common case for a job scheduled and completed every frame).
+            if (storage1.HasPendingJobs || storage2.HasPendingJobs)
+                dependency = JobHandle.CombineDependencies(dependency, storage1.PendingJobs, storage2.PendingJobs);
             ref var set1 = ref storage1.GetSparseSetForSchedule();
             ref var set2 = ref storage2.GetSparseSetForSchedule();
             if (set1.Count == 0 || set2.Count == 0) return dependency;
@@ -82,6 +99,20 @@ namespace Strada.Core.ECS.Jobs
 
             unsafe
             {
+                if (storage1.IsAlignedWith(storage2))
+                {
+                    var aligned = new ComponentJobParallelAligned<TJob, T1, T2>
+                    {
+                        UserJob = job,
+                        EntityIds = set1.GetDenseEntityPtr(),
+                        Components1 = set1.GetDataPtr(),
+                        Components2 = set2.GetDataPtr(),
+                    }.Schedule(set1.Count, ResolveBatchSize(batchSize, set1.Count), dependency);
+                    storage1.AddDependency(aligned);
+                    storage2.AddDependency(aligned);
+                    return aligned;
+                }
+
                 var handle = new ComponentJobParallel<TJob, T1, T2>
                 {
                     UserJob = job,
@@ -91,8 +122,9 @@ namespace Strada.Core.ECS.Jobs
                     SparseIndex1 = set1.GetSparsePtr(),
                     SparseIndex2 = set2.GetSparsePtr(),
                     MaxSparse1 = set1.SparseCapacity,
-                    MaxSparse2 = set2.SparseCapacity
-                }.Schedule(iterateFirst ? set1.Count : set2.Count, batchSize, dependency);
+                    MaxSparse2 = set2.SparseCapacity,
+                    Primary = iterateFirst ? 1 : 2
+                }.Schedule(iterateFirst ? set1.Count : set2.Count, ResolveBatchSize(batchSize, iterateFirst ? set1.Count : set2.Count), dependency);
                 // Structural changes to these storages must now wait for this job.
                 storage1.AddDependency(handle);
                 storage2.AddDependency(handle);
@@ -140,7 +172,7 @@ namespace Strada.Core.ECS.Jobs
                     MaxSparse1 = set1.SparseCapacity,
                     MaxSparse2 = set2.SparseCapacity,
                     MaxSparse3 = set3.SparseCapacity
-                }.Schedule(minCount, batchSize, dependency);
+                }.Schedule(minCount, ResolveBatchSize(batchSize, minCount), dependency);
                 // Structural changes to these storages must now wait for this job.
                 storage1.AddDependency(handle);
                 storage2.AddDependency(handle);
@@ -197,7 +229,7 @@ namespace Strada.Core.ECS.Jobs
                     MaxSparse2 = set2.SparseCapacity,
                     MaxSparse3 = set3.SparseCapacity,
                     MaxSparse4 = set4.SparseCapacity
-                }.Schedule(minCount, batchSize, dependency);
+                }.Schedule(minCount, ResolveBatchSize(batchSize, minCount), dependency);
                 // Structural changes to these storages must now wait for this job.
                 storage1.AddDependency(handle);
                 storage2.AddDependency(handle);

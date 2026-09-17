@@ -208,6 +208,12 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             var container = builder.Build();
             await using var scope = await container.CreateScopeAsync();
 
+            // Warmed like the synchronous DI benchmarks: the factory tiers up from reflection
+            // to a compiled delegate after its first few calls, and that one-time compile
+            // is a build-time cost, not a per-resolve one.
+            for (int i = 0; i < 100; i++)
+                await scope.ResolveAsync<TestService>();
+
             var sw = System.Diagnostics.Stopwatch.StartNew();
             for (int i = 0; i < 10_000; i++)
             {
