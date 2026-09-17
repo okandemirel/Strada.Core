@@ -104,10 +104,18 @@ namespace Strada.Core.Modules
             return Register<TInterface, TImplementation>(Lifetime.Singleton);
         }
 
+        // Controllers and services are the framework's pattern classes: their base type takes
+        // the container, World and EventBus through an [Inject] method, and a generated
+        // controller declares its service as an [Inject] field. A plain Register<T>() only ran
+        // the constructor, so a module's controller resolved with every one of those null and
+        // the generated lifecycle bodies never received anything (ED-03). These registrations
+        // ask the container to run member injection after construction.
+
         /// <inheritdoc/>
         public IModuleBuilder RegisterController<T>() where T : class
         {
-            return Register<T>(Lifetime.Singleton);
+            _containerBuilder.RegisterWithMemberInjection(typeof(T), typeof(T), Lifetime.Singleton);
+            return this;
         }
 
         /// <inheritdoc/>
@@ -115,7 +123,15 @@ namespace Strada.Core.Modules
             where TInterface : class
             where TImplementation : class, TInterface
         {
-            return Register<TInterface, TImplementation>(Lifetime.Singleton);
+            _containerBuilder.RegisterWithMemberInjection(typeof(TInterface), typeof(TImplementation), Lifetime.Singleton);
+            return this;
+        }
+
+        /// <inheritdoc/>
+        public IModuleBuilder RegisterService<T>() where T : class
+        {
+            _containerBuilder.RegisterWithMemberInjection(typeof(T), typeof(T), Lifetime.Singleton);
+            return this;
         }
 
         /// <inheritdoc/>

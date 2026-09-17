@@ -444,6 +444,22 @@ namespace Strada.Core.DI
                     _registeredImplementationTypes[index] = implementationType;
                     var directFactory = TryGetDirectFactory(implementationType);
                     rawFactory = directFactory ?? CompileFactory(reg.ImplementationType, registrations, typeIdMap);
+
+                    if (reg.InjectMembers)
+                    {
+                        // Neither the generated factory nor the compiled constructor call
+                        // touches [Inject] members. The pattern base classes (Controller,
+                        // Service) receive their container, World and EventBus through an
+                        // [Inject] method, so without this step a controller registered
+                        // through a module resolved with every framework property null.
+                        var construct = rawFactory;
+                        rawFactory = resolver =>
+                        {
+                            var instance = construct(resolver);
+                            InjectionProcessor.Inject(instance, resolver as IContainer ?? this);
+                            return instance;
+                        };
+                    }
                 }
 
                 if (reg.Lifetime == Lifetime.Singleton)

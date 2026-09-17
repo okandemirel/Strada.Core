@@ -52,6 +52,7 @@ namespace Strada.Core.Bootstrap
         private EventBus _sharedEventBus;
         private EntityHandleRegistry _sharedHandleRegistry;
         private TimerService _timerService;
+        private Patterns.PatternManager _patternManager;
 
         private IContainer _container;
         private IServiceLocator _serviceLocator;
@@ -218,6 +219,15 @@ namespace Strada.Core.Bootstrap
                 yield break;
             }
 
+            // Inside the error handling and before the success flag: a controller whose
+            // OnInitialize throws is an initialization failure, not a ready framework.
+            Log("Phase 6: Pattern Initialization");
+            if (!TryExecute(() => _patternManager.Initialize(), "Pattern Initialization", out error))
+            {
+                HandleInitializationError(error);
+                yield break;
+            }
+
             CompleteInitialization();
         }
 
@@ -229,9 +239,16 @@ namespace Strada.Core.Bootstrap
             _sharedEventBus = new EventBus();
             _sharedHandleRegistry = new EntityHandleRegistry();
             _timerService = new TimerService();
+            // ONE PatternManager for the run, owned here and reachable from every module's
+            // Initialize(IServiceLocator) so controllers and services registered by modules
+            // get their Initialize, Tick and Dispose. Modules used to have nowhere to put
+            // them: the generated ModuleConfig registered types in the container and nothing
+            // ever ticked or initialized them (ED-03).
+            _patternManager = new Patterns.PatternManager();
             builder.RegisterInstance(_sharedEventBus);
             builder.RegisterInstance(_sharedHandleRegistry);
             builder.RegisterInstance(_timerService);
+            builder.RegisterInstance(_patternManager);
 
             // Topologically sort modules to ensure dependencies are initialized first
             _sortedModules = TopologicalSortModules(_gameConfig.GetEnabledModules().ToList());
@@ -440,6 +457,12 @@ namespace Strada.Core.Bootstrap
                 }
             }
             _initializedModuleConfigs.Clear();
+
+            // Controllers and services go before the World and the container they were built
+            // from, so an OnDispose that touches either still finds it alive. The container
+            // also holds this manager on its disposal stack; Dispose is idempotent.
+            _patternManager?.Dispose();
+            _patternManager = null;
 
             _systemRunner?.Dispose();
             _systemRunner = null;

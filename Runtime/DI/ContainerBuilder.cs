@@ -37,6 +37,25 @@ namespace Strada.Core.DI
         }
 
         /// <summary>
+        /// Registers a type whose [Inject] members the container fills after construction.
+        /// </summary>
+        /// <remarks>
+        /// Kept as a type registration (not a factory) on purpose: the implementation type stays
+        /// known, so constructor-cycle and captive-dependency checks and the generated-factory
+        /// lookup all still apply. A factory wrapper would have hidden it from all three.
+        /// </remarks>
+        internal ContainerBuilder RegisterWithMemberInjection(Type serviceType, Type implementationType, Lifetime lifetime)
+        {
+            if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+            if (implementationType == null) throw new ArgumentNullException(nameof(implementationType));
+            if (!serviceType.IsAssignableFrom(implementationType))
+                throw new ArgumentException($"'{implementationType.Name}' does not implement '{serviceType.Name}'");
+            ValidateType(implementationType);
+            _registrations[serviceType] = Registration.FromType(serviceType, implementationType, lifetime, injectMembers: true);
+            return this;
+        }
+
+        /// <summary>
         /// Registers a service using a factory delegate.
         /// </summary>
         /// <typeparam name="T">The service type.</typeparam>

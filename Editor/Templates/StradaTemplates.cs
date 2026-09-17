@@ -102,20 +102,23 @@ namespace Strada.Core.Editor.Templates
             sb.AppendLine("    /// <summary>");
             sb.AppendLine("    /// Controller that handles input and coordinates between Views and Services.");
             sb.AppendLine("    /// </summary>");
-            sb.AppendLine($"    public class {className} : Controller");
+            // The framework's Initialize is not virtual (it guards OnInitialize), Tick lives on
+            // TickableController, and there is no Shutdown: the hooks are OnInitialize and
+            // OnDispose. The template used to override all three of the names that do not
+            // exist, so the file it produced never compiled (ED-01).
+            sb.AppendLine($"    public class {className} : TickableController");
             sb.AppendLine("    {");
-            sb.AppendLine("        public override void Initialize()");
+            sb.AppendLine("        /// <summary>Called once, after every module is installed. EventBus, World and Container are available.</summary>");
+            sb.AppendLine("        protected override void OnInitialize()");
             sb.AppendLine("        {");
-            sb.AppendLine("            base.Initialize();");
             sb.AppendLine("        }");
             sb.AppendLine();
             sb.AppendLine("        public override void Tick(float deltaTime)");
             sb.AppendLine("        {");
             sb.AppendLine("        }");
             sb.AppendLine();
-            sb.AppendLine("        public override void Shutdown()");
+            sb.AppendLine("        protected override void OnDispose()");
             sb.AppendLine("        {");
-            sb.AppendLine("            base.Shutdown();");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine("}");
@@ -144,14 +147,13 @@ namespace Strada.Core.Editor.Templates
             sb.AppendLine("    /// </summary>");
             sb.AppendLine($"    public class {className} : Service");
             sb.AppendLine("    {");
-            sb.AppendLine("        public override void Initialize()");
+            sb.AppendLine("        /// <summary>Called once, after every module is installed. EventBus, World and Container are available.</summary>");
+            sb.AppendLine("        protected override void OnInitialize()");
             sb.AppendLine("        {");
-            sb.AppendLine("            base.Initialize();");
             sb.AppendLine("        }");
             sb.AppendLine();
-            sb.AppendLine("        public override void Shutdown()");
+            sb.AppendLine("        protected override void OnDispose()");
             sb.AppendLine("        {");
-            sb.AppendLine("            base.Shutdown();");
             sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine("}");

@@ -6,6 +6,10 @@
     ships. CI runs these on every push (they take seconds); the Unity test assemblies
     under Tests/ cover everything that touches the engine.
 
+    The generated-source compilation tests additionally need a Unity installation and a
+    host project the package has been compiled in (STRADA_BENCH_DIR, UNITY_EDITOR_DIR or
+    UNITY); without them they report themselves as skipped, never as passed.
+
     The folder ends in `~` so Unity never imports these sources into a host project's
     Assembly-CSharp. Run:  dotnet test Tools/dotnet-tests~
   -->
@@ -24,14 +28,17 @@
   <ItemGroup>
     <!-- Package sources under test. Each must compile without UnityEngine. -->
     <Compile Include="../../Runtime/Play/PlaythroughVerdict.cs" Link="Runtime/Play/PlaythroughVerdict.cs" />
+    <Compile Include="../../Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" Link="Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" />
     <!-- Tests -->
     <Compile Include="**/*Tests.cs" />
+    <Compile Include="Support/*.cs" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
     <PackageReference Include="NUnit" Version="3.14.0" />
     <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
   </ItemGroup>
 
 </Project>

@@ -1,0 +1,87 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+
+namespace Strada.Core.DotnetTests.Support
+{
+    /// <summary>
+    /// Locates the assemblies a generated module compiles against: the package as Unity built
+    /// it (a host project's Library/ScriptAssemblies) and the engine modules of the Unity
+    /// installation that built it. Tests that need them call <see cref="Require"/>, which
+    /// reports a missing toolchain as an ignored test with the reason, never as a pass.
+    ///
+    ///   STRADA_BENCH_DIR   host project directory (Tools/ci/assemble-bench-project.sh output)
+    ///   UNITY_EDITOR_DIR   Unity.app/Contents (or the editor root on Linux/Windows)
+    ///   UNITY              editor executable; UNITY_EDITOR_DIR is derived from it when unset
+    /// </summary>
+    public static class FrameworkReferences
+    {
+        public static List<MetadataReference> Require()
+        {
+            var bench = Environment.GetEnvironmentVariable("STRADA_BENCH_DIR");
+            if (string.IsNullOrEmpty(bench) || !Directory.Exists(Path.Combine(bench, "Library", "ScriptAssemblies")))
+                NUnit.Framework.Assert.Ignore("STRADA_BENCH_DIR is not set to a host project with Library/ScriptAssemblies; generated-source compilation not checked.");
+
+            var editorDir = Environment.GetEnvironmentVariable("UNITY_EDITOR_DIR");
+            if (string.IsNullOrEmpty(editorDir))
+            {
+                var unity = Environment.GetEnvironmentVariable("UNITY");
+                if (!string.IsNullOrEmpty(unity))
+                {
+                    // .../Unity.app/Contents/MacOS/Unity -> .../Unity.app/Contents
+                    var dir = Path.GetDirectoryName(unity);
+                    if (dir != null && Path.GetFileName(dir) == "MacOS") dir = Path.GetDirectoryName(dir);
+                    editorDir = dir;
+                }
+            }
+            if (string.IsNullOrEmpty(editorDir) || !Directory.Exists(editorDir))
+                NUnit.Framework.Assert.Ignore("UNITY_EDITOR_DIR (or UNITY) does not point at a Unity installation; generated-source compilation not checked.");
+
+            var refs = new List<MetadataReference>();
+
+            var scriptAssemblies = Path.Combine(bench, "Library", "ScriptAssemblies");
+            foreach (var dll in Directory.GetFiles(scriptAssemblies, "*.dll"))
+            {
+                var file = Path.GetFileName(dll);
+                if (file.Contains(".Tests") || file.Contains(".Editor") || file.Contains(".Benchmarks") || file.Contains(".Stress")) continue;
+                refs.Add(MetadataReference.CreateFromFile(dll));
+            }
+            if (!refs.Any(r => r.Display != null && r.Display.EndsWith("Strada.Core.dll")))
+                NUnit.Framework.Assert.Ignore($"Strada.Core.dll not found under {scriptAssemblies}; open or compile the host project first.");
+
+            var coreModule = Directory.EnumerateFiles(editorDir, "UnityEngine.CoreModule.dll", SearchOption.AllDirectories).FirstOrDefault();
+            if (coreModule == null)
+                NUnit.Framework.Assert.Ignore($"UnityEngine.CoreModule.dll not found under {editorDir}.");
+            var engineDir = Path.GetDirectoryName(coreModule);
+            foreach (var dll in Directory.GetFiles(engineDir, "UnityEngine*.dll"))
+                refs.Add(MetadataReference.CreateFromFile(dll));
+
+            var netstandard = Directory.EnumerateFiles(editorDir, "netstandard.dll", SearchOption.AllDirectories)
+                .FirstOrDefault(p => p.Replace('\\', '/').Contains("/NetStandard/ref/"))
+                ?? Directory.EnumerateFiles(editorDir, "netstandard.dll", SearchOption.AllDirectories).FirstOrDefault();
+            if (netstandard == null)
+                NUnit.Framework.Assert.Ignore($"netstandard.dll not found under {editorDir}.");
+            refs.Add(MetadataReference.CreateFromFile(netstandard));
+            // The facade forwards to these; Roslyn wants them present for some well-known types.
+            foreach (var extra in Directory.GetFiles(Path.GetDirectoryName(netstandard), "*.dll"))
+                if (extra != netstandard) refs.Add(MetadataReference.CreateFromFile(extra));
+
+            return refs;
+        }
+
+        /// <summary>Compiles the sources as one assembly and returns the error diagnostics.</summary>
+        public static List<Diagnostic> Compile(IEnumerable<(string path, string source)> sources, List<MetadataReference> references)
+        {
+            var trees = sources.Select(s => CSharpSyntaxTree.ParseText(s.source, new CSharpParseOptions(LanguageVersion.CSharp9), path: s.path)).ToList();
+            var compilation = CSharpCompilation.Create(
+                "GeneratedModule",
+                trees,
+                references,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, allowUnsafe: true));
+            return compilation.GetDiagnostics().Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
+        }
+    }
+}

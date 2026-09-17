@@ -73,6 +73,13 @@ namespace Strada.Core.Modules
         IModuleBuilder RegisterController<T>() where T : class;
 
         /// <summary>
+        /// Registers a service by its concrete type (no interface) as a singleton, with member
+        /// injection, so a service that declares no interface still receives its framework
+        /// dependencies.
+        /// </summary>
+        IModuleBuilder RegisterService<T>() where T : class;
+
+        /// <summary>
         /// Registers a service type with singleton lifetime.
         /// </summary>
         /// <typeparam name="TInterface">The service interface type.</typeparam>

@@ -19,7 +19,11 @@ namespace Strada.Core.Patterns
         private readonly List<IFixedTickable> _fixedTickables = new();
         private readonly List<ILateTickable> _lateTickables = new();
         private bool _disposed;
+        private bool _initialized;
         private bool _registeredWithLoop;
+
+        /// <summary>True once <see cref="Initialize"/> has run.</summary>
+        public bool IsInitialized => _initialized;
 
         /// <summary>
         /// Gets the number of registered controllers.
@@ -88,6 +92,13 @@ namespace Strada.Core.Patterns
         /// </summary>
         public void Initialize()
         {
+            if (_disposed) throw new ObjectDisposedException(nameof(PatternManager));
+            // Once. The bootstrapper owns one manager for the whole run, and every module's
+            // Initialize registers into it; a second Initialize would re-run every component's
+            // Initialize (Base guards its own, a plain IController does not).
+            if (_initialized) return;
+            _initialized = true;
+
             var orderedServices = _services
                 .OrderBy(s => s is IOrderedService ordered ? ordered.InitializationOrder : int.MaxValue);
 

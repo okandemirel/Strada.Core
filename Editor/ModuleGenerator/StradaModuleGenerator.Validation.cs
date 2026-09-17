@@ -220,14 +220,28 @@ namespace Strada.Core.Editor.ModuleGenerator
                 _validationMessages.Add(ValidationMessage.Info("Service selected without interface. Interface is recommended.", "Components"));
             }
 
+            if (components.ServiceInterface && !components.Service)
+            {
+                _validationMessages.Add(ValidationMessage.Warning("Service Interface selected without a Service: nothing implements or registers it, and the controller will not receive one.", "Components"));
+            }
+
+            // The two selections below produce a file that names a type only the other
+            // selection generates: CD_{Name} : ConfigData<{Name}Config> and
+            // {Name}Mediator : EntityMediator<{Name}View>. They are errors, not advice — the
+            // module would not compile — and errors block generation.
+            if (components.ConfigData && !components.ValueObject)
+            {
+                _validationMessages.Add(ValidationMessage.Error("ConfigData requires ValueObject: CD_{Name} derives from ConfigData<{Name}Config>.", "Components"));
+            }
+
+            if (components.EntityMediator && !components.View)
+            {
+                _validationMessages.Add(ValidationMessage.Error("Entity Mediator requires View: {Name}Mediator derives from EntityMediator<{Name}View>.", "Components"));
+            }
+
             if (components.EntityMediator && !components.EcsComponent)
             {
                 _validationMessages.Add(ValidationMessage.Warning("Entity Mediator typically requires a Component.", "Components"));
-            }
-
-            if (components.ConfigData && !components.ValueObject)
-            {
-                _validationMessages.Add(ValidationMessage.Info("ConfigData selected without ValueObject. Consider adding ValueObject.", "Components"));
             }
         }
     }
