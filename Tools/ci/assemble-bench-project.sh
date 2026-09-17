@@ -44,8 +44,12 @@ cat > "$PROJ/Packages/manifest.json" <<JSON
 JSON
 
 # --- ProjectSettings --------------------------------------------------------
+# The Unity CLI's `test --allow-install` provisions whatever version is named here, so a
+# machine that only has another editor installed (a developer's 6000.3, say) needs to be
+# able to point the host project at it. STRADA_UNITY_VERSION is the same variable
+# unity-env.sh reads, so one export steers both this file and the editor lookup.
 cat > "$PROJ/ProjectSettings/ProjectVersion.txt" <<TXT
-m_EditorVersion: 6000.5.7f1
+m_EditorVersion: ${STRADA_UNITY_VERSION:-6000.5.7f1}
 TXT
 
 cat > "$PROJ/ProjectSettings/ProjectSettings.asset" <<'YAML'

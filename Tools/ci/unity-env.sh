@@ -27,7 +27,14 @@
 _strada_uname="$(uname -s)"
 
 # --- the CLI, if present ----------------------------------------------------------------
-UNITY_CLI="$(command -v unity 2>/dev/null || true)"
+# STRADA_UNITY_CLI, when SET (even to the empty string), replaces the lookup. The empty
+# string forces the batchmode editor path; a path substitutes a stand-in for `unity`.
+# Tools/ci/tests uses both to exercise the two branches of run-tests.sh without Unity.
+if [ -n "${STRADA_UNITY_CLI+x}" ]; then
+    UNITY_CLI="$STRADA_UNITY_CLI"
+else
+    UNITY_CLI="$(command -v unity 2>/dev/null || true)"
+fi
 
 # --- the editor executable ----------------------------------------------------------------
 # An explicit UNITY always wins, so a caller can pin an exact editor without touching this.
