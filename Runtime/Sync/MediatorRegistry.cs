@@ -54,13 +54,18 @@ namespace Strada.Core.Sync
             where TMediator : EntityMediator<TView>, new()
             where TView : View
         {
-            mediator.Unbind();
+            if (mediator == null) return;
+
+            // Only a mediator this registry currently holds active can be released. A second
+            // Release used to put the instance on the pool stack a second time, and the next
+            // two Create calls handed the same mediator to two callers (RT-08); a mediator
+            // that belongs to another registry is not ours to unbind or pool either.
             int index = _activeMediators.IndexOf(mediator);
-            if (index >= 0)
-            {
-                _activeMediators.RemoveAt(index);
-                _syncCallbacks.RemoveAt(index);
-            }
+            if (index < 0) return;
+
+            mediator.Unbind();
+            _activeMediators.RemoveAt(index);
+            _syncCallbacks.RemoveAt(index);
             MediatorPool<TMediator, TView>.Instance.Return(mediator);
         }
 

@@ -338,6 +338,10 @@ namespace Strada.Core.Bootstrap
                 .WithEventBus(_sharedEventBus)
                 .Build();
             ECS.World.World.Current = _world;
+            // The registry was created before the container, so it could not be given the
+            // EntityManager then; without this every handle stayed valid after its entity
+            // was destroyed (RT-06).
+            _sharedHandleRegistry.AttachManager(_world.EntityManager);
 
             _systemRunner = new SystemRunner(_world.EntityManager, _world.EventBus, _sharedHandleRegistry, _container);
             // Use the same deduplicated, topologically sorted list that Install and Initialize use.

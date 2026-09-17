@@ -13,6 +13,14 @@ namespace Strada.Core.Sync
     /// </summary>
     internal interface IReactiveOperator : IDisposable
     {
+        /// <summary>
+        /// Called by a downstream operator that owned this one and is going away. The operator
+        /// disposes itself only when nothing subscribes to it any more: an intermediate shared
+        /// by two branches (<c>shared = src.Select(f); left = shared.Where(p); right =
+        /// shared.Select(g)</c>) used to be disposed by the first branch to go, which silently
+        /// froze the other (RT-05).
+        /// </summary>
+        void ReleaseDownstream();
     }
 
     public static class ReactiveExtensions
@@ -85,15 +93,16 @@ namespace Strada.Core.Sync
         }
 
         /// <summary>
-        /// Disposes <paramref name="source"/> only if it is an operator this API created. A
-        /// source the caller owns — a plain ReactiveProperty, or an operator the caller built
-        /// with <c>new</c> — is left alone.
+        /// Lets go of <paramref name="source"/> if it is an operator this API created: the
+        /// source disposes itself once no subscriber remains. A source the caller owns — a
+        /// plain ReactiveProperty, or an operator the caller built with <c>new</c> — is left
+        /// alone.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void DisposeIfOperator(object source)
+        internal static void ReleaseIfOperator(object source)
         {
             if (source is IReactiveOperator op)
-                op.Dispose();
+                op.ReleaseDownstream();
         }
     }
 
@@ -141,8 +150,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                _subscribers--;
+            });
         }
 
         /// <inheritdoc />
@@ -152,13 +165,21 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<TResult>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -206,8 +227,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                _subscribers--;
+            });
         }
 
         /// <inheritdoc />
@@ -217,13 +242,21 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<T>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -280,8 +313,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                _subscribers--;
+            });
         }
 
         /// <inheritdoc />
@@ -289,6 +326,14 @@ namespace Strada.Core.Sync
         {
             if (onChanged == null) throw new ArgumentNullException(nameof(onChanged));
             return Subscribe(_ => onChanged());
+        }
+
+        private int _subscribers;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (_subscribers <= 0) Dispose();
         }
 
         public void Dispose()
@@ -300,8 +345,8 @@ namespace Strada.Core.Sync
             _handlers = Array.Empty<Action<TResult>>();
             if (_ownsSources)
             {
-                ReactiveExtensions.DisposeIfOperator(_source1);
-                ReactiveExtensions.DisposeIfOperator(_source2);
+                ReactiveExtensions.ReleaseIfOperator(_source1);
+                ReactiveExtensions.ReleaseIfOperator(_source2);
             }
         }
     }
@@ -365,8 +410,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                _subscribers--;
+            });
         }
 
         /// <inheritdoc />
@@ -374,6 +423,14 @@ namespace Strada.Core.Sync
         {
             if (onChanged == null) throw new ArgumentNullException(nameof(onChanged));
             return Subscribe(_ => onChanged());
+        }
+
+        private int _subscribers;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (_subscribers <= 0) Dispose();
         }
 
         public void Dispose()
@@ -386,9 +443,9 @@ namespace Strada.Core.Sync
             _handlers = Array.Empty<Action<TResult>>();
             if (_ownsSources)
             {
-                ReactiveExtensions.DisposeIfOperator(_source1);
-                ReactiveExtensions.DisposeIfOperator(_source2);
-                ReactiveExtensions.DisposeIfOperator(_source3);
+                ReactiveExtensions.ReleaseIfOperator(_source1);
+                ReactiveExtensions.ReleaseIfOperator(_source2);
+                ReactiveExtensions.ReleaseIfOperator(_source3);
             }
         }
     }
@@ -475,8 +532,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                _subscribers--;
+            });
         }
 
         /// <inheritdoc />
@@ -486,6 +547,14 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
@@ -493,7 +562,7 @@ namespace Strada.Core.Sync
             Strada.Core.Core.PlayerLoop.UnregisterUpdate(_drain);
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<T>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -536,8 +605,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                _subscribers--;
+            });
         }
 
         /// <inheritdoc />
@@ -547,13 +620,21 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<T>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 

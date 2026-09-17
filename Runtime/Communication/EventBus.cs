@@ -293,12 +293,16 @@ namespace Strada.Core.Communication
             }
 
             channel.Subscribe(handler);
+            // The token unsubscribes from the channel it subscribed to, not from whatever
+            // channel occupies the slot when it is disposed. After Clear() the slot holds a
+            // new channel, and a token from before the Clear used to remove the handler from
+            // that new channel — an old scope's cleanup silently killing a new subscription
+            // made with the same delegate (RT-07). Unsubscribing from the retired channel is
+            // harmless.
             return new Strada.Core.SubscriptionToken(() =>
             {
                 if (_disposed) return;
-                var channels = Volatile.Read(ref _eventChannels);
-                if (id >= channels.Length) return;
-                (channels[id] as EventChannel<TEvent>)?.Unsubscribe(handler);
+                channel.Unsubscribe(handler);
             });
         }
 
