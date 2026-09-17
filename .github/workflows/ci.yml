@@ -135,6 +135,21 @@ jobs:
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
         run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" playmode
 
+      # The generated-source compilation tests need the package as Unity built it and the
+      # editor's assemblies; on the push/PR tier they report themselves as skipped, here
+      # they run for real.
+      - uses: actions/setup-dotnet@v4
+        if: ${{ !cancelled() && steps.editmode.outcome != 'skipped' }}
+        with:
+          global-json-file: global.json
+      - name: Generated-source compilation tests
+        if: ${{ !cancelled() && steps.editmode.outcome != 'skipped' }}
+        run: |
+          . ./Tools/ci/unity-env.sh
+          export UNITY="$UNITY_EDITOR"
+          export STRADA_BENCH_DIR="$PWD/BenchProject"
+          dotnet test Tools/dotnet-tests~ --nologo
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -23,10 +23,17 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
         private static readonly Regex ValidNamespaceRegex =
             new Regex(@"^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$", RegexOptions.Compiled);
 
+        /// <summary>
+        /// A module's own assembly (and its editor assembly) exist only for a Main module. Test
+        /// assemblies are needed by ANY module that generates test files: without one, a Sub
+        /// or Screen module's Tests/Runtime folder compiled into the enclosing runtime
+        /// assembly, which has no NUnit reference, and the generated module broke the build.
+        /// </summary>
         public bool CanExecute(GenerationContext context)
         {
-            return context.Definition.Components.AssemblyDefinition &&
-                   context.Definition.ModuleType == ModuleType.Main;
+            var c = context.Definition.Components;
+            return (c.AssemblyDefinition && context.Definition.ModuleType == ModuleType.Main)
+                   || c.RuntimeTests || c.EditorTests;
         }
 
         public StepResult Execute(GenerationContext context)
@@ -38,28 +45,46 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             if (string.IsNullOrEmpty(ns) || !ValidNamespaceRegex.IsMatch(ns))
                 return StepResult.Error($"Invalid namespace '{ns}': must contain only valid C# identifier characters");
 
-            var references = new List<string> { "Strada.Core" };
-
-            foreach (var dep in context.Definition.Dependencies)
+            // The assembly the module's runtime code compiles into, which its tests reference:
+            // its own for a Main module, the parent's for a module nested inside one.
+            string ownAssembly = null;
+            var isMainWithAssembly = context.Definition.Components.AssemblyDefinition &&
+                                     context.Definition.ModuleType == ModuleType.Main;
+            if (isMainWithAssembly)
             {
-                var depAssembly = ModuleDiscovery.FindAssemblyForModule(dep);
-                if (!string.IsNullOrEmpty(depAssembly) && !references.Contains(depAssembly))
+                var references = new List<string> { "Strada.Core" };
+
+                foreach (var dep in context.Definition.Dependencies)
                 {
-                    references.Add(depAssembly);
+                    var depAssembly = ModuleDiscovery.FindAssemblyForModule(dep);
+                    if (!string.IsNullOrEmpty(depAssembly) && !references.Contains(depAssembly))
+                    {
+                        references.Add(depAssembly);
+                    }
+                }
+
+                WriteAsmdef($"{basePath}/{name}.asmdef", ns, ns, references, context,
+                    autoReferenced: true, overrideReferences: false);
+                context.AssemblyDefPath = $"{basePath}/{name}.asmdef";
+                ownAssembly = ns;
+
+                if (context.Definition.Components.EditorScripts)
+                {
+                    WriteAsmdef($"{basePath}/Scripts/Editor/{name}.Editor.asmdef",
+                        $"{ns}.Editor", $"{ns}.Editor",
+                        new List<string> { ns, "Strada.Core", "Strada.Core.Editor" }, context,
+                        includePlatforms: new[] { "Editor" }, autoReferenced: true, overrideReferences: false);
                 }
             }
-
-            WriteAsmdef($"{basePath}/{name}.asmdef", ns, ns, references, context,
-                autoReferenced: true, overrideReferences: false);
-            context.AssemblyDefPath = $"{basePath}/{name}.asmdef";
-
-            if (context.Definition.Components.EditorScripts)
+            else if (!string.IsNullOrEmpty(context.Definition.ParentModuleName))
             {
-                WriteAsmdef($"{basePath}/Scripts/Editor/{name}.Editor.asmdef",
-                    $"{ns}.Editor", $"{ns}.Editor",
-                    new List<string> { ns, "Strada.Core", "Strada.Core.Editor" }, context,
-                    includePlatforms: new[] { "Editor" }, autoReferenced: true, overrideReferences: false);
+                var parentAssembly = ModuleDiscovery.FindAssemblyForModule(context.Definition.ParentModuleName);
+                if (!string.IsNullOrEmpty(parentAssembly)) ownAssembly = parentAssembly;
             }
+
+            var testReferences = new List<string>();
+            if (ownAssembly != null) testReferences.Add(ownAssembly);
+            testReferences.AddRange(new[] { "Strada.Core", "UnityEngine.TestRunner", "UnityEditor.TestRunner" });
 
             // One assembly per test mode, matching the folders DirectoryStructureConfig
             // declares (Tests/Runtime -> RuntimeTests, Tests/Editor -> EditorTests).
@@ -74,7 +99,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             {
                 WriteAsmdef($"{basePath}/Tests/Runtime/{name}.Tests.asmdef",
                     $"{ns}.Tests", $"{ns}.Tests",
-                    new List<string> { ns, "Strada.Core", "UnityEngine.TestRunner", "UnityEditor.TestRunner" }, context,
+                    new List<string>(testReferences), context,
                     autoReferenced: false, overrideReferences: true,
                     precompiledReferences: new[] { "nunit.framework.dll" },
                     defineConstraints: new[] { "UNITY_INCLUDE_TESTS" });
@@ -87,7 +112,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
                 // that disagrees with the code only misleads whoever adds the next file.
                 WriteAsmdef($"{basePath}/Tests/Editor/{name}.Editor.Tests.asmdef",
                     $"{ns}.Editor.Tests", $"{ns}.Tests",
-                    new List<string> { ns, "Strada.Core", "UnityEngine.TestRunner", "UnityEditor.TestRunner" }, context,
+                    new List<string>(testReferences), context,
                     includePlatforms: new[] { "Editor" }, autoReferenced: false, overrideReferences: true,
                     precompiledReferences: new[] { "nunit.framework.dll" },
                     defineConstraints: new[] { "UNITY_INCLUDE_TESTS" });

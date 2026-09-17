@@ -33,6 +33,8 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
             yield return Case("data", new ModuleTemplateOptions(configData: true, valueObject: true, events: true, signals: true));
             yield return Case("everything-but-tests", new ModuleTemplateOptions(moduleConfig: true, serviceInterface: true, service: true, controller: true, model: true, view: true, ecsSystem: true, ecsComponent: true, entityMediator: true, configData: true, valueObject: true, events: true, signals: true));
             yield return Case("no-summaries", new ModuleTemplateOptions(moduleConfig: true, serviceInterface: true, service: true, controller: true, summaries: false));
+            // The Test module type's defaults; the files reference NUnit and UnityEditor.
+            yield return Case("tests", new ModuleTemplateOptions(runtimeTests: true, editorTests: true));
         }
 
         static TestCaseData Case(string label, ModuleTemplateOptions o) => new TestCaseData(o).SetName($"{{m}}({label})");

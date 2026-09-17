@@ -69,7 +69,35 @@ namespace Strada.Core.DotnetTests.Support
             foreach (var extra in Directory.GetFiles(Path.GetDirectoryName(netstandard), "*.dll"))
                 if (extra != netstandard) refs.Add(MetadataReference.CreateFromFile(extra));
 
+            // What the generated test files and editor-side templates compile against.
+            var editorDll = Path.Combine(Path.GetDirectoryName(coreModule), "..", "UnityEditor.dll");
+            if (!File.Exists(editorDll))
+                editorDll = Directory.EnumerateFiles(editorDir, "UnityEditor.dll", SearchOption.AllDirectories).FirstOrDefault();
+            if (editorDll != null) refs.Add(MetadataReference.CreateFromFile(Path.GetFullPath(editorDll)));
+            var nunit = Directory.EnumerateFiles(Path.Combine(bench, "Library", "PackageCache"), "nunit.framework.dll", SearchOption.AllDirectories).FirstOrDefault();
+            if (nunit != null)
+            {
+                refs.Add(MetadataReference.CreateFromFile(nunit));
+                // Unity's NUnit is a .NET Framework build that names mscorlib 4.0; the
+                // netstandard compatibility shim Unity ships resolves that reference.
+                var mscorlib = Directory.EnumerateFiles(editorDir, "mscorlib.dll", SearchOption.AllDirectories)
+                    .FirstOrDefault(p => p.Replace('\\', '/').Contains("/NetStandard/"));
+                if (mscorlib != null) refs.Add(MetadataReference.CreateFromFile(mscorlib));
+            }
+
             return refs;
+        }
+
+        /// <summary>Directories to probe when the editor assembly needs a dependency at runtime.</summary>
+        public static IEnumerable<string> ProbeDirectories(string bench, string editorDir)
+        {
+            yield return Path.Combine(bench, "Library", "ScriptAssemblies");
+            var coreModule = Directory.EnumerateFiles(editorDir, "UnityEngine.CoreModule.dll", SearchOption.AllDirectories).FirstOrDefault();
+            if (coreModule != null)
+            {
+                yield return Path.GetDirectoryName(coreModule);
+                yield return Path.GetFullPath(Path.Combine(Path.GetDirectoryName(coreModule), ".."));
+            }
         }
 
         /// <summary>Compiles the sources as one assembly and returns the error diagnostics.</summary>
