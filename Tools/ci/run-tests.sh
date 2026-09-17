@@ -32,7 +32,11 @@ shift 2 || true
 : "${STRADA_TEST_TIMEOUT:=1800}"
 
 # A results file left by an earlier run must never stand in for this one.
-rm -f "$OUT"
+rm -f "$OUT" "$LOG"
+if [ -e "$OUT" ]; then
+    echo "cannot remove the previous results file ($OUT); refusing to run" >&2
+    exit 2
+fi
 
 if [ -n "$UNITY_CLI" ]; then
     # The CLI wants EditMode/PlayMode; this script's own argument is lowercase.
@@ -64,57 +68,71 @@ else
 fi
 
 # --- results summary and gate ----------------------------------------------------------------
-# Pure shell on purpose: python3 is not a given on every developer machine (macOS gates it
-# behind the Xcode licence), and a summary that cannot run must not turn into a pass.
+# The NUnit XML is read with a real parser (xmllint, from libxml2: present on macOS and on
+# GitHub's Ubuntu runners; `apt-get install libxml2-utils` elsewhere). A regex over the text
+# accepted a truncated file whose opening tag happened to be complete, a <test-run> nested
+# inside another root, and a <test-runner> element, and refused valid single-quoted
+# attributes; a summary that cannot parse the file must refuse rather than guess, so a
+# missing xmllint is itself a failure. python3 is not used: macOS gates it behind the Xcode
+# licence, and a summary that cannot run must not turn into a pass.
 
-# Prints the first value of attribute $2 on tag text $1; empty when absent.
-xml_attr() {
-    printf '%s' "$1" | grep -oE " $2=\"[^\"]*\"" | head -1 | sed -E 's/.*="([^"]*)"/\1/'
-}
-
-is_number() { [[ "$1" =~ ^[0-9]+$ ]]; }
+# 1-9 digits: anything longer overflows the shell's integer comparison into a false verdict.
+is_count() { [[ "$1" =~ ^[0-9]{1,9}$ ]]; }
 
 # Sets GATE to the verdict for the results file. Prints the summary.
 summarize_results() {
-    local xml=$1 flat root total passed failed skipped inconclusive duration
+    local xml=$1 root total passed failed skipped inconclusive duration badcases
     if [ ! -f "$xml" ]; then
         echo "results: file missing ($xml)"
         GATE=2; return
     fi
-    if command -v xmllint >/dev/null 2>&1 && ! xmllint --noout "$xml" 2>/dev/null; then
+    if ! command -v xmllint >/dev/null 2>&1; then
+        echo "results: xmllint is required to read $xml (install libxml2-utils); refusing to guess"
+        GATE=2; return
+    fi
+    if ! xmllint --noout "$xml" 2>/dev/null; then
         echo "results: not well-formed XML ($xml)"
         GATE=2; return
     fi
-    flat=$(tr '\n\r' '  ' < "$xml")
-    root=$(printf '%s' "$flat" | grep -oE '<test-run[^>]*>' | head -1)
-    if [ -z "$root" ]; then
-        echo "results: no <test-run> root element ($xml)"
+    root=$(xmllint --xpath 'name(/*)' "$xml" 2>/dev/null)
+    if [ "$root" != "test-run" ]; then
+        echo "results: root element is <${root:-?}>, expected <test-run> ($xml)"
         GATE=2; return
     fi
-    total=$(xml_attr "$root" total)
-    passed=$(xml_attr "$root" passed)
-    failed=$(xml_attr "$root" failed)
-    skipped=$(xml_attr "$root" skipped)
-    inconclusive=$(xml_attr "$root" inconclusive)
-    duration=$(xml_attr "$root" duration)
+    attr() { xmllint --xpath "string(/test-run/@$1)" "$xml" 2>/dev/null; }
+    total=$(attr total)
+    passed=$(attr passed)
+    failed=$(attr failed)
+    skipped=$(attr skipped)
+    inconclusive=$(attr inconclusive)
+    duration=$(attr duration)
     for v in "$total" "$passed" "$failed" "$inconclusive"; do
-        if ! is_number "$v"; then
-            echo "results: test-run counts are missing or not numeric (total='$total' passed='$passed' failed='$failed' inconclusive='$inconclusive')"
+        if ! is_count "$v"; then
+            echo "results: test-run counts are missing or not plausible numbers (total='$total' passed='$passed' failed='$failed' inconclusive='$inconclusive')"
             GATE=2; return
         fi
     done
-    echo "total=$total passed=$passed failed=$failed skipped=${skipped:-?} inconclusive=$inconclusive duration=${duration:-?}s"
-    printf '%s' "$flat" | grep -oE '<test-case[^>]*>' | while read -r tc; do
-        case "$(xml_attr "$tc" result)" in
-            Passed|Skipped) ;;
-            *) echo "FAIL $(xml_attr "$tc" fullname) :: $(xml_attr "$tc" result)" ;;
-        esac
-    done
+    is_count "$skipped" || skipped=0
+    # The counters are what the runner wrote in the header; the test-case elements are what
+    # actually happened. Trust the worse of the two.
+    badcases=$(xmllint --xpath "count(//test-case[@result!='Passed' and @result!='Skipped'])" "$xml" 2>/dev/null)
+    badcases=${badcases%%.*}
+    is_count "$badcases" || badcases=0
+    echo "total=$total passed=$passed failed=$failed skipped=$skipped inconclusive=$inconclusive duration=${duration:-?}s"
+    if [ "$badcases" -gt 0 ]; then
+        xmllint --xpath "//test-case[@result!='Passed' and @result!='Skipped']/@fullname" "$xml" 2>/dev/null \
+            | sed -E 's/^ *fullname="([^"]*)"/FAIL \1/'
+        echo
+    fi
     if [ "$total" -eq 0 ]; then
         echo "results: zero tests ran — the host project is missing 'testables' or the platform filter found nothing"
         GATE=3; return
     fi
-    if [ "$failed" -gt 0 ] || [ "$inconclusive" -gt 0 ]; then
+    if [ "$passed" -eq 0 ] && [ "$failed" -eq 0 ] && [ "$inconclusive" -eq 0 ]; then
+        echo "results: no test was executed (all $total skipped)"
+        GATE=3; return
+    fi
+    if [ "$failed" -gt 0 ] || [ "$inconclusive" -gt 0 ] || [ "$badcases" -gt 0 ]; then
         GATE=1; return
     fi
     GATE=0

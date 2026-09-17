@@ -29,6 +29,20 @@ command -v dotnet >/dev/null 2>&1 || {
     exit 1
 }
 
+# global.json is honoured relative to the working directory, so run from the repository
+# root and check that the SDK it names is the one that answered; another SDK carries
+# another compiler, and another compiler gives other bytes, which `verify` would report as
+# a stale DLL.
+cd "$REPO"
+WANT_SDK=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' global.json | head -1)
+HAVE_SDK=$(dotnet --version 2>/dev/null || true)
+if [ "$HAVE_SDK" != "$WANT_SDK" ]; then
+    echo "global.json pins .NET SDK $WANT_SDK but 'dotnet --version' answers '${HAVE_SDK:-nothing}'." >&2
+    echo "Install exactly that version:  curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --version $WANT_SDK --install-dir ~/.dotnet" >&2
+    exit 1
+fi
+echo "dotnet SDK $HAVE_SDK"
+
 case "$MODE" in
     install)
         OUT="$REPO/SourceGeneration~/bin"

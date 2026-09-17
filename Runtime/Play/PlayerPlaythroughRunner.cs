@@ -352,6 +352,7 @@ namespace Strada.Core.Play
                 if (GameBootstrapper.Services == null)
                 {
                     record.missing = "GameBootstrapper.Services stayed null for " + bootSeconds + " s — the entry scene holds no GameBootstrapper, or its config is unassigned, or a module threw while starting";
+                    record.exitReason = "no-bootstrap";
                     yield break;
                 }
                 // FROM THE PROCESS'S OWN START, not from the moment this
@@ -375,6 +376,7 @@ namespace Strada.Core.Play
                 if (driver == null)
                 {
                     record.missing = "the game registers no " + record.driverType + " — it cannot be played by the framework";
+                    record.exitReason = "no-driver";
                     yield break;
                 }
                 var idleDeadline = Time.realtimeSinceStartup + 2f;
@@ -581,8 +583,9 @@ namespace Strada.Core.Play
             }
             finally
             {
-                if (record.exitReason.Length == 0)
-                    record.exitReason = record.missing != null ? (GameBootstrapper.Services == null ? "no-bootstrap" : "no-driver") : "aborted";
+                // The reason is written where the failure is seen; an empty one here means
+                // the coroutine left the try block some other way — an exception in play.
+                if (record.exitReason.Length == 0) record.exitReason = "aborted";
                 record.exitCode = exitCode;
                 record.elapsedSeconds = Time.realtimeSinceStartup - started;
                 Application.logMessageReceived -= watch;

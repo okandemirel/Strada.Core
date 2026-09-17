@@ -30,7 +30,15 @@ xml ok 1 1 0 0 0
 xml failed 2 1 1 0 0 '<test-case id="1002" name="Fails" fullname="Strada.Core.Tests.Sample.Fails" result="Failed"><failure><message><![CDATA[expected 1 but was 2]]></message></failure></test-case>'
 xml inconclusive 2 1 0 1 0 '<test-case id="1003" name="Undecided" fullname="Strada.Core.Tests.Sample.Undecided" result="Inconclusive" />'
 xml zero 0 0 0 0 0
+# A header that claims success over a body that records a failure: the body wins.
+xml lyingheader 2 2 0 0 0 '<test-case id="1004" name="Fails" fullname="Strada.Core.Tests.Sample.Fails" result="Failed" />'
+# Every test skipped: nothing was executed, which is the zero-test situation in disguise.
+xml allskipped 2 0 0 0 2 '<test-case id="1005" name="Skip" fullname="Strada.Core.Tests.Sample.Skip" result="Skipped" />'
+# A number too large for the shell's integer comparison must not become a pass.
+xml huge 1 1 999999999999999999999999999999 0 0
 printf '<?xml version="1.0"?>\n<test-run total="1" passed="1" failed="0"' > "$WORK/fixtures/broken.xml"
+# Complete opening tag, truncated body: well-formedness is the only thing that catches it.
+printf '<?xml version="1.0"?>\n<test-run total="1" passed="1" failed="0" inconclusive="0" skipped="0">\n<test-suite>' > "$WORK/fixtures/truncated.xml"
 cat > "$WORK/fixtures/nonnumeric.xml" <<'XML'
 <?xml version="1.0"?>
 <test-run id="2" total="one" passed="" failed="0" inconclusive="0" skipped="0"><test-suite /></test-run>
@@ -38,6 +46,19 @@ XML
 cat > "$WORK/fixtures/noroot.xml" <<'XML'
 <?xml version="1.0"?>
 <results><test-case fullname="x" result="Passed" /></results>
+XML
+cat > "$WORK/fixtures/wrapped.xml" <<'XML'
+<?xml version="1.0"?>
+<wrapper><test-run total="1" passed="1" failed="0" inconclusive="0" skipped="0"><test-case fullname="x" result="Passed" /></test-run></wrapper>
+XML
+cat > "$WORK/fixtures/wrongroot.xml" <<'XML'
+<?xml version="1.0"?>
+<test-runner total="1" passed="1" failed="0" inconclusive="0" skipped="0"><test-case fullname="x" result="Passed" /></test-runner>
+XML
+# Valid XML that a regex over double-quoted attributes refused.
+cat > "$WORK/fixtures/singlequoted.xml" <<'XML'
+<?xml version='1.0'?>
+<test-run id='2' total='1' passed='1' failed='0' inconclusive='0' skipped='0' duration='0.5'><test-case fullname='x' result='Passed' /></test-run>
 XML
 
 # --- stand-ins ----------------------------------------------------------------------------
@@ -67,7 +88,10 @@ SH
 chmod +x "$WORK/bin/unity" "$WORK/bin/editor"
 
 printf 'Assets/Foo.cs(12,5): error CS1002: ; expected\nsome other line\n' > "$WORK/fixtures/compile-error.log"
+printf 'error CS0006: Metadata file '"'"'Unity.Entities.dll'"'"' could not be found\n' > "$WORK/fixtures/compile-global-error.log"
+printf 'Scripts have compiler errors.\n' > "$WORK/fixtures/compile-unity-summary.log"
 printf 'Compilation succeeded\n' > "$WORK/fixtures/compile-ok.log"
+: > "$WORK/fixtures/compile-empty.log"
 
 # --- runner ---------------------------------------------------------------------------------
 fails=0
@@ -103,12 +127,19 @@ for branch in cli editor; do
     expect "$branch: unity exit 23, no results"             23 "$(run_gate $branch 23 '')"
     expect "$branch: unity exit 23, passing results"        23 "$(run_gate $branch 23 ok)"
     expect "$branch: exit 0, results missing"               2  "$(run_gate $branch 0 '')"
-    expect "$branch: exit 0, results truncated"             2  "$(run_gate $branch 0 broken)"
+    expect "$branch: exit 0, results truncated in the tag"  2  "$(run_gate $branch 0 broken)"
+    expect "$branch: exit 0, results truncated in the body" 2  "$(run_gate $branch 0 truncated)"
     expect "$branch: exit 0, counts not numeric"            2  "$(run_gate $branch 0 nonnumeric)"
+    expect "$branch: exit 0, count absurdly large"          2  "$(run_gate $branch 0 huge)"
     expect "$branch: exit 0, no test-run root"              2  "$(run_gate $branch 0 noroot)"
+    expect "$branch: exit 0, test-run nested in a wrapper"  2  "$(run_gate $branch 0 wrapped)"
+    expect "$branch: exit 0, root is test-runner"           2  "$(run_gate $branch 0 wrongroot)"
     expect "$branch: exit 0, zero tests"                    3  "$(run_gate $branch 0 zero)"
+    expect "$branch: exit 0, every test skipped"            3  "$(run_gate $branch 0 allskipped)"
     expect "$branch: exit 0, one failed"                    1  "$(run_gate $branch 0 failed)"
     expect "$branch: exit 0, one inconclusive"              1  "$(run_gate $branch 0 inconclusive)"
+    expect "$branch: exit 0, header says pass, a case failed" 1 "$(run_gate $branch 0 lyingheader)"
+    expect "$branch: exit 0, valid single-quoted XML"       0  "$(run_gate $branch 0 singlequoted)"
 done
 
 # A stale results file from a previous run must not be reported as this run's.
@@ -127,9 +158,12 @@ run_compile() { # fake-exit log-fixture-or-empty
 }
 expect "compile: exit 0, clean log"                         0  "$(run_compile 0 compile-ok.log)"
 expect "compile: exit 0, CS1002 in log"                     1  "$(run_compile 0 compile-error.log)"
+expect "compile: exit 0, CS0006 without a location"         1  "$(run_compile 0 compile-global-error.log)"
+expect "compile: exit 0, Unity's own failure summary"       1  "$(run_compile 0 compile-unity-summary.log)"
 expect "compile: exit 1, CS1002 in log"                     1  "$(run_compile 1 compile-error.log)"
 expect "compile: exit 7, clean log"                         7  "$(run_compile 7 compile-ok.log)"
 expect "compile: exit 0, no log written"                    1  "$(run_compile 0 '')"
+expect "compile: exit 0, empty log"                         1  "$(run_compile 0 compile-empty.log)"
 
 echo
 if [ "$fails" -eq 0 ]; then

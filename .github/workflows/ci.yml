@@ -86,10 +86,18 @@ jobs:
 
   tests:
     name: compile and test (Unity)
-    if: github.event_name == 'workflow_dispatch'
+    # Manual until one dispatch run has been watched end to end. Once the service-account
+    # secrets are in place, set the repository variable STRADA_UNITY_CI=true and this job
+    # runs on every push and pull request as well (secrets cannot be tested in a job-level
+    # `if`; a variable can).
+    if: github.event_name == 'workflow_dispatch' || vars.STRADA_UNITY_CI == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # run-tests.sh reads the NUnit XML with xmllint and refuses to guess without it.
+      - name: Ensure xmllint
+        run: command -v xmllint >/dev/null || sudo apt-get install -y --no-install-recommends libxml2-utils
 
       - name: Synthesise host project
         run: ./Tools/ci/assemble-bench-project.sh "$PWD" "$PWD/BenchProject"
@@ -112,13 +120,16 @@ jobs:
       # passes that exit code through, and fails on its own for a missing results file,
       # zero tests, or any failed test.
       - name: Run editmode tests
+        id: editmode
         env:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
         run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" editmode
 
+      # Runs after a failed editmode step (both results are wanted), but not after a
+      # failed setup step or a cancellation: the editmode step is skipped in those cases.
       - name: Run playmode tests
-        if: always()
+        if: ${{ !cancelled() && steps.editmode.outcome != 'skipped' }}
         env:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
