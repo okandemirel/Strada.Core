@@ -1,56 +1,58 @@
+using System;
+using System.Linq;
+using System.Reflection;
 using NUnit.Framework;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
-using System;
 
 namespace Strada.Core.Tests.Tests.Runtime.ECS
 {
+    /// <summary>
+    /// Components are unmanaged structs. The guarantee is the `unmanaged` constraint on
+    /// EntityManager's generic API; this pins it through reflection, where a class argument
+    /// is refused by the runtime. The previous version caught every exception — including
+    /// the Assert.Fail it raised itself — and turned it into a pass (QA-01).
+    /// </summary>
     [TestFixture]
     public class ManagedComponentTests
     {
-        private class ManagedData : IComponent
-        {
-            public string Text;
-        }
+        private class ManagedData : IComponent { public string Text; }
+        private struct UnmanagedData : IComponent { public int Value; }
 
-        private struct UnmanagedData : IComponent
+        static MethodInfo AddComponentWithValue() =>
+            typeof(EntityManager).GetMethods()
+                .Single(m => m.Name == "AddComponent" && m.IsGenericMethodDefinition && m.GetParameters().Length == 2);
+
+        [Test]
+        public void AddComponent_ConstrainsTheComponentToUnmanaged()
         {
-            public int Value;
+            var parameter = AddComponentWithValue().GetGenericArguments()[0];
+
+            // The C# compiler expresses `unmanaged` as the struct constraint plus [IsUnmanaged].
+            Assert.That(parameter.GenericParameterAttributes.HasFlag(GenericParameterAttributes.NotNullableValueTypeConstraint), Is.True);
+            Assert.That(parameter.GetCustomAttributes().Any(a => a.GetType().Name == "IsUnmanagedAttribute"), Is.True,
+                "the unmanaged constraint is what keeps class components out of the storages");
         }
 
         [Test]
-        public void AddComponent_WithManagedType_ShouldFailCompile()
+        public void AddComponent_WithAClassArgument_IsRefusedByTheRuntime()
         {
-            var manager = new EntityManager();
+            var method = AddComponentWithValue();
+
+            Assert.Throws<ArgumentException>(() => method.MakeGenericMethod(typeof(ManagedData)),
+                "MakeGenericMethod must reject a class where the constraint demands an unmanaged struct");
+        }
+
+        [Test]
+        public void AddComponent_WithAnUnmanagedStruct_Works()
+        {
+            using var manager = new EntityManager();
             var entity = manager.CreateEntity();
 
-            var method = typeof(EntityManager).GetMethod("AddComponent", new[] { typeof(Entity) });
-            Assert.IsNotNull(method);
+            var generic = AddComponentWithValue().MakeGenericMethod(typeof(UnmanagedData));
+            generic.Invoke(manager, new object[] { entity, new UnmanagedData { Value = 7 } });
 
-            var constraints = method.GetGenericArguments()[0].GetGenericParameterConstraints();
-            
-            bool hasUnmanagedConstraint = false;
-            
-            try
-            {
-                var genericMethod = method.MakeGenericMethod(typeof(ManagedData));
-                
-                genericMethod.Invoke(manager, new object[] { entity });
-                
-                Assert.Fail("Should not be able to add managed component");
-            }
-            catch (ArgumentException)
-            {
-                Assert.Pass();
-            }
-            catch (Exception ex)
-            {
-                Assert.Pass($"Caught expected exception: {ex.GetType().Name}");
-            }
-            finally
-            {
-                manager.Dispose();
-            }
+            Assert.That(manager.GetComponent<UnmanagedData>(entity).Value, Is.EqualTo(7));
         }
     }
 }

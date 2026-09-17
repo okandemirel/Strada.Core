@@ -58,36 +58,46 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 _entityManager.AddComponent(entity, new JBenchVelocity { Vx = 1, Vy = 2, Vz = 3 });
             }
 
-            var swSequential = Stopwatch.StartNew();
-            for (int frame = 0; frame < Frames; frame++)
-            {
-                _entityManager.ForEach<JBenchPosition, JBenchVelocity>((int e, ref JBenchPosition p, ref JBenchVelocity v) =>
-                {
-                    p.X += v.Vx * 0.016f;
-                    p.Y += v.Vy * 0.016f;
-                    p.Z += v.Vz * 0.016f;
-                });
-            }
-            swSequential.Stop();
-
+            // Same work, same warm-up, median of several samples, and a checksum of the
+            // positions after each sample so neither leg can be optimised away. The cold
+            // sequential leg used to be compared with a warmed parallel leg in integer
+            // milliseconds (QA-02).
             var job = new JBenchMoveJob { DeltaTime = 0.016f };
-            _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(job).Complete();
-
-            var swParallel = Stopwatch.StartNew();
-            for (int frame = 0; frame < Frames; frame++)
+            long Checksum()
             {
-                _entityManager.RunParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(job);
+                double sum = 0;
+                _entityManager.ForEach<JBenchPosition>((int e, ref JBenchPosition p) => sum += p.X);
+                return (long)sum;
             }
-            swParallel.Stop();
 
-            float speedup = (float)swSequential.ElapsedMilliseconds / swParallel.ElapsedMilliseconds;
+            var sequential = Bench.Measure("100k sequential ForEach x10 frames", () =>
+            {
+                for (int frame = 0; frame < Frames; frame++)
+                {
+                    _entityManager.ForEach<JBenchPosition, JBenchVelocity>((int e, ref JBenchPosition p, ref JBenchVelocity v) =>
+                    {
+                        p.X += v.Vx * 0.016f;
+                        p.Y += v.Vy * 0.016f;
+                        p.Z += v.Vz * 0.016f;
+                    });
+                }
+            }, checksum: Checksum);
 
-            UnityEngine.Debug.Log($"[JOB SYSTEM] 100k entities, {Frames} frames:");
-            UnityEngine.Debug.Log($"  Sequential: {swSequential.ElapsedMilliseconds}ms ({swSequential.ElapsedMilliseconds * 1000.0 / Frames / EntityCount * 1000:F0}ns/entity/frame)");
-            UnityEngine.Debug.Log($"  Parallel:   {swParallel.ElapsedMilliseconds}ms ({swParallel.ElapsedMilliseconds * 1000.0 / Frames / EntityCount * 1000:F0}ns/entity/frame)");
+            var parallel = Bench.Measure("100k RunParallel x10 frames", () =>
+            {
+                for (int frame = 0; frame < Frames; frame++)
+                    _entityManager.RunParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(job);
+            }, checksum: Checksum);
+
+            Assert.Greater(parallel.MedianNs, 0.0, "the parallel leg produced no measurable time");
+            double speedup = sequential.MedianNs / parallel.MedianNs;
+
+            UnityEngine.Debug.Log($"[JOB SYSTEM] 100k entities, {Frames} frames (medians):");
+            UnityEngine.Debug.Log($"  Sequential: {sequential.MedianMs:F2}ms ({sequential.PerOpNs((long)Frames * EntityCount):F1}ns/entity/frame)");
+            UnityEngine.Debug.Log($"  Parallel:   {parallel.MedianMs:F2}ms ({parallel.PerOpNs((long)Frames * EntityCount):F1}ns/entity/frame)");
             UnityEngine.Debug.Log($"  Speedup:    {speedup:F1}x");
 
-            Assert.Greater(speedup, 1.5f, "Parallel should be at least 1.5x faster");
+            Assert.Greater(speedup, 1.5, "Parallel should be at least 1.5x faster");
         }
 
         [Test]

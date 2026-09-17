@@ -168,6 +168,52 @@ jobs:
           path: |
             test-editmode.xml
             test-playmode.xml
+
+  # QA-02: the Editor/Mono numbers say nothing about a shipped IL2CPP player, and a closed
+  # generic job whose RegisterGenericJobType is missing only shows up there. This builds
+  # the host project as an IL2CPP Linux player and runs the AOT and functional categories
+  # inside it. Dispatch only: it needs the Linux IL2CPP build support module and takes
+  # the better part of an hour. Not yet watched end to end (no IL2CPP module on the
+  # development machine); the first dispatch is the acceptance run.
+  il2cpp-player:
+    name: IL2CPP player tests (Linux)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure xmllint
+        run: command -v xmllint >/dev/null || sudo apt-get install -y --no-install-recommends libxml2-utils
+      - name: Synthesise host project
+        run: ./Tools/ci/assemble-bench-project.sh "$PWD" "$PWD/BenchProject"
+      - name: Install the Unity CLI
+        run: curl -fsSL https://public-cdn.cloud.unity3d.com/hub/prod/cli/install.sh | bash
+      - name: Install the editor with Linux IL2CPP support
+        env:
+          UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
+          UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
+        run: unity install "$STRADA_UNITY_VERSION" --modules linux-il2cpp
+      - name: Configure IL2CPP
+        env:
+          UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
+          UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
+        run: |
+          . ./Tools/ci/unity-env.sh
+          "$UNITY_EDITOR" -batchmode -nographics -quit -projectPath "$PWD/BenchProject" \
+            -executeMethod CiBuild.ConfigureIl2Cpp -logFile "$PWD/il2cpp-configure.log"
+      - name: Run the AOT and functional categories in the player
+        env:
+          UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
+          UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
+          STRADA_UNITY_CLI: ""
+          STRADA_TEST_TIMEOUT: "3600"
+        run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" StandaloneLinux64 -testCategory "!Performance;!Benchmark;!Stress"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: il2cpp-player-results
+          path: |
+            test-StandaloneLinux64.xml
+            il2cpp-configure.log
             test-editmode.log
             test-playmode.log
           if-no-files-found: ignore

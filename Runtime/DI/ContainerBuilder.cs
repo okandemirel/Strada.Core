@@ -97,6 +97,7 @@ namespace Strada.Core.DI
         {
             if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
             if (instance == null) throw new ArgumentNullException(nameof(instance));
+            RejectOpenGeneric(serviceType);
             if (serviceType.IsValueType)
                 throw new ArgumentException($"Cannot register value type '{serviceType.Name}' as a service");
             if (!serviceType.IsInstanceOfType(instance))
@@ -156,8 +157,18 @@ namespace Strada.Core.DI
 
         private static void ValidateType(Type type)
         {
+            RejectOpenGeneric(type);
             if (type.IsAbstract || type.IsInterface)
                 throw new ArgumentException($"Cannot register abstract type or interface '{type.Name}'");
+        }
+
+        // The container builds one factory per closed type; an open generic definition has
+        // no factory and no type id, and used to fail later, inside Build, with a message
+        // about something else.
+        private static void RejectOpenGeneric(Type type)
+        {
+            if (type.IsGenericTypeDefinition || type.ContainsGenericParameters)
+                throw new ArgumentException($"Cannot register open generic type '{type.Name}': register each closed type (e.g. IRepository<Player>) separately");
         }
 
         private void DetectCircularDependencies()

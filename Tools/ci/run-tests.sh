@@ -38,13 +38,19 @@ if [ -e "$OUT" ]; then
     exit 2
 fi
 
-if [ -n "$UNITY_CLI" ]; then
-    # The CLI wants EditMode/PlayMode; this script's own argument is lowercase.
-    case "$MODE" in
+# The CLI wants EditMode/PlayMode; this script's own argument is lowercase.
+case "$MODE" in
         editmode) CLI_MODE=EditMode ;;
         playmode) CLI_MODE=PlayMode ;;
-        *)        echo "unknown mode '$MODE' (expected editmode or playmode)" >&2; exit 2 ;;
-    esac
+        # A player platform (StandaloneLinux64, StandaloneOSX, Android, ...): the test
+        # framework builds a player and runs the playmode tests inside it. The Unity CLI's
+        # --mode knows only the two editor modes, so this goes through batchmode below.
+        Standalone*|Android|iOS|WebGL) CLI_MODE="" ;;
+        *)        echo "unknown mode '$MODE' (expected editmode, playmode or a player platform such as StandaloneLinux64)" >&2; exit 2 ;;
+esac
+
+# The CLI drives only the two editor modes; a player platform always goes through batchmode.
+if [ -n "$UNITY_CLI" ] && [ -n "$CLI_MODE" ]; then
 
     # --allow-install provisions the editor named in the project's ProjectVersion.txt, which
     # is what makes a clean CI runner work with no separate install step. Arguments after

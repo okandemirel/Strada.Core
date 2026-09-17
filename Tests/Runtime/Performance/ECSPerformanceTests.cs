@@ -588,7 +588,9 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             GC.Collect();
 
             long managedBefore = GC.GetTotalMemory(true);
-            long nativeBefore = _entityManager.Store.AllocatedBytes;
+            // Component storages AND the manager's own tables: the version array, the active
+            // flags and the free list are native too, and were left out of the figure (QA-02).
+            long nativeBefore = _entityManager.Store.AllocatedBytes + _entityManager.NativeAllocatedBytes;
 
             for (int i = 0; i < Count; i++)
             {
@@ -603,7 +605,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             // managed overhead and misses the thing being claimed. Native bytes are read from
             // the storages' own allocated capacity.
             long managedBytes = GC.GetTotalMemory(true) - managedBefore;
-            long nativeBytes = _entityManager.Store.AllocatedBytes - nativeBefore;
+            long nativeBytes = _entityManager.Store.AllocatedBytes + _entityManager.NativeAllocatedBytes - nativeBefore;
             long usedBytes = managedBytes + nativeBytes;
             double bytesPerEntity = usedBytes / (double)Count;
 

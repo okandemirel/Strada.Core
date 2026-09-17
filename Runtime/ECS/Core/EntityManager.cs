@@ -201,6 +201,17 @@ namespace Strada.Core.ECS.Core
             }
         }
 
+        /// <summary>
+        /// Native bytes this manager holds for entity bookkeeping — versions, the active
+        /// flags and the free list — as opposed to component data, which
+        /// <see cref="ComponentStore.AllocatedBytes"/> reports. A per-entity memory figure
+        /// that counts only the components misses this (QA-02).
+        /// </summary>
+        public long NativeAllocatedBytes =>
+            (_versions.IsCreated ? (long)_versions.Length * sizeof(int) : 0)
+            + (_active.IsCreated ? (long)_active.Length * sizeof(byte) : 0)
+            + (_recycledIndices.IsCreated ? (long)_recycledIndices.Capacity * sizeof(int) : 0);
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Exists(Entity entity)
         {

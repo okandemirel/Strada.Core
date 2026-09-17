@@ -236,39 +236,40 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
                     var registry = new ModuleRegistry();
                     var typeMap = new Dictionary<string, Type>();
                     var installers = new Dictionary<string, IModuleInstaller>();
-                    var moduleInfos = new List<ModuleInfo>();
 
                     for (int i = 0; i < moduleGraph.Count; i++)
                     {
-                        var graphModule = moduleGraph[i];
                         // Distinct type per module: ModuleRegistry deduplicates by type, so
-                        // reusing one type collapsed the whole graph to a single module and
-                        // made the count assertion below unsatisfiable.
+                        // reusing one type collapsed the whole graph to a single module.
                         var installer = DistinctModules[i]();
-
-                        var moduleInfo = new ModuleInfo
-                        {
-                            Installer = installer,
-                            Type = installer.GetType(),
-                            Name = graphModule.Name,
-                            Priority = 0,
-                            Dependencies = new List<Type>()
-                        };
-
-                        moduleInfos.Add(moduleInfo);
-                        typeMap[graphModule.Name] = installer.GetType();
-                        installers[graphModule.Name] = installer;
+                        typeMap[moduleGraph[i].Name] = installer.GetType();
+                        installers[moduleGraph[i].Name] = installer;
                     }
 
+                    // The generated graph IS the registry's input: each module is registered
+                    // with the dependencies the generator gave it, in a shuffled order. The
+                    // test used to build ModuleInfos it never handed to the registry and then
+                    // only counted the result, so a Sort() that did nothing passed it (QA-01).
                     var shuffledGraph = moduleGraph.OrderBy(_ => Guid.NewGuid()).ToList();
                     foreach (var module in shuffledGraph)
                     {
-                        registry.RegisterModule(installers[module.Name]);
+                        registry.RegisterModule(installers[module.Name], 0, module.Dependencies.Select(d => typeMap[d]));
                     }
 
                     registry.Sort();
 
-                    return registry.Modules.Count == moduleGraph.Count;
+                    if (registry.Modules.Count != moduleGraph.Count) return false;
+                    var position = new Dictionary<Type, int>();
+                    for (int i = 0; i < registry.Modules.Count; i++) position[registry.Modules[i].Type] = i;
+                    foreach (var module in moduleGraph)
+                    {
+                        foreach (var dependency in module.Dependencies)
+                        {
+                            if (position[typeMap[dependency]] >= position[typeMap[module.Name]])
+                                return false;
+                        }
+                    }
+                    return true;
                 });
 
             property.Check(config);
@@ -295,14 +296,22 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
                         modules.Add(DistinctModules[i]());
                     }
 
+                    // A chain: module i depends on module i-1. Registered last-first, so the
+                    // registration order is the reverse of the only valid order.
                     for (int i = chainLength - 1; i >= 0; i--)
                     {
-                        registry.RegisterModule(modules[i], priority: i);
+                        var dependencies = i > 0 ? new[] { modules[i - 1].GetType() } : Array.Empty<Type>();
+                        registry.RegisterModule(modules[i], i, dependencies);
                     }
 
                     registry.Sort();
 
-                    return registry.Modules.Count == chainLength;
+                    if (registry.Modules.Count != chainLength) return false;
+                    for (int i = 0; i < chainLength; i++)
+                    {
+                        if (registry.Modules[i].Type != modules[i].GetType()) return false;
+                    }
+                    return true;
                 });
 
             property.Check(config);
