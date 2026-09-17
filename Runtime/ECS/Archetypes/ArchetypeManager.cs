@@ -82,7 +82,18 @@ namespace Strada.Core.ECS.Archetypes
             SweepIfBacklogged();
 
             var entity = _entities.CreateEntity();
-            descriptor.InitializeComponents(_entities, entity);
+            try
+            {
+                descriptor.InitializeComponents(_entities, entity);
+            }
+            catch
+            {
+                // The caller gets no handle, so the entity would live on in the EntityManager
+                // with whatever components the descriptor managed to add, untracked by any
+                // archetype list and invisible to Clear and Dispose (ECS-07).
+                _entities.DestroyEntity(entity);
+                throw;
+            }
             EnsureTrackingList(typeof(T)).Add(entity);
             _trackedCount++;
             return entity;
@@ -95,13 +106,31 @@ namespace Strada.Core.ECS.Archetypes
             SweepIfBacklogged();
             var list = EnsureTrackingList(typeof(T));
 
-            for (int i = 0; i < buffer.Length; i++)
+            // All or nothing: a descriptor that throws on the n-th entity rolls the first n-1
+            // back too, so the caller's buffer never holds a mix of live handles and defaults
+            // and the tracking count never drifts from the list.
+            int created = 0;
+            try
             {
-                var entity = _entities.CreateEntity();
-                descriptor.InitializeComponents(_entities, entity);
-                list.Add(entity);
-                buffer[i] = entity;
+                for (; created < buffer.Length; created++)
+                {
+                    var entity = _entities.CreateEntity();
+                    buffer[created] = entity;
+                    descriptor.InitializeComponents(_entities, entity);
+                }
             }
+            catch
+            {
+                for (int i = 0; i <= created && i < buffer.Length; i++)
+                {
+                    _entities.DestroyEntity(buffer[i]);
+                    buffer[i] = default;
+                }
+                throw;
+            }
+
+            for (int i = 0; i < buffer.Length; i++)
+                list.Add(buffer[i]);
             _trackedCount += buffer.Length;
         }
 

@@ -9,6 +9,8 @@ namespace Strada.Core.ECS.Reactive
     internal interface IReactiveStorage
     {
         bool Remove(int entityIndex);
+        /// <summary>Drops every component without notifying; mirrors EntityManager.Clear.</summary>
+        void Clear();
     }
 
     public sealed class ReactiveComponentStorage<T> : IDisposable, IReactiveStorage where T : unmanaged, IComponent

@@ -37,7 +37,9 @@ namespace Strada.Core.ECS.World
             // Initialize() short-circuits once it has run, so a system registered afterwards
             // would otherwise never receive Initialize at all: a SystemBase subclass then
             // returns immediately from every Update, and a hand-written ISystem runs
-            // uninitialized. Both failures are silent.
+            // uninitialized. Both failures are silent. A system registered DURING
+            // Initialize (from another system's OnInitialize) into a phase the loop has
+            // already passed is picked up by the sweep at the end of Initialize (ECS-08).
             if (_initialized)
                 InitializeSystem(system);
         }
@@ -55,6 +57,20 @@ namespace Strada.Core.ECS.World
                     for (int i = 0; i < systems.Count; i++)
                         InitializeSystem(systems[i]);
                 }
+
+                // Anything added while the loop above ran, whatever phase it went into.
+                // Each pass can add more; stop when a pass finds nothing new.
+                bool found;
+                do
+                {
+                    found = false;
+                    for (int i = 0; i < _allSystems.Count; i++)
+                    {
+                        if (_initializedSystems.Contains(_allSystems[i])) continue;
+                        InitializeSystem(_allSystems[i]);
+                        found = true;
+                    }
+                } while (found);
             }
             finally
             {
@@ -62,6 +78,10 @@ namespace Strada.Core.ECS.World
                 _initialized = true;
             }
         }
+
+        // Which systems have had Initialize called, so the post-loop sweep in Initialize and
+        // AddSystem never call it twice on the same instance.
+        private readonly HashSet<ISystem> _initializedSystems = new HashSet<ISystem>();
 
         /// <summary>
         /// Initializes one system, isolating a throwing OnInitialize the same way RunPhase
@@ -72,8 +92,9 @@ namespace Strada.Core.ECS.World
         /// it stays uninitialized — which for SystemBase means Update returns immediately,
         /// forever, with no further sign that anything is wrong.
         /// </remarks>
-        private static void InitializeSystem(ISystem system)
+        private void InitializeSystem(ISystem system)
         {
+            if (!_initializedSystems.Add(system)) return;
             try
             {
                 system.Initialize();

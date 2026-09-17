@@ -138,11 +138,25 @@ namespace Strada.Core.ECS.Core
             _entityCount += count;
         }
 
+        /// <summary>
+        /// Raised for an entity that is about to be destroyed, while it still exists. Layers
+        /// that keep per-entity state outside the component store (the reactive storages)
+        /// hook this so a destroy through this manager, the World or a command buffer clears
+        /// their state too; keyed by index alone, that state used to survive the entity and
+        /// surface on the next entity issued the same index (ECS-02).
+        /// </summary>
+        internal event Action<Entity> EntityDestroying;
+
+        /// <summary>Raised at the start of <see cref="Clear"/>, before any state is dropped.</summary>
+        internal event Action Clearing;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void DestroyEntity(Entity entity)
         {
             if (!Exists(entity))
                 return;
+
+            EntityDestroying?.Invoke(entity);
 
             _store.RemoveEntity(entity.Index);
             _active[entity.Index] = 0;
@@ -332,6 +346,8 @@ namespace Strada.Core.ECS.Core
 
         public void Clear()
         {
+            Clearing?.Invoke();
+
             _store.Clear();
 
             unsafe
