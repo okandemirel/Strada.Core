@@ -440,6 +440,14 @@ namespace Strada.Core.ECS.Core
                 return $"versions.Length must equal nextEntityIndex ({nextEntityIndex}), got {versions.Length}";
             if (activeIndices.Length >= nextEntityIndex)
                 return $"{activeIndices.Length} active indices cannot fit below nextEntityIndex {nextEntityIndex}";
+            // Every index below nextEntityIndex was issued once, so its version is at least 1
+            // whether the entity is still live or not; a 0 or negative version would be
+            // handed out again unchanged when the slot is reused.
+            for (int i = 1; i < nextEntityIndex; i++)
+            {
+                if (versions[i] < 1)
+                    return $"index {i} has version {versions[i]}; every issued index carries a version of at least 1";
+            }
 
             var seen = new HashSet<int>(activeIndices.Length);
             for (int i = 0; i < activeIndices.Length; i++)
@@ -464,6 +472,12 @@ namespace Strada.Core.ECS.Core
         /// to be accepted after the live world had already been wiped, leaving EntityCount,
         /// Exists and enumeration disagreeing with each other (ECS-05). Component data is not
         /// restored here; see <see cref="ComponentStore.RestoreComponentBoxed"/>.
+        ///
+        /// This is a rewind for debugging, not a general rollback: handles created after the
+        /// snapshot are invalid once it is restored, but the snapshot's versions are restored
+        /// as they were, so a later CreateEntity can reissue such a handle's index and version
+        /// and make it valid again. A rollback that must keep every post-snapshot handle dead
+        /// needs an epoch on top of the version, which this does not provide.
         /// </summary>
         public void RestoreState(int nextEntityIndex, int[] activeIndices, int[] versions)
         {
@@ -487,8 +501,9 @@ namespace Strada.Core.ECS.Core
             // Every index below nextEntityIndex that is not live was issued once and destroyed
             // before the snapshot. Clear() emptied the free list, so without this the next
             // CreateEntity took a fresh index past nextEntityIndex and every restore grew the
-            // index space and the sparse sets a little more (ECS-04). Pushed in descending
-            // order so the lowest index is reissued first, as it would have been.
+            // index space and the sparse sets a little more (ECS-04). The snapshot does not
+            // record the free list's order, so it is rebuilt ascending: the lowest free index
+            // is reissued first, which may differ from the order destruction would have left.
             for (int i = nextEntityIndex - 1; i >= 1; i--)
             {
                 if (_active[i] == 0)

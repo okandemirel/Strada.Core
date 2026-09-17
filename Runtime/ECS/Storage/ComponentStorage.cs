@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Jobs;
 
 namespace Strada.Core.ECS.Storage
@@ -492,7 +493,10 @@ namespace Strada.Core.ECS.Storage
                 if (!boxed.AcceptsBoxed(value)) return $"{componentType.Name}: value is a {value.GetType().Name}";
                 return null;
             }
-            if (!componentType.IsValueType || !typeof(IComponent).IsAssignableFrom(componentType))
+            // IsValueType is not "unmanaged": a struct with a string field satisfies the
+            // first and would blow up inside the native sparse set.
+            if (!componentType.IsValueType || !typeof(IComponent).IsAssignableFrom(componentType)
+                || !UnsafeUtility.IsUnmanaged(componentType))
                 return $"{componentType.Name}: not an unmanaged IComponent";
             if (!componentType.IsInstanceOfType(value))
                 return $"{componentType.Name}: value is a {value.GetType().Name}";

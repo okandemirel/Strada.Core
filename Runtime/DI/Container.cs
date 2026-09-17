@@ -454,6 +454,12 @@ namespace Strada.Core.DI
                         // through a module resolved with every framework property null.
                         var construct = rawFactory;
                         var injectedType = implementationType;
+                        // One key per registration, not the Type: two containers that both
+                        // register the same type must be able to resolve each other's
+                        // instance from inside an injection without being mistaken for a
+                        // cycle. The user-factory guard keys on the delegate for the same
+                        // reason.
+                        var injectionKey = new object();
                         rawFactory = resolver =>
                         {
                             // Build-time cycle detection only sees constructor parameters. An
@@ -469,11 +475,11 @@ namespace Strada.Core.DI
                             }
                             for (int i = 0; i < active.Count; i++)
                             {
-                                if (ReferenceEquals(active[i], injectedType))
+                                if (ReferenceEquals(active[i], injectionKey))
                                     ThrowInjectionCycle(injectedType);
                             }
 
-                            active.Add(injectedType);
+                            active.Add(injectionKey);
                             object instance = null;
                             try
                             {
@@ -517,9 +523,33 @@ namespace Strada.Core.DI
 
                         // Skipped for RegisterInstance: that object is already on the stack
                         // from build time, and pushing it again disposed it twice.
+                        //
+                        // The push is the publish: it happens under _lock and re-checks
+                        // _disposed there, because Dispose() drains the stack under the same
+                        // lock. A factory that was still running when the container was
+                        // disposed used to publish its result into the dead container's slot
+                        // and onto the already-drained stack, so the object was handed to
+                        // the caller and never disposed (DI-03). Now it is disposed here and
+                        // the caller learns that the container is gone.
                         if (containerOwnsInstance && instance is IDisposable disposable)
                         {
-                            lock (_lock) _disposalStack.Push(disposable);
+                            bool dead;
+                            lock (_lock)
+                            {
+                                dead = _disposed;
+                                if (!dead) _disposalStack.Push(disposable);
+                            }
+                            if (dead)
+                            {
+                                Interlocked.CompareExchange(ref _singletons[index], null, instance);
+                                try { disposable.Dispose(); } catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                                ThrowDisposed();
+                            }
+                        }
+                        else if (_disposed)
+                        {
+                            Interlocked.CompareExchange(ref _singletons[index], null, instance);
+                            ThrowDisposed();
                         }
 
                         return instance;

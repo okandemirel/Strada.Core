@@ -160,6 +160,43 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
             Assert.That(ex.Message, Does.Contain("Circular"));
         }
 
+        public interface IPeer { }
+        public sealed class Peer : IPeer { }
+
+        public sealed class Bridged : Controller
+        {
+            [Inject] private IPeer _peer;
+            public IPeer PeerValue => _peer;
+        }
+
+        [Test]
+        public void MemberInjection_ResolvingTheSameTypeFromAnotherContainer_IsNotACycle()
+        {
+            // Container B registers Bridged; container A registers Bridged too, and its IPeer
+            // factory resolves B's Bridged while A's is still being injected. Same type, two
+            // registrations, no cycle.
+            var bBuilder = new ContainerBuilder();
+            bBuilder.RegisterInstance(new EventBus());
+            bBuilder.RegisterInstance<IPeer>(new Peer());
+            new ModuleBuilder(bBuilder).RegisterController<Bridged>();
+            using var b = bBuilder.Build();
+
+            var aBuilder = new ContainerBuilder();
+            aBuilder.RegisterInstance(new EventBus());
+            aBuilder.RegisterFactory<IPeer>(_ =>
+            {
+                // Resolving B's Bridged while A's Bridged is mid-injection: same type, another
+                // registration. Must not be reported as a cycle.
+                b.Resolve<Bridged>();
+                return new Peer();
+            }, Lifetime.Singleton);
+            new ModuleBuilder(aBuilder).RegisterController<Bridged>();
+            using var a = aBuilder.Build();
+
+            Assert.DoesNotThrow(() => a.Resolve<Bridged>());
+            Assert.That(b.Resolve<Bridged>().PeerValue, Is.InstanceOf<Peer>());
+        }
+
         [Test]
         public void MemberInjection_ThatFails_DisposesTheHalfBuiltInstance()
         {

@@ -147,6 +147,32 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Core
             Assert.That(_manager.GetComponent<Health>(a).Value, Is.EqualTo(42));
         }
 
+        struct Managed : IComponent { public string Name; }
+
+        [Test]
+        public void RestoreState_RejectsAnIssuedSlotWithoutAVersion()
+        {
+            var a = _manager.CreateEntity();
+            var (next, active, versions, _) = Capture();
+            // Slot 1 was issued (it is below next) but the snapshot claims no version for it.
+            var broken = (int[])versions.Clone();
+            broken[a.Index] = 0;
+
+            Assert.Throws<ArgumentException>(() => _manager.RestoreState(next, active, broken));
+            Assert.That(_manager.Exists(a), Is.True);
+        }
+
+        [Test]
+        public void RestoreComponentBoxed_RejectsAManagedComponentType()
+        {
+            var e = _manager.CreateEntity();
+
+            var ok = _manager.Store.RestoreComponentBoxed(e.Index, typeof(Managed), new Managed { Name = "x" }, out var error);
+
+            Assert.That(ok, Is.False);
+            Assert.That(error, Does.Contain("unmanaged"));
+        }
+
         [Test]
         public void ValidateRestoreState_NamesTheProblem()
         {

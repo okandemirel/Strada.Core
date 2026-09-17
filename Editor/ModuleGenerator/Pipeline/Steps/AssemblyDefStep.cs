@@ -76,10 +76,16 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
                         includePlatforms: new[] { "Editor" }, autoReferenced: true, overrideReferences: false);
                 }
             }
-            else if (!string.IsNullOrEmpty(context.Definition.ParentModuleName))
+            else
             {
-                var parentAssembly = ModuleDiscovery.FindAssemblyForModule(context.Definition.ParentModuleName);
-                if (!string.IsNullOrEmpty(parentAssembly)) ownAssembly = parentAssembly;
+                // A nested module's runtime code compiles into whichever .asmdef encloses its
+                // folder — which is what its tests must reference. Looked up from the folder,
+                // not from a ModuleConfig type: a Sub or Screen parent has no config, and the
+                // module-name lookup came back empty for it.
+                ownAssembly = FindEnclosingAssemblyName(basePath)
+                              ?? (string.IsNullOrEmpty(context.Definition.ParentModuleName)
+                                  ? null
+                                  : ModuleDiscovery.FindAssemblyForModule(context.Definition.ParentModuleName));
             }
 
             var testReferences = new List<string>();
@@ -134,6 +140,40 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             }
 
             AssetDatabase.Refresh();
+        }
+
+        private static readonly Regex AsmdefNameRegex = new Regex("\"name\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
+
+        /// <summary>
+        /// The name of the nearest .asmdef above <paramref name="modulePath"/> (exclusive), or
+        /// null when none exists before the Assets folder — in which case the code compiles
+        /// into Assembly-CSharp, which a test assembly cannot reference by name.
+        /// </summary>
+        internal static string FindEnclosingAssemblyName(string modulePath)
+        {
+            string assetsRoot;
+            string dir;
+            try
+            {
+                assetsRoot = Path.GetFullPath(Application.dataPath);
+                dir = Path.GetDirectoryName(Path.GetFullPath(modulePath));
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            while (!string.IsNullOrEmpty(dir) && dir.StartsWith(assetsRoot, StringComparison.Ordinal))
+            {
+                foreach (var asmdef in Directory.GetFiles(dir, "*.asmdef"))
+                {
+                    var match = AsmdefNameRegex.Match(File.ReadAllText(asmdef));
+                    if (match.Success) return match.Groups[1].Value;
+                }
+                if (string.Equals(dir, assetsRoot, StringComparison.Ordinal)) break;
+                dir = Path.GetDirectoryName(dir);
+            }
+            return null;
         }
 
         // FRAMEWORK DESIGN: The generated .asmdef sets "allowUnsafeCode": true.
