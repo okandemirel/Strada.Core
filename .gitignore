@@ -111,3 +111,9 @@ SourceGeneration~/bin/
 SourceGeneration~/obj/
 SourceGenerationECS~/bin/
 SourceGenerationECS~/obj/
+
+# --- Unity-free test project (see Tools/dotnet-tests~/Strada.Core.DotnetTests.csproj) ---
+!Tools/dotnet-tests~/
+!Tools/dotnet-tests~/**
+Tools/dotnet-tests~/bin/
+Tools/dotnet-tests~/obj/

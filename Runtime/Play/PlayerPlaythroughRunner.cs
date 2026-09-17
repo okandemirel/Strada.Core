@@ -26,8 +26,9 @@ namespace Strada.Core.Play
     ///       [-stradaPlaythroughBootDeadline 30] [-stradaCaptureDir /tmp/out]
     /// Writes the record (same field names as the editor test, plus medium
     /// "player"), captures a screenshot every 15 frames when a capture dir is
-    /// given, and quits: exit 0 when every requested session reached an
-    /// outcome, 30 otherwise.
+    /// given, and quits with the code <see cref="PlaythroughVerdict"/> decides:
+    /// 0 when every requested session started and (if required) reached an
+    /// outcome, 31 when a session was refused, 30 otherwise.
     /// </summary>
     public sealed class PlayerPlaythroughRunner : MonoBehaviour
     {
@@ -53,6 +54,9 @@ namespace Strada.Core.Play
             public int playFrames;
             public float worstFrameMs;
             public int sessionCount = -1;
+            /// <summary>Why the process exited as it did: "ok", "no-session", "start-rejected", "no-outcome", or "no-driver"/"no-bootstrap" when play never began.</summary>
+            public string exitReason = "";
+            public int exitCode = -1;
             public List<SessionRecord> sessions = new List<SessionRecord>();
             public List<string> errors = new List<string>();
             public RuntimeDump runtime;
@@ -390,7 +394,6 @@ namespace Strada.Core.Play
                 var indices = SessionIndices(Arg("-stradaPlaythroughSessions"), record.session, record.sessionCount);
                 var frame = 0;
                 var wallPlaySeconds = 0f;
-                var allEnded = true;
                 for (var si = 0; si < indices.Count; si++)
                 {
                     var s = new SessionRecord { index = indices[si], requestedIndex = indices[si] };
@@ -437,7 +440,7 @@ namespace Strada.Core.Play
                     }
                     if (si == 0) Mirror(s);
                     yield return null;
-                    if (!s.startAccepted) { s.outcome = "None"; if (si == 0) Mirror(s); allEnded = false; break; }
+                    if (!s.startAccepted) { s.outcome = "None"; if (si == 0) Mirror(s); break; }
                     // THE SESSION'S OWN ALLOWANCE, from the moment it was
                     // accepted: waiting for identity and playing share ONE
                     // budget — the one the document stated. A separate
@@ -548,7 +551,7 @@ namespace Strada.Core.Play
                     s.seconds = Time.realtimeSinceStartup - playStarted;
                     wallPlaySeconds += s.seconds;
                     s.lastPhase = last;
-                    if (!s.reachedOutcome) { s.outcome = "None"; allEnded = false; }
+                    if (!s.reachedOutcome) s.outcome = "None";
                     if (si == 0) Mirror(s);
                     // AN END-OF-SESSION FRAME, always: a session whose budget
                     // was spent mid-play still shows how it ENDED (AG#6).
@@ -565,10 +568,22 @@ namespace Strada.Core.Play
                 // Screenshots are written asynchronously at the end of a frame.
                 yield return null;
                 yield return null;
-                if (record.sessions.Count > 0 && (allEnded || !outcomeRequired)) exitCode = 0;
+                // THE VERDICT IS NOT "ENDED OR NOT REQUIRED TO". That expression
+                // let a session the game REFUSED to start exit 0 whenever no
+                // outcome was demanded — the default — and a CI layer reading
+                // the code took an unplayable build for a played one. Starting
+                // and ending are separate questions; PlaythroughVerdict asks
+                // them in order.
+                var results = new SessionResult[record.sessions.Count];
+                for (var i = 0; i < results.Length; i++)
+                    results[i] = new SessionResult(record.sessions[i].index, record.sessions[i].startAccepted, record.sessions[i].reachedOutcome);
+                exitCode = PlaythroughVerdict.Decide(results, outcomeRequired, out record.exitReason);
             }
             finally
             {
+                if (record.exitReason.Length == 0)
+                    record.exitReason = record.missing != null ? (GameBootstrapper.Services == null ? "no-bootstrap" : "no-driver") : "aborted";
+                record.exitCode = exitCode;
                 record.elapsedSeconds = Time.realtimeSinceStartup - started;
                 Application.logMessageReceived -= watch;
                 try
