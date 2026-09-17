@@ -37,6 +37,23 @@ namespace Strada.Core.DI
         }
 
         /// <summary>
+        /// Registers a service by runtime types, for callers that build a container from a
+        /// list of types (a module composed at runtime, a benchmark, a plug-in host). The
+        /// same validation as the generic overloads.
+        /// </summary>
+        public ContainerBuilder Register(Type serviceType, Type implementationType, Lifetime lifetime = Lifetime.Singleton)
+        {
+            if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+            if (implementationType == null) throw new ArgumentNullException(nameof(implementationType));
+            RejectOpenGeneric(serviceType);
+            if (!serviceType.IsAssignableFrom(implementationType))
+                throw new ArgumentException($"'{implementationType.Name}' does not implement '{serviceType.Name}'");
+            ValidateType(implementationType);
+            _registrations[serviceType] = Registration.FromType(serviceType, implementationType, lifetime);
+            return this;
+        }
+
+        /// <summary>
         /// Registers a type whose [Inject] members the container fills after construction.
         /// </summary>
         /// <remarks>

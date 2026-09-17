@@ -70,6 +70,37 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS
         }
 
         [Test]
+        public void ClearingTheWorldFromOnRemove_LeavesTheCountAtZero()
+        {
+            var e = _rem.CreateEntity();
+            _rem.AddReactiveComponent(e, new Tag());
+            _rem.GetReactiveStorage<Tag>().SubscribeOnRemove((idx, c) => _em.Clear());
+
+            _rem.DestroyEntity(e);
+
+            Assert.That(_em.EntityCount, Is.EqualTo(0), "Clear already zeroed the count; the outer destroy must not decrement again");
+            var next = _em.CreateEntity();
+            Assert.That(_em.Exists(next), Is.True);
+            Assert.That(_em.EntityCount, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void ACallbackThatKeepsReAdding_IsCutOffAndTheComponentStillGoes()
+        {
+            var e = _rem.CreateEntity();
+            _rem.AddReactiveComponent(e, new Tag());
+            var tags = _rem.GetReactiveStorage<Tag>();
+            int removals = 0;
+            tags.SubscribeOnRemove((idx, c) => { removals++; _rem.AddReactiveComponent(e, new Tag { Value = removals }); });
+            UnityEngine.TestTools.LogAssert.Expect(UnityEngine.LogType.Error, new System.Text.RegularExpressions.Regex("keeps re-adding"));
+
+            _rem.DestroyEntity(e);
+
+            Assert.That(tags.Contains(e.Index), Is.False, "removed without notification after the pass limit");
+            Assert.That(_em.Exists(e), Is.False);
+        }
+
+        [Test]
         public void AComponentAddedBackDuringDestroy_DoesNotSurviveTheEntity()
         {
             var e = _rem.CreateEntity();

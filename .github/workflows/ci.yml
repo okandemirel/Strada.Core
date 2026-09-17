@@ -213,6 +213,7 @@ jobs:
           name: il2cpp-player-results
           path: |
             test-StandaloneLinux64.xml
+            test-StandaloneLinux64.log
             il2cpp-configure.log
             test-editmode.log
             test-playmode.log

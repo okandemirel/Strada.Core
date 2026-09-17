@@ -144,6 +144,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Config
             for (int i = 0; i < entries.Count; i++)
             {
                 var e = entries[i];
+                if (e == null) continue;
                 if (owner == ComponentType.None ? e.IsMandatory : e.RequiredComponent == owner)
                     return e;
             }
@@ -221,11 +222,21 @@ namespace Strada.Core.Editor.ModuleGenerator.Config
             for (int i = 0; i < entries.Count; i++)
             {
                 var e = entries[i];
-                if (string.IsNullOrEmpty(e.Path)) continue;
+                if (e == null || string.IsNullOrEmpty(e.Path)) continue;
                 bool wanted = e.IsMandatory
                     || (e.RequiredComponent != ComponentType.None && FolderNeeded(c, e.RequiredComponent))
                     || (e.IsOptional && IsOptionalSelected(c, e.Path));
                 if (wanted && !result.Contains(e.Path)) result.Add(e.Path);
+            }
+            // A project's list may lack an entry for a component it selects (an entry deleted
+            // by hand). FolderFor falls back to the default folder for it, so the file will be
+            // written there; the folder list must say so too, or the preview and the folder
+            // step disagree with the file step.
+            foreach (ComponentType t in Enum.GetValues(typeof(ComponentType)))
+            {
+                if (t == ComponentType.None || !IsSelected(c, t)) continue;
+                var folder = FolderFor(t, entries);
+                if (!result.Contains(folder)) result.Add(folder);
             }
             return result;
         }

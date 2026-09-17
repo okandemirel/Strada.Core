@@ -152,6 +152,14 @@ namespace Strada.Core.Sync
             _registry?.Unregister(view);
             view.Unbind();
 
+            // OnUnbind ran user code. If it disposed this pool, the pool has already released
+            // its views; this one must not be pushed back into a dead pool.
+            if (_disposed)
+            {
+                if (view != null && view.gameObject != null) UnityEngine.Object.Destroy(view.gameObject);
+                return;
+            }
+
             // O(1) removal using swap-remove pattern, but only once the mapped slot is confirmed
             // to hold THIS view: two views spawned for one entity share a key, and trusting the
             // key blindly swap-removes the wrong element and drops a still-active view.

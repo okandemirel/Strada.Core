@@ -258,9 +258,9 @@ idempotent and thread-safe, and the signal/query overloads use
 been replaced.
 
 The legacy `Unsubscribe(handler)` / `UnregisterSignalHandler<T>()` /
-`UnregisterQueryHandler<TQuery,TResult>()` methods are marked
-`[Obsolete]` (warning-only) and remain functional during the deprecation
-period. They are scheduled for removal in the next major release.
+`UnregisterQueryHandler<TQuery,TResult>()` methods are **removed** as of
+2.0.0-alpha.1 (see CHANGELOG, "BREAKING CHANGES — Phase 2B"); code that still
+calls them does not compile. Replace each call with the token pattern below.
 
 | Before (legacy) | After (token) |
 |-----------------|---------------|

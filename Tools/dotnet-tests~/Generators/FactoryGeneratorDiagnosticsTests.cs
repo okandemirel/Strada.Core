@@ -109,6 +109,18 @@ public class Outer { private class Mid { [AutoRegister] public class Leaf { } } 
         }
 
         [Test]
+        public void ProtectedInternalNestedType_IsAccepted()
+        {
+            // Reachable from the same assembly, which is where the factory is emitted.
+            var (diagnostics, generated) = Run(@"
+using Strada.Core.DI.Attributes;
+public class Outer { [AutoRegister] protected internal class Inner { } }");
+
+            Assert.That(diagnostics.Ids, Is.Empty);
+            Assert.That(generated, Does.Contain("Outer.Inner"));
+        }
+
+        [Test]
         public void InternalNestedType_IsAccepted()
         {
             var (diagnostics, generated) = Run(@"

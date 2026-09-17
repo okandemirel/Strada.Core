@@ -156,6 +156,34 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
         }
 
         [Test]
+        public void ScopedFactoryReturningASharedObject_ConcurrentFirstResolves_DoNotDisposeIt()
+        {
+            // Every racer gets the SAME object from the factory; the loser of the publish
+            // race used to dispose "its" instance, which was the winner's.
+            var shared = new Tracked();
+            var builder = new ContainerBuilder();
+            builder.RegisterFactory<Tracked>(_ => shared, Lifetime.Scoped);
+            using var container = builder.Build();
+
+            for (int round = 0; round < 20; round++)
+            {
+                var scope = container.CreateScope();
+                var gate = new ManualResetEventSlim();
+                var threads = new Thread[8];
+                for (int i = 0; i < threads.Length; i++)
+                {
+                    threads[i] = new Thread(() => { gate.Wait(5000); scope.Resolve<Tracked>(); });
+                    threads[i].Start();
+                }
+                gate.Set();
+                foreach (var t in threads) Assert.That(t.Join(5000), Is.True);
+                Assert.That(shared.Disposed, Is.EqualTo(round), $"round {round}: a losing resolve must not dispose the published object");
+                scope.Dispose();
+                Assert.That(shared.Disposed, Is.EqualTo(round + 1), "the scope releases it exactly once");
+            }
+        }
+
+        [Test]
         public void CreateScope_OnADisposedRoot_Throws_AndTheScopeIsNotLeftAlive()
         {
             var builder = new ContainerBuilder();

@@ -1001,7 +1001,7 @@ namespace Strada.Core.Editor.Windows
         private readonly List<(Type type, ECS.World.UpdatePhase phase)> _systemScratch = new List<(Type, ECS.World.UpdatePhase)>();
         // The frame each source was last sampled at, so a source that has not run since is
         // not recorded again as if it had.
-        private readonly Dictionary<ECS.World.ISystemTimingSource, int> _sampledFrames = new Dictionary<ECS.World.ISystemTimingSource, int>();
+        private readonly Dictionary<(ECS.World.ISystemTimingSource source, Type system), int> _sampledFrames = new Dictionary<(ECS.World.ISystemTimingSource, Type), int>();
 
         private void RefreshSystemList()
         {
@@ -1044,13 +1044,17 @@ namespace Strada.Core.Editor.Windows
                 {
                     // One sample per execution: the editor loop polls faster than the game
                     // may run, and re-recording the same frame's numbers inflated the stats.
-                    var frame = source.LastExecutionFrame;
-                    if (frame < 0) continue;
-                    if (_sampledFrames.TryGetValue(source, out var seen) && seen == frame) continue;
-                    _sampledFrames[source] = frame;
-
+                    // Per system, not per source: a FixedUpdate system that did not run this
+                    // frame must not be re-recorded because an Update system did.
+                    var frames = source.LastExecutionFrames;
                     foreach (var kvp in source.LastExecutionTimes)
+                    {
+                        if (!frames.TryGetValue(kvp.Key, out var frame)) continue;
+                        var key = (source, kvp.Key);
+                        if (_sampledFrames.TryGetValue(key, out var seen) && seen == frame) continue;
+                        _sampledFrames[key] = frame;
                         _profiler.RecordSample(kvp.Key, kvp.Value);
+                    }
                 }
             }
             catch (Exception ex)

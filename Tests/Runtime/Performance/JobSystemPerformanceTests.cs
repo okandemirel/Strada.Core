@@ -62,13 +62,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             // positions after each sample so neither leg can be optimised away. The cold
             // sequential leg used to be compared with a warmed parallel leg in integer
             // milliseconds (QA-02).
-            var job = new JBenchMoveJob { DeltaTime = 0.016f };
+            // dt = 1 with integer velocities keeps every position exactly representable, so
+            // the checksum is an exact known number: X = i + Frames for every entity after a
+            // sample that started from X = i. Both legs start every sample from that state.
+            var job = new JBenchMoveJob { DeltaTime = 1f };
             long Checksum()
             {
                 double sum = 0;
                 _entityManager.ForEach<JBenchPosition>((int e, ref JBenchPosition p) => sum += p.X);
                 return (long)sum;
             }
+            void Reset() => _entityManager.ForEach<JBenchPosition>((int e, ref JBenchPosition p) => { p.X = e; p.Y = e; p.Z = e; });
+            long expected = 0;
+            _entityManager.ForEach<JBenchPosition>((int e, ref JBenchPosition p) => expected += e + Frames);
 
             var sequential = Bench.Measure("100k sequential ForEach x10 frames", () =>
             {
@@ -76,18 +82,18 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 {
                     _entityManager.ForEach<JBenchPosition, JBenchVelocity>((int e, ref JBenchPosition p, ref JBenchVelocity v) =>
                     {
-                        p.X += v.Vx * 0.016f;
-                        p.Y += v.Vy * 0.016f;
-                        p.Z += v.Vz * 0.016f;
+                        p.X += v.Vx * 1f;
+                        p.Y += v.Vy * 1f;
+                        p.Z += v.Vz * 1f;
                     });
                 }
-            }, checksum: Checksum);
+            }, checksum: Checksum, expectedChecksum: expected, reset: Reset);
 
             var parallel = Bench.Measure("100k RunParallel x10 frames", () =>
             {
                 for (int frame = 0; frame < Frames; frame++)
                     _entityManager.RunParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(job);
-            }, checksum: Checksum);
+            }, checksum: Checksum, expectedChecksum: expected, reset: Reset);
 
             Assert.Greater(parallel.MedianNs, 0.0, "the parallel leg produced no measurable time");
             double speedup = sequential.MedianNs / parallel.MedianNs;

@@ -163,8 +163,16 @@ namespace Strada.Core.ECS.Core
                 return;
 
             var destroying = EntityDestroying;
-            if (destroying != null && !RaiseDestroying(destroying, entity))
-                return;
+            if (destroying != null)
+            {
+                if (!RaiseDestroying(destroying, entity))
+                    return;
+                // A callback may have cleared the world, or destroyed and re-created this
+                // index (a new version). Either way THIS entity is gone; finishing the
+                // removal would decrement the count a second time or destroy the newcomer.
+                if (!Exists(entity))
+                    return;
+            }
 
             _store.RemoveEntity(entity.Index);
             _active[entity.Index] = 0;

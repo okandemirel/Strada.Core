@@ -328,38 +328,10 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public bool HasCommandHandler(Type commandType)
         {
-            if (!IsAvailable) return false;
-
-            try
-            {
-                var bus = World.Current.EventBus;
-                var busType = typeof(EventBus);
-                var flags = BindingFlags.NonPublic | BindingFlags.Instance;
-
-                var handlersField = busType.GetField("_commandHandlers", flags);
-                var maxIdField = busType.GetField("_maxCommandId", flags);
-
-                if (handlersField == null || maxIdField == null)
-                    return false;
-
-                var handlers = (object[])handlersField.GetValue(bus);
-                var maxId = (int)maxIdField.GetValue(bus);
-
-                var typeIdType = busType.GetNestedType("CommandTypeId`1", BindingFlags.NonPublic)
-                    ?.MakeGenericType(commandType);
-
-                if (typeIdType == null) return false;
-
-                var idField = typeIdType.GetField("Id", BindingFlags.Public | BindingFlags.Static);
-                if (idField == null) return false;
-
-                var id = (int)idField.GetValue(null);
-                return id <= maxId && handlers[id] != null;
-            }
-            catch
-            {
-                return false;
-            }
+            if (!IsAvailable || commandType == null) return false;
+            // Typed diagnostic on the bus itself: the fields this used to reflect on
+            // (_commandHandlers, _maxCommandId) never existed on EventBus.
+            return World.Current.EventBus.HasSignalHandler(commandType);
         }
 
         protected override BusSnapshot FetchData()
@@ -404,55 +376,13 @@ namespace Strada.Core.Editor.DataProviders
         public List<SubscriberInfo> GetSubscriberDetails(Type eventType)
         {
             var results = new List<SubscriberInfo>();
-            if (!IsAvailable) return results;
-
-            try
-            {
-                var bus = World.Current.EventBus;
-                var busType = typeof(EventBus);
-                
-                var channelsField = busType.GetField("_eventChannels", BindingFlags.NonPublic | BindingFlags.Instance);
-                var channels = channelsField?.GetValue(bus) as object[];
-                if (channels == null) return results;
-
-            
-                var typeIdType = busType.GetNestedType("EventTypeId`1", BindingFlags.NonPublic)?.MakeGenericType(eventType);
-                var idField = typeIdType?.GetField("Id", BindingFlags.Public | BindingFlags.Static);
-                if (idField == null) return results;
-
-                var id = (int)idField.GetValue(null);
-                if (id >= channels.Length || channels[id] == null) return results;
-
-                var channel = channels[id];
-                var channelType = channel.GetType();
-                
-                var handlersField = channelType.GetField("_handlers", BindingFlags.NonPublic | BindingFlags.Instance);
-                var countField = channelType.GetField("_count", BindingFlags.NonPublic | BindingFlags.Instance);
-                
-                var handlers = handlersField?.GetValue(channel) as Array;
-                var count = (int)(countField?.GetValue(channel) ?? 0);
-
-                if (handlers != null)
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        var deleg = handlers.GetValue(i) as Delegate;
-                        if (deleg != null)
-                        {
-                            results.Add(new SubscriberInfo
-                            {
-                                Target = deleg.Target,
-                                Method = deleg.Method
-                            });
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[BusDataProvider] Failed to get subscribers for {eventType.Name}: {ex.Message}");
-            }
-
+            if (!IsAvailable || eventType == null) return results;
+            // The bus copies its current subscriber delegates; the channel fields this used to
+            // reflect on (_handlers, _count) were never the real ones.
+            var delegates = new List<Delegate>();
+            World.Current.EventBus.GetSubscribers(eventType, delegates);
+            foreach (var d in delegates)
+                results.Add(new SubscriberInfo { Target = d.Target, Method = d.Method });
             return results;
         }
     }

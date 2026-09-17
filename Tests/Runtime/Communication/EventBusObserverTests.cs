@@ -105,6 +105,72 @@ namespace Strada.Core.Tests.Tests.Runtime.Communication
         }
 
         [Test]
+        public void AHandlerThatThrows_IsStillReportedAndTheExceptionStillPropagates()
+        {
+            _bus.RegisterSignalHandler<Sig>(_ => throw new InvalidOperationException("handler failed"));
+            _bus.RegisterQueryHandler<Q, int>(_ => throw new InvalidOperationException("query failed"));
+
+            var ex = Assert.Throws<InvalidOperationException>(() => _bus.Send(new Sig()));
+            Assert.That(ex.Message, Is.EqualTo("handler failed"), "the handler's own exception reaches the caller");
+            Assert.That(_observer.Calls[0].kind, Is.EqualTo("signal"));
+            Assert.That(_observer.Calls[0].handled, Is.True, "a failed dispatch is still a dispatch the observer sees");
+
+            Assert.Throws<InvalidOperationException>(() => _bus.Query<Q, int>(new Q()));
+            Assert.That(_observer.Calls[1].kind, Is.EqualTo("query"));
+        }
+
+        sealed class ThrowingObserver : IMessageObserver
+        {
+            public void OnEvent(Type eventType, object payload, int subscriberCount) => throw new Exception("observer broke");
+            public void OnSignal(Type signalType, object payload, bool handled) => throw new Exception("observer broke");
+            public void OnQuery(Type queryType, object payload, double milliseconds, bool handled) => throw new Exception("observer broke");
+        }
+
+        [Test]
+        public void AnObserverThatThrows_DoesNotFailTheDispatch()
+        {
+            _bus.Observer = new ThrowingObserver();
+            int got = 0;
+            _bus.Subscribe<Ping>(p => got = p.Value);
+            _bus.RegisterSignalHandler<Sig>(s => got += s.Value);
+            _bus.RegisterQueryHandler<Q, int>(q => q.Value);
+            UnityEngine.TestTools.LogAssert.ignoreFailingMessages = true;
+
+            Assert.DoesNotThrow(() => _bus.Publish(new Ping { Value = 5 }));
+            Assert.DoesNotThrow(() => _bus.Send(new Sig { Value = 2 }));
+            Assert.That(_bus.Query<Q, int>(new Q { Value = 9 }), Is.EqualTo(9));
+            Assert.That(got, Is.EqualTo(7));
+        }
+
+        [Test]
+        public void SubscriberCount_IsTheOneThePublishUsed()
+        {
+            Strada.Core.SubscriptionToken token = null;
+            token = _bus.Subscribe<Ping>(_ => token.Dispose());
+            _bus.Subscribe<Ping>(_ => { });
+
+            _bus.Publish(new Ping());
+
+            Assert.That(_observer.Calls[0].count, Is.EqualTo(2), "counted before the callbacks, one of which unsubscribed");
+            Assert.That(_bus.GetSubscriberCount<Ping>(), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void TypedDiagnostics_AnswerByRuntimeType()
+        {
+            Assert.That(_bus.HasSignalHandler(typeof(Sig)), Is.False);
+            _bus.RegisterSignalHandler<Sig>(_ => { });
+            Assert.That(_bus.HasSignalHandler(typeof(Sig)), Is.True);
+
+            Assert.That(_bus.GetSubscriberCount(typeof(Ping)), Is.EqualTo(0));
+            _bus.Subscribe<Ping>(_ => { });
+            Assert.That(_bus.GetSubscriberCount(typeof(Ping)), Is.EqualTo(1));
+            var delegates = new List<Delegate>();
+            _bus.GetSubscribers(typeof(Ping), delegates);
+            Assert.That(delegates, Has.Count.EqualTo(1));
+        }
+
+        [Test]
         public void Detached_ObserverSeesNothing()
         {
             _bus.Observer = null;

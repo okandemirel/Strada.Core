@@ -178,7 +178,7 @@ namespace Strada.SourceGeneration
             // protected anywhere up the containing chain is not.
             for (INamedTypeSymbol? t = symbol; t != null; t = t.ContainingType)
             {
-                if (t.DeclaredAccessibility != Accessibility.Public && t.DeclaredAccessibility != Accessibility.Internal)
+                if (t.DeclaredAccessibility != Accessibility.Public && t.DeclaredAccessibility != Accessibility.Internal && t.DeclaredAccessibility != Accessibility.ProtectedOrInternal)
                     return ExtractionResult.Failure(NotAccessibleRule, location, displayName);
             }
 

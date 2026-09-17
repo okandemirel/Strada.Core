@@ -67,10 +67,12 @@ PlayerSettings:
   scriptingBackend: {}
   gcIncremental: 1
   activeInputHandler: 0
-  # The play-through runner and its tests compile only behind this define (H-05).
-  scriptingDefineSymbols:
-    Standalone: STRADA_PLAYTHROUGH
 YAML
+if [ "${STRADA_PLAYTHROUGH_DEFINE:-1}" != "0" ]; then
+  # The play-through runner and its tests compile only behind this define (H-05). Set
+  # STRADA_PLAYTHROUGH_DEFINE=0 to assemble the project a consumer without it sees.
+  printf '  scriptingDefineSymbols:\n    Standalone: STRADA_PLAYTHROUGH\n' >> "$PROJ/ProjectSettings/ProjectSettings.asset"
+fi
 
 # --- CI build helper (IL2CPP config cannot be set from the CLI) -------------
 mkdir -p "$PROJ/Assets/Editor"

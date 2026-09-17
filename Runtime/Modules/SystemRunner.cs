@@ -38,7 +38,9 @@ namespace Strada.Core.Modules
         public IReadOnlyList<string> InitializationFailures => _initializationFailures;
 
         private readonly Dictionary<Type, double> _lastExecutionTimes = new Dictionary<Type, double>();
+        private readonly Dictionary<Type, int> _lastExecutionFrames = new Dictionary<Type, int>();
         private int _lastExecutionFrame = -1;
+        public IReadOnlyDictionary<Type, int> LastExecutionFrames => _lastExecutionFrames;
 
         /// <inheritdoc/>
         public IReadOnlyDictionary<Type, double> LastExecutionTimes => _lastExecutionTimes;
@@ -312,6 +314,7 @@ namespace Strada.Core.Modules
                     _lastExecutionTimes[systems[i].System.GetType()] =
                         (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     _lastExecutionFrame = UnityEngine.Time.frameCount;
+                    _lastExecutionFrames[systems[i].System.GetType()] = _lastExecutionFrame;
 #endif
                 }
                 catch (Exception ex)

@@ -33,6 +33,10 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             context.AddCreatedFolder(basePath);
 
             var config = DirectoryStructureConfig.GetOrCreateConfig();
+            // An unclassified config's numbers cannot be trusted; generating with them
+            // would put files in folders named by whichever reading happens to be wrong.
+            if (config.PendingMigration != null)
+                return StepResult.Error("The directory layout config needs a migration decision before modules can be generated (Strada ▸ Module Generator ▸ Migrate Directory Config).");
             var folders = config.GetFoldersForModule(context.Definition.Components);
 
             foreach (var folder in folders)

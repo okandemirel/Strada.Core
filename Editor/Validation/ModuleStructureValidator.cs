@@ -131,11 +131,13 @@ namespace Strada.Core.Editor.Validation
                     .WithFile(dir));
             }
 
-            var assemblyDefPath = Path.Combine(scriptsPath, $"{baseName}.asmdef");
-            if (!File.Exists(assemblyDefPath))
+            // The generator writes {Name}.asmdef at the module root; older hand-made modules
+            // kept it under Scripts/. Either satisfies the check.
+            var assemblyDefPath = Path.Combine(modulePath, $"{baseName}.asmdef");
+            if (!File.Exists(assemblyDefPath) && !File.Exists(Path.Combine(scriptsPath, $"{baseName}.asmdef")))
             {
-                var altPath = Path.Combine(scriptsPath, $"{moduleName}.asmdef");
-                if (!File.Exists(altPath))
+                var altPath = Path.Combine(modulePath, $"{moduleName}.asmdef");
+                if (!File.Exists(altPath) && !File.Exists(Path.Combine(scriptsPath, $"{moduleName}.asmdef")))
                 {
                     issues.Add(new ValidationIssue(
                         ValidationSeverity.Warning,

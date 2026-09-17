@@ -291,6 +291,29 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
         }
 
         [Test]
+        public void Despawn_WhosOnUnbindDisposesThePool_DoesNotPutTheViewBackIntoADeadPool()
+        {
+            var prefab = new GameObject("DespawnDisposesPrefab");
+            prefab.AddComponent<DisposesItsPoolView>();
+            try
+            {
+                var pool = new ViewPool<DisposesItsPoolView>(prefab, _container, _entityManager, _registry, _poolRoot, _activeRoot);
+                var view = pool.Spawn(_entityManager.CreateEntity());
+                DisposesItsPoolView.OnUnbindHook = () => pool.Dispose();
+
+                pool.Despawn(view);
+
+                Assert.That(pool.ActiveCount, Is.EqualTo(0));
+                Assert.That(pool.AvailableCount, Is.EqualTo(0), "a pool disposed during the callback must not keep the view");
+            }
+            finally
+            {
+                DisposesItsPoolView.OnUnbindHook = null;
+                Object.DestroyImmediate(prefab);
+            }
+        }
+
+        [Test]
         public void Unbind_ReenteredFromOnUnbind_RunsOnce()
         {
             var go = new GameObject("ReentrantView");

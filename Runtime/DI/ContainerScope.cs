@@ -71,15 +71,18 @@ namespace Strada.Core.DI
         /// </summary>
         internal void TrackDisposable(IDisposable disposable)
         {
+            // The ownership decision is made under the lock; the Dispose — user code — runs
+            // outside it, where it cannot deadlock against a resolver waiting for the lock.
+            bool dead;
             lock (_disposeLock)
             {
-                if (_disposed)
-                {
-                    disposable.Dispose();
-                    throw new ObjectDisposedException(nameof(ContainerScope));
-                }
-
-                (_acquired ??= new List<IDisposable>(8)).Add(disposable);
+                dead = _disposed;
+                if (!dead) (_acquired ??= new List<IDisposable>(8)).Add(disposable);
+            }
+            if (dead)
+            {
+                disposable.Dispose();
+                throw new ObjectDisposedException(nameof(ContainerScope));
             }
         }
 
@@ -171,8 +174,11 @@ namespace Strada.Core.DI
                 if (prev != null)
                 {
                     // Lost to a concurrent resolve, or the scope died while the factory ran:
-                    // this instance was never published, so it is released here, exactly once.
-                    (instance as IDisposable)?.Dispose();
+                    // this instance was never published, so it is released here, exactly once —
+                    // unless it IS the published object (a scoped factory returning a shared
+                    // instance), which the winner now owns.
+                    if (!ReferenceEquals(instance, prev))
+                        (instance as IDisposable)?.Dispose();
                     if (ReferenceEquals(prev, DisposedSlot))
                         throw new ObjectDisposedException(nameof(ContainerScope));
                     return prev;

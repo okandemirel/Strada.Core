@@ -55,15 +55,33 @@ namespace Strada.Core.ECS.Reactive
                     return;
             }
 
+            // A callback that re-adds on every pass would otherwise leave its component on a
+            // recycled index for the next entity to inherit. The entity is being destroyed;
+            // the component goes, without a notification the callback would only answer again.
             UnityEngine.Debug.LogError(
-                $"[ReactiveEntityManager] An OnRemove callback keeps re-adding a component to entity {entity.Index} while it is being destroyed; gave up after {MaxDestroyPasses} passes.");
+                $"[ReactiveEntityManager] An OnRemove callback keeps re-adding a component to entity {entity.Index} while it is being destroyed; removed without notification after {MaxDestroyPasses} passes.");
+            for (int i = 0; i < _storageList.Count; i++)
+                _storageList[i].RemoveWithoutNotify(entity.Index);
         }
 
         private void OnClearing()
         {
-            int count = _storageList.Count;
-            for (int i = 0; i < count; i++)
-                _storageList[i].Clear();
+            // Clear notifies, and a callback may add components back; repeat until a pass
+            // finds every storage empty, then drop whatever a stubborn callback left, silently.
+            for (int pass = 0; pass < MaxDestroyPasses; pass++)
+            {
+                bool any = false;
+                for (int i = 0; i < _storageList.Count; i++)
+                {
+                    if (_storageList[i].Count == 0) continue;
+                    any = true;
+                    _storageList[i].Clear();
+                }
+                if (!any) return;
+            }
+            UnityEngine.Debug.LogError($"[ReactiveEntityManager] An OnRemove callback keeps re-adding components during Clear; cleared without notification after {MaxDestroyPasses} passes.");
+            for (int i = 0; i < _storageList.Count; i++)
+                _storageList[i].ClearWithoutNotify();
         }
 
         /// <summary>

@@ -28,9 +28,29 @@ namespace Strada.Core.DI
         {
             if (factory == null) throw new ArgumentNullException(nameof(factory));
             Volatile.Write(ref _delegate, factory);
+            DirectFactoryTable.Set(typeof(T), c => factory(c));
         }
 
         /// <summary>Clears the registered factory. Used at container disposal / test teardown.</summary>
-        public static void Clear() => Volatile.Write(ref _delegate, null);
+        public static void Clear()
+        {
+            Volatile.Write(ref _delegate, null);
+            DirectFactoryTable.Remove(typeof(T));
+        }
+    }
+
+    /// <summary>
+    /// The same generated factories keyed by <see cref="Type"/>, so a container being built
+    /// can look one up without MakeGenericMethod + Invoke per registration — which cost more
+    /// at Build() than the factory saved at resolve time.
+    /// </summary>
+    internal static class DirectFactoryTable
+    {
+        private static readonly System.Collections.Generic.Dictionary<Type, Func<IContainer, object>> ByType = new System.Collections.Generic.Dictionary<Type, Func<IContainer, object>>();
+        private static readonly object Lock = new object();
+
+        internal static void Set(Type type, Func<IContainer, object> factory) { lock (Lock) ByType[type] = factory; }
+        internal static void Remove(Type type) { lock (Lock) ByType.Remove(type); }
+        internal static bool TryGet(Type type, out Func<IContainer, object> factory) { lock (Lock) return ByType.TryGetValue(type, out factory); }
     }
 }

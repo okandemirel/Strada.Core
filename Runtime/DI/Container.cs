@@ -457,7 +457,7 @@ namespace Strada.Core.DI
                     var implementationType = reg.ImplementationType ?? kvp.Key;
                     _registeredImplementationTypes[index] = implementationType;
                     var directFactory = TryGetDirectFactory(implementationType);
-                    rawFactory = directFactory ?? CompileFactory(reg.ImplementationType, registrations, typeIdMap);
+                    rawFactory = directFactory ?? new TieredFactory(reg.ImplementationType, registrations, typeIdMap).Invoke;
 
                     if (reg.InjectMembers)
                     {
@@ -610,11 +610,14 @@ namespace Strada.Core.DI
                                 }
                                 else
                                 {
+                                    // Decide under the lock, dispose outside it (user code).
+                                    bool dead;
                                     lock (_lock)
                                     {
-                                        if (_disposed) { d.Dispose(); ThrowDisposed(); }
-                                        _disposalStack.Push(d);
+                                        dead = _disposed;
+                                        if (!dead) _disposalStack.Push(d);
                                     }
+                                    if (dead) { d.Dispose(); ThrowDisposed(); }
                                 }
                             }
                             return instance;
@@ -642,26 +645,67 @@ namespace Strada.Core.DI
 
         private Func<IIndexResolver, object> TryGetDirectFactory(Type serviceType)
         {
-            var method = typeof(Container).GetMethod(nameof(CreateDirectFactoryWrapper), BindingFlags.NonPublic | BindingFlags.Static);
-            // nameof() compiles to a string literal, so this method has no static callers and
-            // UnityLinker will strip it unless the [Preserve] below survives. Fail with a message
-            // that names the cause instead of a bare NullReferenceException.
-            if (method == null)
-                throw new InvalidOperationException(
-                    "Container.CreateDirectFactoryWrapper was stripped by managed code stripping. " +
-                    "Add a link.xml entry preserving Strada.Core.DI.Container, or lower the Managed Stripping Level.");
-
-            var genericMethod = method.MakeGenericMethod(serviceType);
-            return (Func<IIndexResolver, object>)genericMethod.Invoke(null, new object[] { this });
+            // A dictionary lookup. This used to go through GetMethod + MakeGenericMethod +
+            // Invoke for EVERY registration, which was most of what a Build() with a hundred
+            // types spent its time on.
+            if (!DirectFactoryTable.TryGet(serviceType, out var factory)) return null;
+            var container = this;
+            return resolver => factory(resolver is IContainer c ? c : container);
         }
 
-        [UnityEngine.Scripting.Preserve]
-        private static Func<IIndexResolver, object> CreateDirectFactoryWrapper<T>(Container container) where T : class
+        /// <summary>
+        /// A constructor call that starts as reflection and compiles itself after a few uses.
+        /// Build() used to compile an expression tree per registration up front (tens of
+        /// microseconds each), so a container of a hundred types cost milliseconds before
+        /// anything was resolved — and most of those types are resolved once, if at all. The
+        /// dependency check still happens here, at build time; only the code generation is
+        /// deferred to the types that are actually hot.
+        /// </summary>
+        private sealed class TieredFactory
         {
-            var factory = DirectFactory<T>.Get();
-            if (factory == null) return null;
+            private const int CompileAfter = 4;
+            private readonly ConstructorInfo _ctor;
+            private readonly int[] _paramIndex;      // -1 where _constants holds the value
+            private readonly object[] _constants;
+            private readonly Type _implType;
+            private readonly Dictionary<Type, Registration> _regs;
+            private readonly Dictionary<int, int> _typeIdMap;
+            private Func<IIndexResolver, object> _compiled;
+            private int _calls;
 
-            return (resolver) => factory(resolver is IContainer c ? c : container);
+            public TieredFactory(Type implType, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap)
+            {
+                _implType = implType; _regs = regs; _typeIdMap = typeIdMap;
+                _ctor = GetBestConstructor(implType);
+                var parameters = _ctor.GetParameters();
+                _paramIndex = new int[parameters.Length];
+                _constants = new object[parameters.Length];
+                for (int i = 0; i < parameters.Length; i++)
+                {
+                    var pType = parameters[i].ParameterType;
+                    if (!regs.TryGetValue(pType, out var depReg))
+                        throw new InvalidOperationException($"Dependency '{pType.Name}' not registered for '{implType.Name}'");
+                    if (depReg.Instance != null) { _constants[i] = depReg.Instance; _paramIndex[i] = -1; }
+                    else _paramIndex[i] = typeIdMap[TypeRegistry.GetId(pType)];
+                }
+            }
+
+            public object Invoke(IIndexResolver resolver)
+            {
+                var compiled = Volatile.Read(ref _compiled);
+                if (compiled != null) return compiled(resolver);
+                if (Interlocked.Increment(ref _calls) >= CompileAfter)
+                {
+                    compiled = CompileFactory(_implType, _regs, _typeIdMap);
+                    Volatile.Write(ref _compiled, compiled);
+                    return compiled(resolver);
+                }
+                if (_paramIndex.Length == 0) return _ctor.Invoke(null);
+                var args = new object[_paramIndex.Length];
+                for (int i = 0; i < args.Length; i++)
+                    args[i] = _paramIndex[i] < 0 ? _constants[i] : resolver.ResolveByIndex(_paramIndex[i]);
+                return _ctor.Invoke(args);
+            }
         }
 
         private static Func<IIndexResolver, object> CompileFactory(Type implType, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap)

@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using Strada.Core.Editor.ModuleGenerator.Config;
 using Strada.Core.Editor.ModuleGenerator.Models;
 using UnityEditor;
 using UnityEngine;
@@ -38,6 +39,9 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
 
         public StepResult Execute(GenerationContext context)
         {
+            // Assembly definitions go where the layout puts the code they cover (the editor
+            // and test folders), not to fixed paths the config may have renamed.
+            var layout = DirectoryStructureConfig.GetOrCreateConfig();
             var basePath = context.Definition.FullPath;
             var name = context.Definition.ModuleName;
             var ns = context.Definition.FullNamespace;
@@ -70,7 +74,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
 
                 if (context.Definition.Components.EditorScripts)
                 {
-                    WriteAsmdef($"{basePath}/Scripts/Editor/{name}.Editor.asmdef",
+                    WriteAsmdef($"{basePath}/{layout.FolderFor(ComponentType.EditorScripts)}/{name}.Editor.asmdef",
                         $"{ns}.Editor", $"{ns}.Editor",
                         new List<string> { ns, "Strada.Core", "Strada.Core.Editor" }, context,
                         includePlatforms: new[] { "Editor" }, autoReferenced: true, overrideReferences: false);
@@ -103,7 +107,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             // assembly alone.
             if (context.Definition.Components.RuntimeTests)
             {
-                WriteAsmdef($"{basePath}/Tests/Runtime/{name}.Tests.asmdef",
+                WriteAsmdef($"{basePath}/{layout.FolderFor(ComponentType.RuntimeTests)}/{name}.Tests.asmdef",
                     $"{ns}.Tests", $"{ns}.Tests",
                     new List<string>(testReferences), context,
                     autoReferenced: false, overrideReferences: true,
@@ -116,7 +120,7 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
                 // Unique assembly name, but the rootNamespace stays {ns}.Tests because
                 // that is the namespace GenerateEditorTests actually emits; a rootNamespace
                 // that disagrees with the code only misleads whoever adds the next file.
-                WriteAsmdef($"{basePath}/Tests/Editor/{name}.Editor.Tests.asmdef",
+                WriteAsmdef($"{basePath}/{layout.FolderFor(ComponentType.EditorTests)}/{name}.Editor.Tests.asmdef",
                     $"{ns}.Editor.Tests", $"{ns}.Tests",
                     new List<string>(testReferences), context,
                     includePlatforms: new[] { "Editor" }, autoReferenced: false, overrideReferences: true,

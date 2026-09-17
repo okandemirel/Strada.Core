@@ -24,6 +24,9 @@ namespace Strada.Core.ECS.World
         /// </summary>
         int LastExecutionFrame { get; }
 
+        /// <summary>The frame each system last ran in. A FixedUpdate system that did not run this frame keeps its old stamp.</summary>
+        IReadOnlyDictionary<Type, int> LastExecutionFrames { get; }
+
         /// <summary>Appends every system this source runs, with its phase.</summary>
         void CollectSystems(List<(Type type, UpdatePhase phase)> output);
     }

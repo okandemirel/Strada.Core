@@ -117,3 +117,8 @@ SourceGenerationECS~/obj/
 !Tools/dotnet-tests~/**
 Tools/dotnet-tests~/bin/
 Tools/dotnet-tests~/obj/
+
+# Unity "~" folders (Documentation~, Tools/*~) are content, not editor backup files; a
+# global *~ rule silently kept new files in them out of every commit.
+!*~
+!*~/**

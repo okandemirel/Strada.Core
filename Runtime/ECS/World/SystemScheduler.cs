@@ -144,6 +144,7 @@ namespace Strada.Core.ECS.World
                 _lastExecutionTimes[systems[i].GetType()] =
                     elapsed * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 _lastExecutionFrame = UnityEngine.Time.frameCount;
+                _lastExecutionFrames[systems[i].GetType()] = _lastExecutionFrame;
 #endif
             }
         }
@@ -190,7 +191,9 @@ namespace Strada.Core.ECS.World
         // Kept in every build so ISystemTimingSource is one contract: outside the editor the
         // dictionary simply never fills.
         private readonly Dictionary<Type, double> _lastExecutionTimes = new Dictionary<Type, double>();
+        private readonly Dictionary<Type, int> _lastExecutionFrames = new Dictionary<Type, int>();
         private int _lastExecutionFrame = -1;
+        public IReadOnlyDictionary<Type, int> LastExecutionFrames => _lastExecutionFrames;
 
         /// <inheritdoc/>
         public IReadOnlyDictionary<Type, double> LastExecutionTimes => _lastExecutionTimes;

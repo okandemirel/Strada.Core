@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -124,12 +125,16 @@ namespace Strada.Core.Communication
             var observer = Volatile.Read(ref _observer);
             if (handler != null)
             {
-                handler(signal);
-                observer?.OnSignal(typeof(TSignal), signal, true);
+                if (observer == null) { handler(signal); return; }
+                // The observer is told even when the handler throws — a failed dispatch is
+                // still a dispatch — and an observer that throws must not turn a good dispatch
+                // into a failed one, so its call is isolated.
+                try { handler(signal); }
+                finally { ObserveSignal(observer, typeof(TSignal), signal, true); }
                 return;
             }
 
-            observer?.OnSignal(typeof(TSignal), signal, false);
+            if (observer != null) ObserveSignal(observer, typeof(TSignal), signal, false);
             ThrowHandlerNotFoundException<TSignal>("signal");
         }
 
@@ -155,13 +160,11 @@ namespace Strada.Core.Communication
                     return handler.Handle(ref query);
 
                 long start = System.Diagnostics.Stopwatch.GetTimestamp();
-                var result = handler.Handle(ref query);
-                observer.OnQuery(typeof(TQuery), query,
-                    (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, true);
-                return result;
+                try { return handler.Handle(ref query); }
+                finally { ObserveQuery(observer, typeof(TQuery), query, start, true); }
             }
 
-            observer?.OnQuery(typeof(TQuery), query, 0, false);
+            if (observer != null) ObserveQuery(observer, typeof(TQuery), query, 0, false);
             ThrowHandlerNotFoundException<TQuery>("query");
             return default;
         }
@@ -180,10 +183,15 @@ namespace Strada.Core.Communication
             var id = EventTypeId<TEvent>.Id;
             var channels = Volatile.Read(ref _eventChannels);
             var channel = id < channels.Length ? channels[id] as EventChannel<TEvent> : null;
-            channel?.Publish(ref message);
-
             var observer = Volatile.Read(ref _observer);
-            observer?.OnEvent(typeof(TEvent), message, channel?.Count ?? 0);
+            if (observer == null) { channel?.Publish(ref message); return; }
+
+            // The count the observer sees is the one the publish used, taken BEFORE the
+            // callbacks: a subscriber that unsubscribes (or subscribes) inside its handler
+            // must not change what was reported for this publish.
+            int subscribers = channel?.Count ?? 0;
+            try { channel?.Publish(ref message); }
+            finally { ObserveEvent(observer, typeof(TEvent), message, subscribers); }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -208,6 +216,7 @@ namespace Strada.Core.Communication
             {
                 var id = SignalTypeId<TSignal>.Id;
                 EnsureCapacity(ref _signalHandlers, id);
+                _signalIdsByType[typeof(TSignal)] = id;
                 if (_signalHandlers[id] != null)
                     Debug.LogWarning($"[EventBus] Signal handler for '{typeof(TSignal).Name}' is being replaced.");
 
@@ -304,14 +313,19 @@ namespace Strada.Core.Communication
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
             var id = EventTypeId<TEvent>.Id;
-            EventChannel<TEvent> channel;
+            // Fast path: the channel exists, no lock needed to reach it. Only the first
+            // subscription of a type takes the bus lock.
+            var channels = Volatile.Read(ref _eventChannels);
+            var channel = id < channels.Length ? channels[id] as EventChannel<TEvent> : null;
 
+            if (channel == null)
             lock (_lock)
             {
                 EnsureCapacity(ref _eventChannels, id);
                 channel = _eventChannels[id] as EventChannel<TEvent>;
                 if (channel == null)
                 {
+                    _eventIdsByType[typeof(TEvent)] = id;
                     channel = new EventChannel<TEvent>();
                     // Release store: Publish and GetSubscriberCount read this slot without
                     // taking _lock, so on a weakly ordered CPU (ARM64 — Android/iOS/Switch)
@@ -391,12 +405,13 @@ namespace Strada.Core.Communication
             var observer = Volatile.Read(ref _observer);
             if (handler != null)
             {
-                await handler(signal, cancellationToken);
-                observer?.OnSignal(typeof(TSignal), signal, true);
+                if (observer == null) { await handler(signal, cancellationToken); return; }
+                try { await handler(signal, cancellationToken); }
+                finally { ObserveSignal(observer, typeof(TSignal), signal, true); }
                 return;
             }
 
-            observer?.OnSignal(typeof(TSignal), signal, false);
+            if (observer != null) ObserveSignal(observer, typeof(TSignal), signal, false);
             ThrowHandlerNotFoundException<TSignal>("async signal");
         }
 
@@ -464,13 +479,11 @@ namespace Strada.Core.Communication
                     return await handler(query, cancellationToken);
 
                 long start = System.Diagnostics.Stopwatch.GetTimestamp();
-                var result = await handler(query, cancellationToken);
-                observer.OnQuery(typeof(TQuery), query,
-                    (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, true);
-                return result;
+                try { return await handler(query, cancellationToken); }
+                finally { ObserveQuery(observer, typeof(TQuery), query, start, true); }
             }
 
-            observer?.OnQuery(typeof(TQuery), query, 0, false);
+            if (observer != null) ObserveQuery(observer, typeof(TQuery), query, 0, false);
             ThrowHandlerNotFoundException<TQuery>("async query");
             return default;
         }
@@ -572,6 +585,65 @@ namespace Strada.Core.Communication
             Volatile.Write(ref array, newArray);
         }
 
+        // The observer is editor tooling. Its failures are logged, never propagated into the
+        // game's dispatch; its calls are out of line so the observer-less path stays small.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ObserveSignal(IMessageObserver observer, Type type, object payload, bool handled)
+        {
+            try { observer.OnSignal(type, payload, handled); }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ObserveQuery(IMessageObserver observer, Type type, object payload, long startTimestamp, bool handled)
+        {
+            double ms = handled ? (System.Diagnostics.Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency : 0;
+            try { observer.OnQuery(type, payload, ms, handled); }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ObserveEvent(IMessageObserver observer, Type type, object payload, int subscriberCount)
+        {
+            try { observer.OnEvent(type, payload, subscriberCount); }
+            catch (Exception e) { Debug.LogException(e); }
+        }
+
+        /// <summary>Whether a synchronous signal handler is registered for <paramref name="signalType"/> (editor tooling).</summary>
+        public bool HasSignalHandler(Type signalType)
+        {
+            if (signalType == null) return false;
+            int id;
+            lock (_lock) { if (!_signalIdsByType.TryGetValue(signalType, out id)) return false; }
+            var handlers = Volatile.Read(ref _signalHandlers);
+            return id < handlers.Length && handlers[id] != null;
+        }
+
+        /// <summary>Subscriber count for <paramref name="eventType"/> (editor tooling; 0 when never subscribed).</summary>
+        public int GetSubscriberCount(Type eventType)
+        {
+            if (eventType == null) return 0;
+            int id;
+            lock (_lock) { if (!_eventIdsByType.TryGetValue(eventType, out id)) return 0; }
+            var channels = Volatile.Read(ref _eventChannels);
+            return id < channels.Length && channels[id] is IEventChannel channel ? channel.Count : 0;
+        }
+
+        /// <summary>Copies the current subscriber delegates of <paramref name="eventType"/> into <paramref name="output"/> (editor tooling).</summary>
+        public void GetSubscribers(Type eventType, List<Delegate> output)
+        {
+            if (eventType == null || output == null) return;
+            int id;
+            lock (_lock) { if (!_eventIdsByType.TryGetValue(eventType, out id)) return; }
+            var channels = Volatile.Read(ref _eventChannels);
+            if (id < channels.Length && channels[id] is IEventChannel channel) channel.CopyHandlers(output);
+        }
+
+        // Runtime-type lookups for the editor: the generic type-id classes cannot be asked
+        // by Type without reflection, so the ids are recorded here at registration.
+        private readonly Dictionary<Type, int> _signalIdsByType = new Dictionary<Type, int>();
+        private readonly Dictionary<Type, int> _eventIdsByType = new Dictionary<Type, int>();
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowHandlerNotFoundException<T>(string type) =>
             throw new InvalidOperationException($"No {type} handler registered for '{typeof(T).Name}'");
@@ -609,6 +681,8 @@ namespace Strada.Core.Communication
         private interface IEventChannel
         {
             void Clear();
+            int Count { get; }
+            void CopyHandlers(List<Delegate> output);
         }
 
         private sealed class EventChannel<T> : IEventChannel
@@ -619,6 +693,12 @@ namespace Strada.Core.Communication
             {
                 lock (_lock)
                     Volatile.Write(ref _snapshot, HandlerSnapshot<T>.Empty);
+            }
+
+            public void CopyHandlers(List<Delegate> output)
+            {
+                var snapshot = Volatile.Read(ref _snapshot);
+                for (int i = 0; i < snapshot.Count; i++) output.Add(snapshot.Handlers[i]);
             }
 
             private HandlerSnapshot<T> _snapshot = HandlerSnapshot<T>.Empty;

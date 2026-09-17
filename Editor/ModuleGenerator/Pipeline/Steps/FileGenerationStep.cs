@@ -48,6 +48,8 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             // knows the default. The same config drove the folder step, so a file always
             // lands in a folder that step created.
             var config = DirectoryStructureConfig.GetOrCreateConfig();
+            if (config.PendingMigration != null)
+                return StepResult.Error("The directory layout config needs a migration decision before modules can be generated (Strada ▸ Module Generator ▸ Migrate Directory Config).");
             foreach (var file in files)
                 CreateFile($"{basePath}/{config.FolderFor(file.Component)}/{file.FileName}", file.Source, context);
 

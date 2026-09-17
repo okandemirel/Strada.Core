@@ -35,7 +35,12 @@ namespace Strada.Core.Editor.Validation
 
         public bool AppliesTo(Type type)
         {
-            if (type == null || type.IsInterface || type.IsAbstract)
+            if (type == null || type.IsInterface)
+                return false;
+            // The framework's own base classes (Controller, TickableController, …) are the
+            // ones excluded; a user's abstract controller base is validated like any other,
+            // since DeclaredOnly scanning means nobody else looks at its members.
+            if (type.Assembly == typeof(Controller).Assembly)
                 return false;
 
             return typeof(Controller).IsAssignableFrom(type);

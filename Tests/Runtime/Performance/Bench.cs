@@ -35,14 +35,18 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         /// compared with <paramref name="expectedChecksum"/> when that is given.
         /// </summary>
         public static Result Measure(string label, Action body, int warmup = 3, int samples = 7,
-            Func<long> checksum = null, long? expectedChecksum = null)
+            Func<long> checksum = null, long? expectedChecksum = null, Action reset = null)
         {
             if (samples < 1) throw new ArgumentOutOfRangeException(nameof(samples));
-            for (int i = 0; i < warmup; i++) body();
+            for (int i = 0; i < warmup; i++) { reset?.Invoke(); body(); }
 
             var ns = new double[samples];
             for (int i = 0; i < samples; i++)
             {
+                // Every sample starts from the same state (untimed), so the checksum after it
+                // is the same known value every time — a body that does less work than it
+                // claims cannot pass.
+                reset?.Invoke();
                 long start = Stopwatch.GetTimestamp();
                 body();
                 ns[i] = TicksToNs(Stopwatch.GetTimestamp() - start);

@@ -70,10 +70,17 @@ namespace Strada.Core.Sync
 
             try
             {
-                OnUnbind();
+                // Each step isolated: an OnUnbind that throws used to leave every binding
+                // subscribed, and one binding that throws left the ones after it alive —
+                // with _bound already false, so nothing could ever clean them up.
+                try { OnUnbind(); }
+                catch (Exception ex) { UnityEngine.Debug.LogException(ex, this); }
 
                 foreach (var binding in _bindings)
-                    binding.Dispose();
+                {
+                    try { binding.Dispose(); }
+                    catch (Exception ex) { UnityEngine.Debug.LogException(ex, this); }
+                }
                 _bindings.Clear();
             }
             finally
