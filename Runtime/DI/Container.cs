@@ -40,6 +40,8 @@ namespace Strada.Core.DI
         private readonly int[] _typeIdToIndex;
         private readonly int _maxTypeId;
         private readonly Type[] _registeredTypes;
+        /// <summary>Per registration, the type whose generated factory was consulted (null for instance and factory registrations).</summary>
+        private readonly Type[] _registeredImplementationTypes;
         private int _registeredCount;
         private volatile bool _disposed;
 
@@ -64,6 +66,7 @@ namespace Strada.Core.DI
 
             var count = registrations.Count;
             _registeredTypes = new Type[count];
+            _registeredImplementationTypes = new Type[count];
             _factories = new Func<IIndexResolver, object>[count];
             _scopedFactories = new Func<IIndexResolver, object>[count];
             _singletons = new object[count];
@@ -300,7 +303,14 @@ namespace Strada.Core.DI
         public void ClearDirectFactories()
         {
             for (int i = 0; i < _registeredCount; i++)
+            {
                 ClearFactory(_registeredTypes[i]);
+                // Factories are selected by implementation type, so that is what has to be
+                // cleared too; the service key alone would leave the one actually in use.
+                var impl = _registeredImplementationTypes[i];
+                if (impl != null && impl != _registeredTypes[i])
+                    ClearFactory(impl);
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -422,7 +432,17 @@ namespace Strada.Core.DI
                 }
                 else
                 {
-                    var directFactory = TryGetDirectFactory(kvp.Key);
+                    // The generated factory is looked up by the IMPLEMENTATION the user
+                    // registered, not by the service key. The generated initializer registers
+                    // DirectFactory<Concrete> for every [AutoRegister] class and additionally
+                    // DirectFactory<Interface> for its declared interface; keying on the
+                    // interface meant Register<IService, ServiceB>() still produced ServiceA
+                    // whenever ServiceA's generated factory had claimed IService first, so an
+                    // explicit override, an alternative implementation or a test double was
+                    // silently ignored wherever the generator ran (DI-06).
+                    var implementationType = reg.ImplementationType ?? kvp.Key;
+                    _registeredImplementationTypes[index] = implementationType;
+                    var directFactory = TryGetDirectFactory(implementationType);
                     rawFactory = directFactory ?? CompileFactory(reg.ImplementationType, registrations, typeIdMap);
                 }
 
