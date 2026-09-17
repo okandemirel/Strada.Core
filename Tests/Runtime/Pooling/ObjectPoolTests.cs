@@ -224,5 +224,73 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
 
             Assert.AreEqual(1, a.Disposals);
         }
+
+        [Test]
+        public void AnotherPoolsInstance_IsLeftToItsOwner()
+        {
+            var owner = new ObjectPool<Pooled>(() => new Pooled(), 0, maxSize: 1);
+            var other = new ObjectPool<Pooled>(() => new Pooled(), 0, maxSize: 1);
+            other.Despawn(other.Spawn());          // other is full
+
+            var x = owner.Spawn();
+            other.Despawn(x);                       // wrong pool, and it is full
+
+            Assert.IsTrue(x.IsPooled, "x still belongs to its owner");
+            Assert.AreEqual(0, x.Despawns, "the wrong pool must not reset it");
+            Assert.AreEqual(1, owner.ActiveCount);
+            Assert.AreEqual(1, other.AvailableCount);
+
+            x.ReturnToPool();
+            Assert.AreEqual(0, owner.ActiveCount);
+            Assert.AreEqual(1, x.Despawns);
+        }
+
+        [Test]
+        public void CopiedHandle_DisposedTwice_AfterDiscard_IsIdempotent()
+        {
+            var pool = new ObjectPool<Pooled>(() => new Pooled(), 0, maxSize: 1);
+            var filler = pool.Spawn();
+            var handle = pool.SpawnScoped();
+            var copy = handle;
+            var instance = handle.Value;
+            pool.Despawn(filler);                   // pool is full now
+
+            handle.Dispose();                       // discarded
+            copy.Dispose();                         // must be a no-op
+
+            Assert.AreEqual(1, instance.Despawns);
+            Assert.IsFalse(instance.IsPooled);
+            Assert.AreEqual(1, pool.AvailableCount);
+            Assert.AreEqual(0, pool.ActiveCount);
+            Assert.AreEqual(1, pool.TotalCreated);
+        }
+
+        // An IPoolable<T> that is not a PooledObject: the detach contract (SetPool(null)) is
+        // part of the interface, not of the framework base class.
+        private sealed class Custom : IPoolable<Custom>, System.IDisposable
+        {
+            public ObjectPool<Custom> Pool { get; private set; }
+            public int Despawns;
+            public int Disposals;
+            public void SetPool(ObjectPool<Custom> pool) => Pool = pool;
+            public void OnSpawn() { }
+            public void OnDespawn() => Despawns++;
+            public void Dispose() => Disposals++;
+        }
+
+        [Test]
+        public void CustomPoolable_IsDetachedThenDisposed_WhenDiscarded()
+        {
+            var pool = new ObjectPool<Custom>(() => new Custom(), 0, maxSize: 1);
+            var a = pool.Spawn();
+            var b = pool.Spawn();
+            pool.Despawn(a);
+            pool.Despawn(b);
+
+            Assert.IsNull(b.Pool);
+            Assert.AreEqual(1, b.Despawns);
+            Assert.AreEqual(1, b.Disposals);
+            Assert.AreSame(pool, a.Pool);
+        }
     }
 }

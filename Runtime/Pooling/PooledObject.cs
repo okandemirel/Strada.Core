@@ -11,6 +11,8 @@ namespace Strada.Core.Pooling
 
         void IPoolable<T>.SetPool(ObjectPool<T> pool) => _pool = pool;
 
+        ObjectPool<T> IPoolable<T>.Pool => _pool;
+
         public virtual void OnSpawn() { }
 
         public virtual void OnDespawn() { }
@@ -33,6 +35,13 @@ namespace Strada.Core.Pooling
         }
     }
 
+    /// <summary>
+    /// Returns the instance to its pool when disposed. Disposing a copy of the handle a second
+    /// time is harmless for an instance the pool still holds (it is already idle) and for an
+    /// <see cref="IPoolable{T}"/> the pool has discarded (it no longer belongs to the pool).
+    /// For a plain class the pool cannot tell a discarded instance from a foreign one, so
+    /// dispose each handle once.
+    /// </summary>
     public readonly struct PooledHandle<T> : IDisposable where T : class
     {
         private readonly T _instance;

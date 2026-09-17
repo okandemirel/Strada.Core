@@ -76,6 +76,14 @@ namespace Strada.Core.Pooling
             if (instance == null) return;
             if (_disposed) return;
 
+            // An instance that knows its pool is only handled by that pool. Another pool's
+            // instance is left to its owner (despawning it here detached it from the pool that
+            // counts it, and made its later ReturnToPool a no-op); an instance whose pool is
+            // null has already been discarded, so a second return — a copied PooledHandle
+            // disposed twice — must not run its cleanup again.
+            if (instance is IPoolable<T> owned && !ReferenceEquals(owned.Pool, this))
+                return;
+
             // The membership test has to come before the reset callbacks, not after the push.
             // Disposing two copies of a PooledHandle, or calling Despawn twice by hand, would
             // otherwise re-run OnDespawn and _onDespawn against an instance the pool already
