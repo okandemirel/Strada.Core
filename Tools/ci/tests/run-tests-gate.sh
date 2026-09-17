@@ -87,6 +87,7 @@ while [ $# -gt 0 ]; do
     case "$1" in -testResults) out=$2; shift ;; -logFile) log=$2; shift ;; esac
     shift
 done
+[ -n "${FAKE_SLEEP:-}" ] && sleep "$FAKE_SLEEP"
 [ -n "${FAKE_XML:-}" ] && [ -n "$out" ] && cp "$FAKE_XML" "$out"
 [ -n "${FAKE_LOG:-}" ] && [ -n "$log" ] && cp "$FAKE_LOG" "$log"
 [ -n "${FAKE_LOG_CHMOD:-}" ] && [ -n "$log" ] && chmod "$FAKE_LOG_CHMOD" "$log"
@@ -184,11 +185,20 @@ if [ "$(id -u)" -ne 0 ]; then
     chmod 644 "$WORK/compile.log" 2>/dev/null
     expect "compile: exit 0, log written but unreadable"    2  "$rc"
 fi
-# Root result other than Passed (e.g. Inconclusive) with a clean body is not a pass.
+# Root or suite result other than Passed (e.g. Inconclusive) with a clean body is not a pass.
 xml rootinconclusive 1 1 0 0 0 "$PASS1" Inconclusive Passed
+xml suiteinconclusive 1 1 0 0 0 "$PASS1" Passed Inconclusive
 xml badskipped 1 1 0 0 x "$PASS1"
+# Header claims skipped tests the body does not hold.
+xml lyingskipped 1 1 0 0 999 "$PASS1"
+# An editor that never finishes is killed by the watchdog and reported as 124.
+FAKE_EXIT=0 FAKE_XML="$WORK/fixtures/ok.xml" FAKE_SLEEP=30 STRADA_TEST_TIMEOUT=2 STRADA_UNITY_CLI= UNITY="$WORK/bin/editor" \
+    "$CI_DIR/run-tests.sh" "$WORK/proj" playmode >"$WORK/last.out" 2>&1
+expect "editor: hung editor is killed by the watchdog"      124 "$?"
 expect "cli: exit 0, root result Inconclusive"              1  "$(run_gate cli 0 rootinconclusive)"
+expect "cli: exit 0, suite result Inconclusive"             1  "$(run_gate cli 0 suiteinconclusive)"
 expect "cli: exit 0, skipped count not numeric"             2  "$(run_gate cli 0 badskipped)"
+expect "cli: exit 0, skipped count not in the body"         2  "$(run_gate cli 0 lyingskipped)"
 
 echo
 if [ "$fails" -eq 0 ]; then

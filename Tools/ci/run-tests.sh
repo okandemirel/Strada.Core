@@ -60,10 +60,27 @@ if [ -n "$UNITY_CLI" ]; then
     echo "unity test exit: $UNITY_EXIT"
 else
     strada_require_editor
+    # The CLI branch has --timeout; this branch needs its own watchdog. A test that deadlocks
+    # the main thread left the editor alive at 0% CPU for good, and the run never reported.
     "$UNITY_EDITOR" -batchmode -nographics -silent-crashes -accept-apiupdate \
       -projectPath "$PROJ" -runTests -testPlatform "$MODE" \
-      -testResults "$OUT" -logFile "$LOG" "$@" >/dev/null 2>&1
+      -testResults "$OUT" -logFile "$LOG" "$@" >/dev/null 2>&1 &
+    UNITY_PID=$!
+    waited=0
+    while kill -0 "$UNITY_PID" 2>/dev/null; do
+        if [ "$waited" -ge "$STRADA_TEST_TIMEOUT" ]; then
+            echo "unity did not finish within ${STRADA_TEST_TIMEOUT}s; killing pid $UNITY_PID"
+            kill "$UNITY_PID" 2>/dev/null
+            sleep 2
+            kill -9 "$UNITY_PID" 2>/dev/null
+            break
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    wait "$UNITY_PID"
     UNITY_EXIT=$?
+    if [ "$waited" -ge "$STRADA_TEST_TIMEOUT" ]; then UNITY_EXIT=124; fi
     echo "unity exit: $UNITY_EXIT"
 fi
 
@@ -130,11 +147,14 @@ summarize_results() {
         is_count "$n" || return 1
         printf '%s' "$n"
     }
-    local bodytotal bodypassed badsuites rootresult
+    local bodytotal bodypassed bodyskipped badsuites rootresult
     bodytotal=$(count "//test-case") || { echo "results: could not count test cases ($xml)"; GATE=2; return; }
     bodypassed=$(count "//test-case[@result='Passed']") || { echo "results: could not count passed cases ($xml)"; GATE=2; return; }
+    bodyskipped=$(count "//test-case[@result='Skipped']") || { echo "results: could not count skipped cases ($xml)"; GATE=2; return; }
     badcases=$(count "//test-case[not(@result='Passed') and not(@result='Skipped')]") || { echo "results: could not count failed cases ($xml)"; GATE=2; return; }
-    badsuites=$(count "//test-suite[@result='Failed' or @result='Error']") || { echo "results: could not count suites ($xml)"; GATE=2; return; }
+    # A suite that is anything but Passed or Skipped (Failed, Error, Inconclusive, Warning)
+    # did not pass, whatever its cases say.
+    badsuites=$(count "//test-suite[@result and not(@result='Passed') and not(@result='Skipped')]") || { echo "results: could not count suites ($xml)"; GATE=2; return; }
     rootresult=$(attr result) || return
     echo "total=$total passed=$passed failed=$failed skipped=$skipped inconclusive=$inconclusive duration=${duration:-?}s"
     # A recorded failure is reported as a failure whatever the header says about it.
@@ -144,8 +164,8 @@ summarize_results() {
         echo
         GATE=1; return
     fi
-    if [ "$bodytotal" -ne "$total" ] || [ "$bodypassed" -ne "$passed" ]; then
-        echo "results: header and body disagree (header total=$total passed=$passed; body has $bodytotal cases, $bodypassed passed)"
+    if [ "$bodytotal" -ne "$total" ] || [ "$bodypassed" -ne "$passed" ] || [ "$bodyskipped" -ne "$skipped" ]; then
+        echo "results: header and body disagree (header total=$total passed=$passed skipped=$skipped; body has $bodytotal cases, $bodypassed passed, $bodyskipped skipped)"
         GATE=2; return
     fi
     if [ "$total" -eq 0 ]; then
@@ -163,7 +183,7 @@ summarize_results() {
     # reports nothing; the root carries the same verdict. And the run's own result, when
     # it states one, has to be Passed: Inconclusive, Warning or anything else is not.
     if [ "$badsuites" -gt 0 ]; then
-        echo "results: a test suite is marked failed although no case is"
+        echo "results: a test suite did not pass although every case did"
         GATE=1; return
     fi
     if [ -n "$rootresult" ] && [ "$rootresult" != "Passed" ]; then

@@ -19,11 +19,24 @@ namespace Strada.Core.DotnetTests.Support
     /// </summary>
     public static class FrameworkReferences
     {
+        /// <summary>
+        /// Reports a missing piece of the toolchain. On a developer machine without Unity that
+        /// is an ignored test with the reason. Where the toolchain is promised — the Unity CI
+        /// job sets STRADA_REQUIRE_TOOLCHAIN=1 after building the host project — it is a
+        /// failure, so a broken lookup cannot turn the compilation checks into a green skip.
+        /// </summary>
+        public static void Missing(string reason)
+        {
+            if (Environment.GetEnvironmentVariable("STRADA_REQUIRE_TOOLCHAIN") == "1")
+                NUnit.Framework.Assert.Fail("toolchain required but unavailable: " + reason);
+            NUnit.Framework.Assert.Ignore(reason);
+        }
+
         public static List<MetadataReference> Require()
         {
             var bench = Environment.GetEnvironmentVariable("STRADA_BENCH_DIR");
             if (string.IsNullOrEmpty(bench) || !Directory.Exists(Path.Combine(bench, "Library", "ScriptAssemblies")))
-                NUnit.Framework.Assert.Ignore("STRADA_BENCH_DIR is not set to a host project with Library/ScriptAssemblies; generated-source compilation not checked.");
+                Missing("STRADA_BENCH_DIR is not set to a host project with Library/ScriptAssemblies; generated-source compilation not checked.");
 
             var editorDir = Environment.GetEnvironmentVariable("UNITY_EDITOR_DIR");
             if (string.IsNullOrEmpty(editorDir))
@@ -38,7 +51,7 @@ namespace Strada.Core.DotnetTests.Support
                 }
             }
             if (string.IsNullOrEmpty(editorDir) || !Directory.Exists(editorDir))
-                NUnit.Framework.Assert.Ignore("UNITY_EDITOR_DIR (or UNITY) does not point at a Unity installation; generated-source compilation not checked.");
+                Missing("UNITY_EDITOR_DIR (or UNITY) does not point at a Unity installation; generated-source compilation not checked.");
 
             var refs = new List<MetadataReference>();
 
@@ -50,11 +63,11 @@ namespace Strada.Core.DotnetTests.Support
                 refs.Add(MetadataReference.CreateFromFile(dll));
             }
             if (!refs.Any(r => r.Display != null && r.Display.EndsWith("Strada.Core.dll")))
-                NUnit.Framework.Assert.Ignore($"Strada.Core.dll not found under {scriptAssemblies}; open or compile the host project first.");
+                Missing($"Strada.Core.dll not found under {scriptAssemblies}; open or compile the host project first.");
 
             var coreModule = Directory.EnumerateFiles(editorDir, "UnityEngine.CoreModule.dll", SearchOption.AllDirectories).FirstOrDefault();
             if (coreModule == null)
-                NUnit.Framework.Assert.Ignore($"UnityEngine.CoreModule.dll not found under {editorDir}.");
+                Missing($"UnityEngine.CoreModule.dll not found under {editorDir}.");
             var engineDir = Path.GetDirectoryName(coreModule);
             foreach (var dll in Directory.GetFiles(engineDir, "UnityEngine*.dll"))
                 refs.Add(MetadataReference.CreateFromFile(dll));
@@ -63,7 +76,7 @@ namespace Strada.Core.DotnetTests.Support
                 .FirstOrDefault(p => p.Replace('\\', '/').Contains("/NetStandard/ref/"))
                 ?? Directory.EnumerateFiles(editorDir, "netstandard.dll", SearchOption.AllDirectories).FirstOrDefault();
             if (netstandard == null)
-                NUnit.Framework.Assert.Ignore($"netstandard.dll not found under {editorDir}.");
+                Missing($"netstandard.dll not found under {editorDir}.");
             refs.Add(MetadataReference.CreateFromFile(netstandard));
             // The facade forwards to these; Roslyn wants them present for some well-known types.
             foreach (var extra in Directory.GetFiles(Path.GetDirectoryName(netstandard), "*.dll"))

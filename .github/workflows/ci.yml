@@ -148,6 +148,9 @@ jobs:
           . ./Tools/ci/unity-env.sh
           export UNITY="$UNITY_EDITOR"
           export STRADA_BENCH_DIR="$PWD/BenchProject"
+          # The toolchain is present here by construction; a lookup that fails is a failure,
+          # not a skip.
+          export STRADA_REQUIRE_TOOLCHAIN=1
           dotnet test Tools/dotnet-tests~ --nologo
 
       - uses: actions/upload-artifact@v4

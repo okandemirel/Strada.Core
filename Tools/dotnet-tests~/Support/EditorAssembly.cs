@@ -23,7 +23,7 @@ namespace Strada.Core.DotnetTests.Support
 
             var bench = Environment.GetEnvironmentVariable("STRADA_BENCH_DIR");
             if (string.IsNullOrEmpty(bench) || !Directory.Exists(Path.Combine(bench, "Library", "ScriptAssemblies")))
-                NUnit.Framework.Assert.Ignore("STRADA_BENCH_DIR is not set to a host project with Library/ScriptAssemblies; editor templates not checked.");
+                FrameworkReferences.Missing("STRADA_BENCH_DIR is not set to a host project with Library/ScriptAssemblies; editor templates not checked.");
 
             var editorDir = Environment.GetEnvironmentVariable("UNITY_EDITOR_DIR");
             if (string.IsNullOrEmpty(editorDir))
@@ -37,7 +37,7 @@ namespace Strada.Core.DotnetTests.Support
                 }
             }
             if (string.IsNullOrEmpty(editorDir) || !Directory.Exists(editorDir))
-                NUnit.Framework.Assert.Ignore("UNITY_EDITOR_DIR (or UNITY) does not point at a Unity installation; editor templates not checked.");
+                FrameworkReferences.Missing("UNITY_EDITOR_DIR (or UNITY) does not point at a Unity installation; editor templates not checked.");
 
             _probe = FrameworkReferences.ProbeDirectories(bench, editorDir).Where(Directory.Exists).ToList();
             AppDomain.CurrentDomain.AssemblyResolve += (_, args) =>
@@ -53,7 +53,7 @@ namespace Strada.Core.DotnetTests.Support
 
             var path = Path.Combine(bench, "Library", "ScriptAssemblies", "Strada.Core.Editor.dll");
             if (!File.Exists(path))
-                NUnit.Framework.Assert.Ignore($"{path} not found; open or compile the host project first.");
+                FrameworkReferences.Missing($"{path} not found; open or compile the host project first.");
             try
             {
                 _editor = Assembly.LoadFrom(path);
@@ -62,7 +62,7 @@ namespace Strada.Core.DotnetTests.Support
             }
             catch (Exception e)
             {
-                NUnit.Framework.Assert.Ignore($"Strada.Core.Editor.dll could not be loaded outside Unity: {e.GetType().Name}: {e.Message}");
+                FrameworkReferences.Missing($"Strada.Core.Editor.dll could not be loaded outside Unity: {e.GetType().Name}: {e.Message}");
             }
             return _editor;
         }
