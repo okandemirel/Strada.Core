@@ -562,20 +562,44 @@ Note that Unity marks the CLI experimental; the batchmode fallback is kept for t
 ```bash
 # Build the host project once, then compile and run the suite
 ./Tools/ci/assemble-bench-project.sh "$PWD" /tmp/StradaBench
-./Tools/ci/compile.sh   /tmp/StradaBench            # fails on any compiler error
-./Tools/ci/run-tests.sh /tmp/StradaBench playmode   # prints total/passed/failed
+./Tools/ci/compile.sh   /tmp/StradaBench            # exit 1 on any compiler error
+./Tools/ci/run-tests.sh /tmp/StradaBench editmode   # Tests/Editor
+./Tools/ci/run-tests.sh /tmp/StradaBench playmode   # Tests/Runtime; prints total/passed/failed
 
 # Functional tests only
 ./Tools/ci/run-tests.sh /tmp/StradaBench playmode -testCategory "!Performance;!Benchmark"
 ```
 
-The tests live in an assembly that targets all platforms, so they run under
-`-testPlatform playmode`; `editmode` discovers none of them.
+The exit code of `run-tests.sh` is the verdict, in this order: Unity's own exit code when it
+is non-zero; `2` when the results file is missing or unparsable; `3` when zero tests ran (a
+host project without `testables`); `1` when any test failed or was inconclusive; `0`
+otherwise. `Tools/ci/tests/run-tests-gate.sh` proves every row of that table with stand-in
+Unity executables and needs no Unity at all.
+
+`Tests/Runtime` targets all platforms, so those tests run under `playmode`; `Tests/Editor`
+holds the `editmode` tests.
 
 Set `UNITY` to pin an exact editor executable, or `STRADA_UNITY_VERSION` to pick a different
-installed version, e.g. `STRADA_UNITY_VERSION=6000.0.58f1 ./Tools/ci/compile.sh /tmp/StradaBench`.
+installed version. Both are read by every script, and the version also steers the host
+project's `ProjectVersion.txt`, so export them once:
 
-**Test Coverage:** 564 tests, all passing.
+```bash
+export STRADA_UNITY_VERSION=6000.3.22f1
+export UNITY=/Applications/Unity/Hub/Editor/6000.3.22f1/Unity.app/Contents/MacOS/Unity
+```
+
+### Without Unity
+
+Two checks need only the .NET SDK pinned in `global.json`:
+
+```bash
+./Tools/ci/build-generators.sh verify   # the shipped analyzer DLL matches a fresh build
+./Tools/ci/build-generators.sh install  # rebuild it after changing a generator, then commit
+dotnet test Tools/dotnet-tests~         # unit tests for engine-free logic (e.g. PlaythroughVerdict)
+```
+
+The generator build is deterministic and path-mapped, so `verify` gives the same answer on
+every machine; CI runs it, the gate tests and the dotnet tests on every push.
 
 ---
 

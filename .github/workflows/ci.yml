@@ -1,25 +1,32 @@
 # Strada.Core CI
 #
-# SETUP REQUIRED before this can run — it has not been executed yet:
-#   1. Add repository secrets UNITY_SERVICE_ACCOUNT_ID and UNITY_SERVICE_ACCOUNT_SECRET.
-#      These are Unity service-account credentials, which is the documented way to
-#      authenticate an unattended runner; the interactive `unity auth login` cannot be
-#      used from CI.
+# Two tiers.
 #
-# This uses Unity's own CLI (shipped July 2026) rather than GameCI. That removes the
-# license-file activation dance and the dependency on GameCI publishing a Docker image
-# for the editor version we target: `unity test --allow-install` provisions the exact
-# version named in the project's ProjectVersion.txt. The CLI is still marked EXPERIMENTAL
-# by Unity, which is why the triggers below stay commented until someone has watched a
-# dispatch run end to end.
+#   Every push and pull request (no Unity, no secrets, seconds):
+#     generators   the checked-in source-generator DLL matches a fresh build
+#     dotnet       the CI scripts' own gate tests, and the Unity-free unit tests
+#     docs         documentation references scripts that exist
+#
+#   On demand (workflow_dispatch) until the Unity CLI is trusted:
+#     tests        synthesise a host project, compile the package, run editmode and
+#                  playmode tests through Unity's own CLI
+#
+# The Unity tier needs repository secrets UNITY_SERVICE_ACCOUNT_ID and
+# UNITY_SERVICE_ACCOUNT_SECRET (service-account credentials; the interactive
+# `unity auth login` cannot be used from CI). It uses Unity's own CLI (shipped July 2026)
+# rather than GameCI: `unity test --allow-install` provisions the exact version named in
+# the host project's ProjectVersion.txt. The CLI is still marked EXPERIMENTAL by Unity,
+# which is why that job stays manual until one dispatch run has been watched end to end.
+# Everything that does not need Unity runs automatically so a push that breaks the
+# generator, the scripts or the pure logic goes red on its own.
 #
 # Design notes:
 #   - The repository is a Unity *package*: no Assets/, no ProjectSettings/. Nothing can
-#     open it directly, so every job first synthesises a host project. The `testables`
-#     entry that script writes is mandatory — without it the Test Runner silently
-#     discovers zero tests and the run "passes".
-#   - The test assembly targets all platforms, so its tests are playmode tests.
-#     -testPlatform editmode finds none of them.
+#     open it directly, so the Unity job first synthesises a host project. The `testables`
+#     entry that script writes is mandatory — without it the Test Runner discovers zero
+#     tests, which run-tests.sh now reports as a failure (exit 3) rather than a pass.
+#   - Tests/Runtime targets all platforms, so those are playmode tests; Tests/Editor
+#     holds the editmode tests. Both modes run.
 #   - Timing assertions are NOT gated here. GitHub-hosted runners share physical cores
 #     and routinely vary 20-50% on identical code, so a wall-clock gate would be flaky
 #     and would get ignored. What IS gated is deterministic: compilation, correctness,
@@ -28,18 +35,12 @@
 
 name: ci
 
-# DEFERRED: manual-dispatch only for now. Re-enable automatic runs by restoring the
-# pull_request/push triggers below once UNITY_SERVICE_ACCOUNT_ID and
-# UNITY_SERVICE_ACCOUNT_SECRET are set and one dispatch run has been watched end to
-# end (the Unity CLI is experimental). Left on
-# workflow_dispatch rather than deleted so the pipeline can be tried on demand first —
-# with automatic triggers and no secrets, every push would simply go red.
 on:
   workflow_dispatch:
-  # pull_request:
-  #   branches: [main]
-  # push:
-  #   branches: [main]
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -60,25 +61,32 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          global-json-file: global.json
       # The shipped analyzer was once a stale binary built from an unrelated project,
-      # containing a generator the repository had since changed. Rebuilding and diffing
-      # makes that impossible to reintroduce silently.
-      - name: Rebuild generators
-        run: |
-          dotnet build SourceGeneration~/Strada.SourceGeneration.csproj \
-            -c Release -o /tmp/gen \
-            -p:RoslynPath="$(dirname "$(find / -name 'Microsoft.CodeAnalysis.CSharp.dll' -path '*Unity*' 2>/dev/null | head -1)")" \
-          || echo "::warning::Roslyn from a Unity install was unavailable on this runner; see Tools/ci/build-generators.sh"
-      - name: Fail if the checked-in analyzer is out of date
-        run: |
-          if [ -f /tmp/gen/Strada.SourceGeneration.dll ]; then
-            cmp -s /tmp/gen/Strada.SourceGeneration.dll Runtime/Analyzers/Strada.SourceGeneration.dll \
-              || { echo "::error::Runtime/Analyzers/Strada.SourceGeneration.dll differs from a fresh build. Run Tools/ci/build-generators.sh and commit."; exit 1; }
-          fi
+      # containing a generator the repository had since changed. `verify` builds into a
+      # temporary directory and compares byte for byte; it cannot pass by overwriting the
+      # file it checks, and a build failure is a failure, not a warning.
+      - name: Rebuild generators and compare with Runtime/Analyzers
+        run: ./Tools/ci/build-generators.sh verify
+
+  dotnet:
+    name: script gates and Unity-free tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      # run-tests.sh and compile.sh must turn every kind of failure into a non-zero exit.
+      # This drives both with stand-in Unity executables through every scenario.
+      - name: CI script gates
+        run: ./Tools/ci/tests/run-tests-gate.sh
+      - name: Unity-free unit tests
+        run: dotnet test Tools/dotnet-tests~ --nologo
 
   tests:
-    name: compile and test
+    name: compile and test (Unity)
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -100,8 +108,17 @@ jobs:
 
       # Correctness gate. Compilation failures surface here too: Unity exits non-zero
       # when any assembly fails to build, which is how the CS0619 errors that made this
-      # package uncompilable on Unity 6000.5 went unnoticed for so long.
-      - name: Run tests
+      # package uncompilable on Unity 6000.5 went unnoticed for so long. run-tests.sh
+      # passes that exit code through, and fails on its own for a missing results file,
+      # zero tests, or any failed test.
+      - name: Run editmode tests
+        env:
+          UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
+          UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
+        run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" editmode
+
+      - name: Run playmode tests
+        if: always()
         env:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
@@ -111,7 +128,12 @@ jobs:
         if: always()
         with:
           name: test-results
-          path: BenchProject/../test-playmode.xml
+          path: |
+            test-editmode.xml
+            test-playmode.xml
+            test-editmode.log
+            test-playmode.log
+          if-no-files-found: ignore
 
   docs:
     name: documentation references real APIs

@@ -35,7 +35,9 @@ cat > "$PROJ/Packages/manifest.json" <<JSON
     "com.unity.modules.ui": "1.0.0",
     "com.unity.modules.physics": "1.0.0",
     "com.unity.modules.animation": "1.0.0",
-    "com.unity.modules.unitywebrequest": "1.0.0"
+    "com.unity.modules.unitywebrequest": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.screencapture": "1.0.0"
   },
   "testables": [
     "com.strada.core"
