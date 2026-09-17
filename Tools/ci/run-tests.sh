@@ -113,16 +113,34 @@ summarize_results() {
         fi
     done
     is_count "$skipped" || skipped=0
-    # The counters are what the runner wrote in the header; the test-case elements are what
-    # actually happened. Trust the worse of the two.
-    badcases=$(xmllint --xpath "count(//test-case[@result!='Passed' and @result!='Skipped'])" "$xml" 2>/dev/null)
-    badcases=${badcases%%.*}
-    is_count "$badcases" || badcases=0
+    # The header is what the runner summarised; the test-case elements are what happened.
+    # Count the body and hold the two to each other: a header claiming a pass over an empty
+    # body, over a failed case, or over cases with no result at all is not a pass. An XPath
+    # that cannot be evaluated is a parse failure, not zero.
+    count() {
+        local n
+        n=$(xmllint --xpath "count($1)" "$xml" 2>/dev/null) || return 1
+        n=${n%%.*}
+        is_count "$n" || return 1
+        printf '%s' "$n"
+    }
+    local bodytotal bodypassed badsuites rootresult
+    bodytotal=$(count "//test-case") || { echo "results: could not count test cases ($xml)"; GATE=2; return; }
+    bodypassed=$(count "//test-case[@result='Passed']") || { echo "results: could not count passed cases ($xml)"; GATE=2; return; }
+    badcases=$(count "//test-case[not(@result='Passed') and not(@result='Skipped')]") || { echo "results: could not count failed cases ($xml)"; GATE=2; return; }
+    badsuites=$(count "//test-suite[@result='Failed' or @result='Error']") || { echo "results: could not count suites ($xml)"; GATE=2; return; }
+    rootresult=$(attr result)
     echo "total=$total passed=$passed failed=$failed skipped=$skipped inconclusive=$inconclusive duration=${duration:-?}s"
+    # A recorded failure is reported as a failure whatever the header says about it.
     if [ "$badcases" -gt 0 ]; then
-        xmllint --xpath "//test-case[@result!='Passed' and @result!='Skipped']/@fullname" "$xml" 2>/dev/null \
+        xmllint --xpath "//test-case[not(@result='Passed') and not(@result='Skipped')]/@fullname" "$xml" 2>/dev/null \
             | sed -E 's/^ *fullname="([^"]*)"/FAIL \1/'
         echo
+        GATE=1; return
+    fi
+    if [ "$bodytotal" -ne "$total" ] || [ "$bodypassed" -ne "$passed" ]; then
+        echo "results: header and body disagree (header total=$total passed=$passed; body has $bodytotal cases, $bodypassed passed)"
+        GATE=2; return
     fi
     if [ "$total" -eq 0 ]; then
         echo "results: zero tests ran — the host project is missing 'testables' or the platform filter found nothing"
@@ -133,6 +151,12 @@ summarize_results() {
         GATE=3; return
     fi
     if [ "$failed" -gt 0 ] || [ "$inconclusive" -gt 0 ] || [ "$badcases" -gt 0 ]; then
+        GATE=1; return
+    fi
+    # A fixture whose OneTimeSetUp threw fails as a suite while every case it holds
+    # reports nothing; the root carries the same verdict.
+    if [ "$badsuites" -gt 0 ] || [ "$rootresult" = "Failed" ] || [ "$rootresult" = "Error" ]; then
+        echo "results: a test suite or the run itself is marked failed although no case is"
         GATE=1; return
     fi
     GATE=0

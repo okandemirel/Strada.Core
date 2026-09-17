@@ -35,9 +35,17 @@ fi
 # Located errors (File.cs(12,5): error CS1002: ...), errors without a location
 # (error CS0006: metadata file not found, error CS2008: no source files) and Unity's own
 # summary lines. The old pattern required a file location and so missed the other two kinds.
-ERRS=$(grep -E '(^|[^A-Za-z])error CS[0-9]{4}:|Scripts have compiler errors|Compilation failed|error: Compilation' "$LOG" | sort -u)
-if [ -n "$ERRS" ]; then
-    echo "$ERRS"
+ERRS=$(grep -E '(^|[^A-Za-z])error CS[0-9]{4}:|Scripts have compiler errors|Compilation failed|error: Compilation' "$LOG")
+GREP_EXIT=$?
+# grep: 0 = matches, 1 = no matches, anything else = it could not read the log. A log that
+# cannot be read proves nothing, so that is a gate failure, not "no errors".
+if [ "$GREP_EXIT" -gt 1 ]; then
+    echo "could not read the editor log ($LOG); nothing proves the package compiled"
+    [ "$UNITY_EXIT" -ne 0 ] && exit "$UNITY_EXIT"
+    exit 2
+fi
+if [ "$GREP_EXIT" -eq 0 ]; then
+    printf '%s\n' "$ERRS" | sort -u
     [ "$UNITY_EXIT" -ne 0 ] && exit "$UNITY_EXIT"
     exit 1
 fi

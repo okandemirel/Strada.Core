@@ -15,27 +15,33 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/proj" "$WORK/bin" "$WORK/fixtures"
 
 # --- fixtures ------------------------------------------------------------------------------
-xml() { # name total passed failed inconclusive skipped [extra test-case xml]
+PASS1='<test-case id="1001" name="Passes" fullname="Strada.Core.Tests.Sample.Passes" result="Passed" />'
+xml() { # name total passed failed inconclusive skipped body-xml [root-result] [suite-result]
     cat > "$WORK/fixtures/$1.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
-<test-run id="2" testcasecount="$2" result="Passed" total="$2" passed="$3" failed="$4" inconclusive="$5" skipped="$6" asserts="0" duration="1.5">
-  <test-suite type="Assembly" name="Strada.Core.Tests.dll">
-    <test-case id="1001" name="Passes" fullname="Strada.Core.Tests.Sample.Passes" result="Passed" />
-    ${7:-}
+<test-run id="2" testcasecount="$2" result="${8:-Passed}" total="$2" passed="$3" failed="$4" inconclusive="$5" skipped="$6" asserts="0" duration="1.5">
+  <test-suite type="Assembly" name="Strada.Core.Tests.dll" result="${9:-Passed}">
+    $7
   </test-suite>
 </test-run>
 XML
 }
-xml ok 1 1 0 0 0
-xml failed 2 1 1 0 0 '<test-case id="1002" name="Fails" fullname="Strada.Core.Tests.Sample.Fails" result="Failed"><failure><message><![CDATA[expected 1 but was 2]]></message></failure></test-case>'
-xml inconclusive 2 1 0 1 0 '<test-case id="1003" name="Undecided" fullname="Strada.Core.Tests.Sample.Undecided" result="Inconclusive" />'
-xml zero 0 0 0 0 0
+xml ok 1 1 0 0 0 "$PASS1"
+xml failed 2 1 1 0 0 "$PASS1"'<test-case id="1002" name="Fails" fullname="Strada.Core.Tests.Sample.Fails" result="Failed"><failure><message><![CDATA[expected 1 but was 2]]></message></failure></test-case>' Failed Failed
+xml inconclusive 2 1 0 1 0 "$PASS1"'<test-case id="1003" name="Undecided" fullname="Strada.Core.Tests.Sample.Undecided" result="Inconclusive" />'
+xml zero 0 0 0 0 0 ''
 # A header that claims success over a body that records a failure: the body wins.
-xml lyingheader 2 2 0 0 0 '<test-case id="1004" name="Fails" fullname="Strada.Core.Tests.Sample.Fails" result="Failed" />'
+xml lyingheader 2 2 0 0 0 "$PASS1"'<test-case id="1004" name="Fails" fullname="Strada.Core.Tests.Sample.Fails" result="Failed" />'
 # Every test skipped: nothing was executed, which is the zero-test situation in disguise.
-xml allskipped 2 0 0 0 2 '<test-case id="1005" name="Skip" fullname="Strada.Core.Tests.Sample.Skip" result="Skipped" />'
+xml allskipped 2 0 0 0 2 '<test-case id="1005" name="Skip" fullname="a.Skip" result="Skipped" /><test-case id="1006" name="Skip2" fullname="a.Skip2" result="Skipped" />'
 # A number too large for the shell's integer comparison must not become a pass.
-xml huge 1 1 999999999999999999999999999999 0 0
+xml huge 1 1 999999999999999999999999999999 0 0 "$PASS1"
+# Header says one passed; the body is empty, holds only a skipped case, or a case with no result.
+xml emptybody 1 1 0 0 0 ''
+xml skippedbody 1 1 0 0 0 '<test-case id="1007" name="Skip" fullname="a.Skip" result="Skipped" />'
+xml noresult 1 1 0 0 0 '<test-case id="1008" name="Mystery" fullname="a.Mystery" />'
+# A fixture whose OneTimeSetUp threw: the suite is failed, its one case still says Passed.
+xml failedsuite 1 1 0 0 0 "$PASS1" Failed Failed
 printf '<?xml version="1.0"?>\n<test-run total="1" passed="1" failed="0"' > "$WORK/fixtures/broken.xml"
 # Complete opening tag, truncated body: well-formedness is the only thing that catches it.
 printf '<?xml version="1.0"?>\n<test-run total="1" passed="1" failed="0" inconclusive="0" skipped="0">\n<test-suite>' > "$WORK/fixtures/truncated.xml"
@@ -139,6 +145,10 @@ for branch in cli editor; do
     expect "$branch: exit 0, one failed"                    1  "$(run_gate $branch 0 failed)"
     expect "$branch: exit 0, one inconclusive"              1  "$(run_gate $branch 0 inconclusive)"
     expect "$branch: exit 0, header says pass, a case failed" 1 "$(run_gate $branch 0 lyingheader)"
+    expect "$branch: exit 0, header says pass, body empty"  2  "$(run_gate $branch 0 emptybody)"
+    expect "$branch: exit 0, header says pass, only skipped" 2 "$(run_gate $branch 0 skippedbody)"
+    expect "$branch: exit 0, a case with no result"         1  "$(run_gate $branch 0 noresult)"
+    expect "$branch: exit 0, suite failed, case passed"     1  "$(run_gate $branch 0 failedsuite)"
     expect "$branch: exit 0, valid single-quoted XML"       0  "$(run_gate $branch 0 singlequoted)"
 done
 
@@ -164,6 +174,18 @@ expect "compile: exit 1, CS1002 in log"                     1  "$(run_compile 1 
 expect "compile: exit 7, clean log"                         7  "$(run_compile 7 compile-ok.log)"
 expect "compile: exit 0, no log written"                    1  "$(run_compile 0 '')"
 expect "compile: exit 0, empty log"                         1  "$(run_compile 0 compile-empty.log)"
+# A log that exists but cannot be read proves nothing (skipped when running as root, who can read anything).
+if [ "$(id -u)" -ne 0 ]; then
+    printf 'Compilation succeeded\n' > "$WORK/fixtures/compile-unreadable.log"
+    chmod 000 "$WORK/fixtures/compile-unreadable.log"
+    # The stand-in editor copies the fixture with cp, which needs to read it; hand the script
+    # the unreadable file as the log path directly instead.
+    FAKE_EXIT=0 FAKE_LOG= STRADA_UNITY_CLI= UNITY="$WORK/bin/editor" \
+        "$CI_DIR/compile.sh" "$WORK/proj" "$WORK/fixtures/compile-unreadable.log" >"$WORK/last.out" 2>&1
+    rc=$?
+    chmod 644 "$WORK/fixtures/compile-unreadable.log"
+    expect "compile: exit 0, log unreadable"                1  "$rc"
+fi
 
 echo
 if [ "$fails" -eq 0 ]; then
