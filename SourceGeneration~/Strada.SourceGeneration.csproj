@@ -29,6 +29,19 @@
     <!-- Deterministic output so a rebuild that changes nothing produces an identical DLL,
          which is what lets CI diff the checked-in binary against a fresh build. -->
     <Deterministic>true</Deterministic>
+    <!-- Deterministic alone still bakes the absolute source directory into the assembly, so
+         a build on another machine (or CI's checkout path) differed from the checked-in DLL
+         and the comparison could never pass. Mapping the repository root to a fixed name
+         makes the output the same from any path. -->
+    <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..'))</RepoRoot>
+    <PathMap>$(RepoRoot)=/_/</PathMap>
+    <!-- The SDK appends the git commit to AssemblyInformationalVersion when it finds a
+         repository, so the bytes changed with every commit and a build from a plain copy
+         differed from a build inside the clone. The analyzer's version is the package's
+         business, not the commit's. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
     <DebugType>none</DebugType>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
     <!-- The generators are analyzers; they must not drag a runtime dependency along. -->
