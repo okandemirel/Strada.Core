@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 
 namespace Strada.Core.ECS.World
 {
-    public sealed class SystemScheduler : IDisposable
+    public sealed class SystemScheduler : IDisposable, ISystemTimingSource
     {
         private readonly List<ISystem>[] _systemsByPhase;
         private readonly List<ISystem> _allSystems;
@@ -143,7 +143,19 @@ namespace Strada.Core.ECS.World
                 long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
                 _lastExecutionTimes[systems[i].GetType()] =
                     elapsed * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                _lastExecutionFrame = UnityEngine.Time.frameCount;
 #endif
+            }
+        }
+
+        /// <inheritdoc/>
+        public void CollectSystems(List<(Type type, UpdatePhase phase)> output)
+        {
+            for (int phase = 0; phase < _systemsByPhase.Length; phase++)
+            {
+                var systems = _systemsByPhase[phase];
+                for (int i = 0; i < systems.Count; i++)
+                    output.Add((systems[i].GetType(), (UpdatePhase)phase));
             }
         }
 
@@ -175,9 +187,15 @@ namespace Strada.Core.ECS.World
 #endif
         }
 
-#if UNITY_EDITOR
+        // Kept in every build so ISystemTimingSource is one contract: outside the editor the
+        // dictionary simply never fills.
         private readonly Dictionary<Type, double> _lastExecutionTimes = new Dictionary<Type, double>();
+        private int _lastExecutionFrame = -1;
+
+        /// <inheritdoc/>
         public IReadOnlyDictionary<Type, double> LastExecutionTimes => _lastExecutionTimes;
-#endif
+
+        /// <inheritdoc/>
+        public int LastExecutionFrame => _lastExecutionFrame;
     }
 }

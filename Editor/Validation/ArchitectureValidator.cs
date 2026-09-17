@@ -94,14 +94,30 @@ namespace Strada.Core.Editor.Validation
         }
 
         /// <summary>
+        /// An assembly is validated when it can contain Strada code at all: it references
+        /// Strada.Core, or it is one of the default assemblies. Matching on "Strada" in the
+        /// assembly name skipped every generated module (Game.Modules.Inventory and the like),
+        /// so ValidateAll found nothing in exactly the code the generator produces (ED-04).
+        /// </summary>
+        public static bool IsCandidateAssembly(System.Reflection.Assembly assembly)
+        {
+            var name = assembly.GetName().Name;
+            if (name == "Strada.Core" || name.StartsWith("Strada.", StringComparison.Ordinal) || name.StartsWith("Assembly-CSharp", StringComparison.Ordinal))
+                return true;
+            foreach (var reference in assembly.GetReferencedAssemblies())
+            {
+                if (reference.Name == "Strada.Core") return true;
+            }
+            return false;
+        }
+
+        /// <summary>
         /// Validates all Strada-related types in the current domain.
         /// </summary>
         public IEnumerable<ValidationIssue> ValidateAll()
         {
             var assemblies = AppDomain.CurrentDomain.GetAssemblies()
-                .Where(a => !a.IsDynamic && 
-                           (a.FullName.Contains("Strada") || 
-                            a.FullName.Contains("Assembly-CSharp")));
+                .Where(a => !a.IsDynamic && IsCandidateAssembly(a));
 
             foreach (var assembly in assemblies)
             {

@@ -96,6 +96,20 @@ namespace Strada.Core.Communication
         // disposed bus. Matches Container._disposed.
         private volatile bool _disposed;
 
+        // Set by editor tooling (the Bus Debugger) to see every message; null in a game.
+        private IMessageObserver _observer;
+
+        /// <summary>
+        /// An observer told about every event, signal and query this bus dispatches; see
+        /// <see cref="IMessageObserver"/>. Null when nothing is watching, which costs one null
+        /// check per message.
+        /// </summary>
+        public IMessageObserver Observer
+        {
+            get => Volatile.Read(ref _observer);
+            set => Volatile.Write(ref _observer, value);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Send<TSignal>(ref TSignal signal) where TSignal : struct
         {
@@ -107,12 +121,15 @@ namespace Strada.Core.Communication
             // nulls the element of this very array, so re-reading it after the null test
             // could hand us a null delegate to invoke.
             var handler = id < handlers.Length ? handlers[id] as Action<TSignal> : null;
+            var observer = Volatile.Read(ref _observer);
             if (handler != null)
             {
                 handler(signal);
+                observer?.OnSignal(typeof(TSignal), signal, true);
                 return;
             }
 
+            observer?.OnSignal(typeof(TSignal), signal, false);
             ThrowHandlerNotFoundException<TSignal>("signal");
         }
 
@@ -131,9 +148,20 @@ namespace Strada.Core.Communication
             var handlers = Volatile.Read(ref _queryHandlers);
             // Single load of the slot — see Send for why a second read is unsafe.
             var handler = id < handlers.Length ? handlers[id] as IQueryHandler<TQuery, TResult> : null;
+            var observer = Volatile.Read(ref _observer);
             if (handler != null)
-                return handler.Handle(ref query);
+            {
+                if (observer == null)
+                    return handler.Handle(ref query);
 
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                var result = handler.Handle(ref query);
+                observer.OnQuery(typeof(TQuery), query,
+                    (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, true);
+                return result;
+            }
+
+            observer?.OnQuery(typeof(TQuery), query, 0, false);
             ThrowHandlerNotFoundException<TQuery>("query");
             return default;
         }
@@ -151,10 +179,11 @@ namespace Strada.Core.Communication
 
             var id = EventTypeId<TEvent>.Id;
             var channels = Volatile.Read(ref _eventChannels);
-            if (id >= channels.Length) return;
-
-            var channel = channels[id] as EventChannel<TEvent>;
+            var channel = id < channels.Length ? channels[id] as EventChannel<TEvent> : null;
             channel?.Publish(ref message);
+
+            var observer = Volatile.Read(ref _observer);
+            observer?.OnEvent(typeof(TEvent), message, channel?.Count ?? 0);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -353,12 +382,15 @@ namespace Strada.Core.Communication
             var handler = id < handlers.Length
                 ? handlers[id] as Func<TSignal, CancellationToken, ValueTask>
                 : null;
+            var observer = Volatile.Read(ref _observer);
             if (handler != null)
             {
                 await handler(signal, cancellationToken);
+                observer?.OnSignal(typeof(TSignal), signal, true);
                 return;
             }
 
+            observer?.OnSignal(typeof(TSignal), signal, false);
             ThrowHandlerNotFoundException<TSignal>("async signal");
         }
 
@@ -419,9 +451,20 @@ namespace Strada.Core.Communication
             var handler = id < handlers.Length
                 ? handlers[id] as Func<TQuery, CancellationToken, ValueTask<TResult>>
                 : null;
+            var observer = Volatile.Read(ref _observer);
             if (handler != null)
-                return await handler(query, cancellationToken);
+            {
+                if (observer == null)
+                    return await handler(query, cancellationToken);
 
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                var result = await handler(query, cancellationToken);
+                observer.OnQuery(typeof(TQuery), query,
+                    (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency, true);
+                return result;
+            }
+
+            observer?.OnQuery(typeof(TQuery), query, 0, false);
             ThrowHandlerNotFoundException<TQuery>("async query");
             return default;
         }

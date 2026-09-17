@@ -120,6 +120,14 @@ namespace Strada.Core.Editor.HotReload
         public int EntityIndex { get; set; }
 
         /// <summary>
+        /// The entity's version at capture time. Restore matches index AND version: a service
+        /// that destroyed the entity and created another during OnConfigReloaded gets the
+        /// same index back, and matching on the index alone wrote the old entity's components
+        /// onto the new one (EDX-02).
+        /// </summary>
+        public int EntityVersion { get; set; }
+
+        /// <summary>
         /// Component data keyed by component type name.
         /// </summary>
         public Dictionary<string, object> Components { get; set; } = new Dictionary<string, object>();

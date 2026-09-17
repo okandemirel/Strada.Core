@@ -18,7 +18,7 @@ namespace Strada.Core.Modules
     /// based on ModuleConfig definitions. Replaces direct SystemScheduler usage
     /// for modular system configuration.
     /// </summary>
-    public sealed class SystemRunner : IDisposable
+    public sealed class SystemRunner : IDisposable, ISystemTimingSource
     {
         private readonly List<SystemInstance>[] _systemsByPhase;
         private readonly List<SystemInstance> _allSystems;
@@ -36,6 +36,26 @@ namespace Strada.Core.Modules
 
         /// <summary>The systems whose Initialize threw; empty when every system came up.</summary>
         public IReadOnlyList<string> InitializationFailures => _initializationFailures;
+
+        private readonly Dictionary<Type, double> _lastExecutionTimes = new Dictionary<Type, double>();
+        private int _lastExecutionFrame = -1;
+
+        /// <inheritdoc/>
+        public IReadOnlyDictionary<Type, double> LastExecutionTimes => _lastExecutionTimes;
+
+        /// <inheritdoc/>
+        public int LastExecutionFrame => _lastExecutionFrame;
+
+        /// <inheritdoc/>
+        public void CollectSystems(List<(Type type, UpdatePhase phase)> output)
+        {
+            for (int phase = 0; phase < _systemsByPhase.Length; phase++)
+            {
+                var systems = _systemsByPhase[phase];
+                for (int i = 0; i < systems.Count; i++)
+                    output.Add((systems[i].System.GetType(), (UpdatePhase)phase));
+            }
+        }
 
         /// <summary>
         /// Wrapper that holds system instance along with its configuration.
@@ -282,7 +302,17 @@ namespace Strada.Core.Modules
             {
                 try
                 {
+#if UNITY_EDITOR
+                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
                     systems[i].System.Update(deltaTime);
+#if UNITY_EDITOR
+                    // Same measurement the World's SystemScheduler takes, so the profiler and
+                    // dashboard see the bootstrapper's systems too (EDX-03).
+                    _lastExecutionTimes[systems[i].System.GetType()] =
+                        (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    _lastExecutionFrame = UnityEngine.Time.frameCount;
+#endif
                 }
                 catch (Exception ex)
                 {
@@ -311,6 +341,7 @@ namespace Strada.Core.Modules
         {
             if (_disposed) return;
             _disposed = true;
+            _lastExecutionTimes.Clear();
 
             for (int i = _allSystems.Count - 1; i >= 0; i--)
             {

@@ -132,48 +132,19 @@ namespace Strada.Core.Editor.ModuleGenerator
                     continue;
                 }
 
-                bool alreadyRegistered = false;
-                for (int i = 0; i < modulesProperty.arraySize; i++)
+                var outcome = ModuleRegistration.Register(serializedObj, moduleConfig);
+                switch (outcome)
                 {
-                    var element = modulesProperty.GetArrayElementAtIndex(i);
-                    var configProp = element.FindPropertyRelative("_moduleConfig");
-                    if (configProp != null && configProp.objectReferenceValue == moduleConfig)
-                    {
-                        alreadyRegistered = true;
+                    case ModuleRegistration.Outcome.AlreadyRegistered:
+                        Debug.Log($"[StradaGenerator] Module already registered in: {path}");
                         break;
-                    }
+                    case ModuleRegistration.Outcome.Registered:
+                        Debug.Log($"[StradaGenerator] Registered {data.ModuleName} module in: {path}");
+                        break;
+                    default:
+                        Debug.LogError($"[StradaGenerator] Could not register {data.ModuleName} in {path}: the serialized layout of ModuleEntry is not the one this code expects ({outcome}).");
+                        break;
                 }
-
-                if (alreadyRegistered)
-                {
-                    Debug.Log($"[StradaGenerator] Module already registered in: {path}");
-                    continue;
-                }
-
-                modulesProperty.arraySize++;
-                var newElement = modulesProperty.GetArrayElementAtIndex(modulesProperty.arraySize - 1);
-
-                var newConfigProp = newElement.FindPropertyRelative("_moduleConfig");
-                if (newConfigProp != null)
-                {
-                    newConfigProp.objectReferenceValue = moduleConfig;
-                }
-
-                var enabledProp = newElement.FindPropertyRelative("_enabled");
-                if (enabledProp != null)
-                {
-                    enabledProp.boolValue = true;
-                }
-
-                var priorityProp = newElement.FindPropertyRelative("_priority");
-                if (priorityProp != null)
-                {
-                    priorityProp.intValue = modulesProperty.arraySize * 10;
-                }
-
-                serializedObj.ApplyModifiedProperties();
-
-                Debug.Log($"[StradaGenerator] Registered {data.ModuleName} module in: {path}");
             }
 
             AssetDatabase.SaveAssets();
@@ -208,5 +179,56 @@ namespace Strada.Core.Editor.ModuleGenerator
 
             return null;
         }
+    }
+
+    /// <summary>
+    /// Adds a ModuleConfig to a GameBootstrapperConfig's module list through its serialized
+    /// representation. The field names are those of <see cref="ModuleEntry"/> — <c>_config</c>
+    /// and <c>_enabled</c> — and the assignment is verified before anything is applied. The
+    /// previous code looked up <c>_moduleConfig</c> and <c>_priority</c>, neither of which
+    /// exists, silently skipped both, grew the array by one empty entry and still reported
+    /// "Registered" (ED-05).
+    /// </summary>
+    public static class ModuleRegistration
+    {
+        public enum Outcome { Registered, AlreadyRegistered, NoModulesProperty, NoConfigField, AssignmentFailed }
+
+        public static Outcome Register(SerializedObject bootstrapperConfig, ModuleConfig moduleConfig)
+        {
+            var modulesProperty = bootstrapperConfig.FindProperty("_modules");
+            if (modulesProperty == null || !modulesProperty.isArray)
+                return Outcome.NoModulesProperty;
+
+            for (int i = 0; i < modulesProperty.arraySize; i++)
+            {
+                var configProp = modulesProperty.GetArrayElementAtIndex(i).FindPropertyRelative("_config");
+                if (configProp == null) return Outcome.NoConfigField;
+                if (configProp.objectReferenceValue == moduleConfig) return Outcome.AlreadyRegistered;
+            }
+
+            int index = modulesProperty.arraySize;
+            modulesProperty.arraySize++;
+            var element = modulesProperty.GetArrayElementAtIndex(index);
+            var newConfig = element.FindPropertyRelative("_config");
+            var enabled = element.FindPropertyRelative("_enabled");
+            if (newConfig == null || enabled == null)
+            {
+                modulesProperty.arraySize--;
+                return Outcome.NoConfigField;
+            }
+
+            newConfig.objectReferenceValue = moduleConfig;
+            enabled.boolValue = true;
+
+            if (newConfig.objectReferenceValue != moduleConfig)
+            {
+                modulesProperty.arraySize--;
+                return Outcome.AssignmentFailed;
+            }
+
+            bootstrapperConfig.ApplyModifiedProperties();
+            return Outcome.Registered;
+        }
+
     }
 }

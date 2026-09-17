@@ -252,43 +252,26 @@ namespace Strada.Core.Editor.DataProviders
 
             try
             {
-                var scheduler = world.SystemScheduler;
-                if (scheduler == null)
-                    return systems;
+                // The World's scheduler and, when a bootstrapper is running, its SystemRunner:
+                // the systems a module config declares run there and never appeared in this
+                // list, so the dashboard showed an empty world for a bootstrapped game (EDX-03).
+                var collected = new List<(Type type, RuntimeUpdatePhase phase)>();
+                var sources = new List<Strada.Core.ECS.World.ISystemTimingSource>();
+                if (world.SystemScheduler != null) sources.Add(world.SystemScheduler);
+                var runner = Strada.Core.Bootstrap.GameBootstrapper.Systems;
+                if (runner != null && Strada.Core.Bootstrap.GameBootstrapper.World == world) sources.Add(runner);
 
-                // SystemScheduler groups systems in a List<ISystem>[] indexed by UpdatePhase.
-                // The field previously reflected here, "_systems", does not exist, so the list
-                // and SystemCount were always empty. Reading the per-phase array also gives us
-                // the real phase instead of hardcoding Update.
-                var systemsByPhaseField = scheduler.GetType().GetField("_systemsByPhase",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-
-                if (!(systemsByPhaseField?.GetValue(scheduler) is System.Collections.IList[] systemsByPhase))
+                foreach (var source in sources)
                 {
-                    if (!_systemsFieldWarningLogged)
+                    collected.Clear();
+                    source.CollectSystems(collected);
+                    foreach (var (type, phase) in collected)
                     {
-                        _systemsFieldWarningLogged = true;
-                        Debug.LogWarning("[WorldDataProvider] SystemScheduler._systemsByPhase not found; the system list will be empty.");
-                    }
-                    return systems;
-                }
-
-                for (int phaseIndex = 0; phaseIndex < systemsByPhase.Length; phaseIndex++)
-                {
-                    var phaseSystems = systemsByPhase[phaseIndex];
-                    if (phaseSystems == null) continue;
-
-                    var phase = ToEditorPhase((RuntimeUpdatePhase)phaseIndex);
-
-                    foreach (var system in phaseSystems)
-                    {
-                        if (system == null) continue;
-
                         systems.Add(new Models.SystemInfo
                         {
-                            SystemType = system.GetType(),
-                            Name = system.GetType().Name,
-                            Phase = phase,
+                            SystemType = type,
+                            Name = type.Name,
+                            Phase = ToEditorPhase(phase),
                             IsEnabled = true
                         });
                     }

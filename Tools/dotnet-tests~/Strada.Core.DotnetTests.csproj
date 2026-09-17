@@ -22,13 +22,16 @@
     <IsTestProject>true</IsTestProject>
     <RootNamespace>Strada.Core.DotnetTests</RootNamespace>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
-    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <NoWarn>$(NoWarn);CS1591;CS8632;RS1036;RS2008</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
     <!-- Package sources under test. Each must compile without UnityEngine. -->
     <Compile Include="../../Runtime/Play/PlaythroughVerdict.cs" Link="Runtime/Play/PlaythroughVerdict.cs" />
     <Compile Include="../../Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" Link="Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" />
+    <!-- The factory generator itself, so its diagnostics can be exercised through a
+         CSharpGeneratorDriver without a Unity project. -->
+    <Compile Include="../../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="SourceGenerationECS/StradaFactoryGenerator.cs" />
     <!-- Tests -->
     <Compile Include="**/*Tests.cs" />
     <Compile Include="Support/*.cs" />

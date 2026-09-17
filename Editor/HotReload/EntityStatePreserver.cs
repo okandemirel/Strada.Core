@@ -42,6 +42,7 @@ namespace Strada.Core.Editor.HotReload
                     var entitySnapshot = new EntityStateSnapshot
                     {
                         EntityIndex = entityIndex,
+                        EntityVersion = entityManager.GetEntity(entityIndex).Version,
                         Components = new Dictionary<string, object>()
                     };
 
@@ -108,16 +109,21 @@ namespace Strada.Core.Editor.HotReload
             var restoredCount = 0;
             var failedCount = 0;
 
-            var activeEntities = new HashSet<int>(entityManager.GetAllEntities());
-            
+            var skippedCount = 0;
+
             foreach (var entitySnapshot in snapshot.Entities)
             {
                 try
                 {
                     var entityIndex = entitySnapshot.EntityIndex;
 
-                    if (!activeEntities.Contains(entityIndex))
+                    // The full identity, not the index: an entity destroyed and re-created
+                    // during the reload reuses the index with a new version and must not
+                    // receive the old entity's values.
+                    var captured = new Entity(entityIndex, entitySnapshot.EntityVersion);
+                    if (!entityManager.Exists(captured))
                     {
+                        skippedCount++;
                         continue;
                     }
 
@@ -185,11 +191,11 @@ namespace Strada.Core.Editor.HotReload
                 }
             }
             
-            if (failedCount > 0)
+            if (failedCount > 0 || skippedCount > 0)
             {
-                Debug.LogWarning($"[EntityStatePreserver] Restored {restoredCount} entities, {failedCount} failures");
+                Debug.LogWarning($"[EntityStatePreserver] Restored {restoredCount} entities, {failedCount} failures, {skippedCount} no longer present (destroyed or re-created during the reload)");
             }
-            
+
             return failedCount == 0;
         }
         

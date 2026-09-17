@@ -57,6 +57,25 @@ namespace Strada.SourceGeneration
             DiagnosticSeverity.Warning,
             isEnabledByDefault: true);
 
+        // The two cases below used to pass extraction and produce a factory that did not
+        // compile (CS1620 for a ref/in/out parameter, CS0122 for a private nested type), with
+        // no diagnostic pointing at the reason (SG-02).
+        private static readonly DiagnosticDescriptor ByRefParameterRule = new(
+            "STRADA005",
+            "Auto-registered type takes a constructor parameter by reference",
+            "'{0}' has no public constructor whose parameters are all passed by value ('{1}' is ref/in/out, which a container cannot supply), so no factory is generated for it",
+            DiagnosticCategory,
+            DiagnosticSeverity.Warning,
+            isEnabledByDefault: true);
+
+        private static readonly DiagnosticDescriptor NotAccessibleRule = new(
+            "STRADA006",
+            "Auto-registered type is not accessible to the generated factory",
+            "'{0}' or one of its containing types is private or protected; the generated factory lives in namespace Strada.Generated and cannot reach it, so no factory is generated for it",
+            DiagnosticCategory,
+            DiagnosticSeverity.Warning,
+            isEnabledByDefault: true);
+
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             // ForAttributeWithMetadataName lets Roslyn filter by attribute name itself instead of
@@ -155,6 +174,14 @@ namespace Strada.SourceGeneration
             if (IsGenericOrNestedInGeneric(symbol))
                 return ExtractionResult.Failure(OpenGenericRule, location, displayName);
 
+            // Internal is fine: the factory is emitted into the same compilation. Private or
+            // protected anywhere up the containing chain is not.
+            for (INamedTypeSymbol? t = symbol; t != null; t = t.ContainingType)
+            {
+                if (t.DeclaredAccessibility != Accessibility.Public && t.DeclaredAccessibility != Accessibility.Internal)
+                    return ExtractionResult.Failure(NotAccessibleRule, location, displayName);
+            }
+
             var attrName = attributeData.AttributeClass.ToDisplayString();
             var lifetime = ServiceLifetime.Transient;
             string? interfaceType = null;
@@ -207,26 +234,38 @@ namespace Strada.SourceGeneration
             // actually satisfy rather than blindly taking the largest one.
             IMethodSymbol? constructor = null;
             IParameterSymbol? unresolvable = null;
+            IParameterSymbol? byRef = null;
 
             foreach (var candidate in publicConstructors)
             {
                 var valueTypeParameter = candidate.Parameters.FirstOrDefault(p => !p.Type.IsReferenceType);
-                if (valueTypeParameter == null)
+                if (valueTypeParameter != null)
                 {
-                    constructor = candidate;
-                    break;
+                    unresolvable ??= valueTypeParameter;
+                    continue;
                 }
 
-                unresolvable ??= valueTypeParameter;
+                // `new Foo(c.Resolve<T>())` cannot pass a resolved value by ref/in/out.
+                var byRefParameter = candidate.Parameters.FirstOrDefault(p => p.RefKind != RefKind.None);
+                if (byRefParameter != null)
+                {
+                    byRef ??= byRefParameter;
+                    continue;
+                }
+
+                constructor = candidate;
+                break;
             }
 
             if (constructor == null)
             {
+                if (byRef != null && unresolvable == null)
+                    return ExtractionResult.Failure(ByRefParameterRule, location, displayName, byRef.Name);
                 return ExtractionResult.Failure(
                     ValueTypeDependencyRule,
                     location,
                     displayName,
-                    unresolvable!.Type.ToDisplayString());
+                    (unresolvable ?? byRef)!.Type.ToDisplayString());
             }
 
             var dependencies = constructor.Parameters

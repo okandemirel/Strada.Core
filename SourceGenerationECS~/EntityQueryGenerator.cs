@@ -117,6 +117,14 @@ namespace Strada.SourceGeneration
             }
             sb.AppendLine(";");
 
+            // The same development-time guard the hand-written 1-8 component queries carry:
+            // a structural change made from inside the callback (an Add or Remove on one of
+            // the iterated storages) is detected after each call. Without it the generated
+            // 9-16 component queries kept iterating with a stale count and stale pointers
+            // where the smaller queries threw (SG-01).
+            for (int i = 1; i <= n; i++)
+                sb.AppendLine($"            int g{i} = set{i}.StructuralVersion;");
+
             sb.AppendLine("            unsafe {");
             sb.AppendLine("                int min = c1, idx = 0;");
             for (int i = 2; i <= n; i++)
@@ -162,6 +170,9 @@ namespace Strada.SourceGeneration
             sb.Append("                    action(e");
             for (int i = 1; i <= n; i++) sb.Append($", ref *(set{i}.GetDataPtr() + d{i})");
             sb.AppendLine(");");
+
+            for (int i = 1; i <= n; i++)
+                sb.AppendLine($"                    QueryGuard.Check(g{i}, set{i}.StructuralVersion);");
 
             sb.AppendLine("                }");
             sb.AppendLine("            }");

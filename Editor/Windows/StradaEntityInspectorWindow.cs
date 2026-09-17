@@ -1015,21 +1015,10 @@ namespace Strada.Core.Editor.Windows
                     BindingFlags.Public | BindingFlags.Instance,
                     null, Type.EmptyTypes, null);
 
-                if (createMethod != null)
-                {
-                    var newEntityId = createMethod.Invoke(entityManager, null);
-                    Debug.Log($"[EntityInspector] Created entity: {newEntityId}");
-                    RefreshEntityList();
-
-                    if (newEntityId is int id)
-                    {
-                        _selectedEntityId = id;
-                    }
-                }
-                else
-                {
-                    Debug.LogWarning("[EntityInspector] CreateEntity method not found on EntityManager.");
-                }
+                var newEntityId = EntityInspectorOps.CreateEntity(entityManager);
+                Debug.Log($"[EntityInspector] Created entity: {newEntityId}");
+                RefreshEntityList();
+                _selectedEntityId = newEntityId;
             }
             catch (Exception ex)
             {
@@ -1048,13 +1037,8 @@ namespace Strada.Core.Editor.Windows
                     return;
                 }
 
-                var destroyMethod = typeof(EntityManager).GetMethod("DestroyEntity",
-                    BindingFlags.Public | BindingFlags.Instance,
-                    null, new[] { typeof(int) }, null);
-
-                if (destroyMethod != null)
+                if (EntityInspectorOps.TryDestroyEntity(entityManager, entityId))
                 {
-                    destroyMethod.Invoke(entityManager, new object[] { entityId });
                     Debug.Log($"[EntityInspector] Destroyed entity: {entityId}");
 
                     _bookmarkedEntities.Remove(entityId);
@@ -1068,7 +1052,7 @@ namespace Strada.Core.Editor.Windows
                 }
                 else
                 {
-                    Debug.LogWarning("[EntityInspector] DestroyEntity(int) method not found on EntityManager.");
+                    Debug.LogWarning($"[EntityInspector] No live entity at index {entityId}.");
                 }
             }
             catch (Exception ex)
@@ -1184,17 +1168,7 @@ namespace Strada.Core.Editor.Windows
             {
                 var entityManager = World.Current?.EntityManager;
                 if (entityManager == null) return 0;
-
-                if (_cachedEntityVersionsField == null)
-                {
-                    _cachedEntityVersionsField = typeof(EntityManager).GetField("_entityVersions",
-                        BindingFlags.NonPublic | BindingFlags.Instance);
-                }
-
-                if (_cachedEntityVersionsField?.GetValue(entityManager) is Dictionary<int, int> versions)
-                {
-                    return versions.TryGetValue(entityId, out var version) ? version : 0;
-                }
+                return EntityInspectorOps.VersionOf(entityManager, entityId);
             }
             catch { }
 

@@ -998,40 +998,24 @@ namespace Strada.Core.Editor.Windows
             Repaint();
         }
 
+        private readonly List<(Type type, ECS.World.UpdatePhase phase)> _systemScratch = new List<(Type, ECS.World.UpdatePhase)>();
+        // The frame each source was last sampled at, so a source that has not run since is
+        // not recorded again as if it had.
+        private readonly Dictionary<ECS.World.ISystemTimingSource, int> _sampledFrames = new Dictionary<ECS.World.ISystemTimingSource, int>();
+
         private void RefreshSystemList()
         {
-            if (World.Current == null) return;
-
-            var scheduler = World.Current.SystemScheduler;
-            if (scheduler == null) return;
-
             try
             {
-                var schedulerType = scheduler.GetType();
-                var systemsByPhaseField = schedulerType.GetField("_systemsByPhase",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-
-                if (systemsByPhaseField != null)
+                // Every runner the editor can see — the World's scheduler AND the
+                // bootstrapper's SystemRunner — through the typed contract rather than a
+                // reflected private field of one of them (EDX-03).
+                foreach (var source in Profiling.SystemTimingSources.All())
                 {
-                    var systemsByPhase = systemsByPhaseField.GetValue(scheduler) as System.Collections.IList[];
-                    if (systemsByPhase != null)
-                    {
-                        for (int phaseIndex = 0; phaseIndex < systemsByPhase.Length; phaseIndex++)
-                        {
-                            var systems = systemsByPhase[phaseIndex];
-                            if (systems == null) continue;
-
-                            var phase = ConvertToEditorPhase((ECS.World.UpdatePhase)phaseIndex);
-
-                            foreach (var system in systems)
-                            {
-                                if (system != null)
-                                {
-                                    _profiler.RegisterSystem(system.GetType(), phase);
-                                }
-                            }
-                        }
-                    }
+                    _systemScratch.Clear();
+                    source.CollectSystems(_systemScratch);
+                    foreach (var (type, phase) in _systemScratch)
+                        _profiler.RegisterSystem(type, ConvertToEditorPhase(phase));
                 }
             }
             catch (Exception ex)
@@ -1054,17 +1038,19 @@ namespace Strada.Core.Editor.Windows
 
         private void CollectTimingSamples()
         {
-            if (World.Current == null) return;
-
-            var scheduler = World.Current.SystemScheduler;
-            if (scheduler == null) return;
-
             try
             {
-                var executionTimes = scheduler.LastExecutionTimes;
-                foreach (var kvp in executionTimes)
+                foreach (var source in Profiling.SystemTimingSources.All())
                 {
-                    _profiler.RecordSample(kvp.Key, kvp.Value);
+                    // One sample per execution: the editor loop polls faster than the game
+                    // may run, and re-recording the same frame's numbers inflated the stats.
+                    var frame = source.LastExecutionFrame;
+                    if (frame < 0) continue;
+                    if (_sampledFrames.TryGetValue(source, out var seen) && seen == frame) continue;
+                    _sampledFrames[source] = frame;
+
+                    foreach (var kvp in source.LastExecutionTimes)
+                        _profiler.RecordSample(kvp.Key, kvp.Value);
                 }
             }
             catch (Exception ex)

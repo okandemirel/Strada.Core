@@ -1,0 +1,95 @@
+using System.Linq;
+using NUnit.Framework;
+using Strada.Core.Communication;
+using Strada.Core.Editor.DataProviders;
+using Strada.Core.Editor.DataProviders.Models;
+
+namespace Strada.Core.Editor.Tests.DataProviders
+{
+    /// <summary>
+    /// EDX-04: StartLogging set a flag and waited for records that no runtime path produced.
+    /// The provider now attaches itself to the bus as its <see cref="IMessageObserver"/>.
+    /// </summary>
+    [TestFixture]
+    public class BusDataProviderTests
+    {
+        struct Ping { public int Value; }
+        struct Sig { }
+        struct Q : IQuery<int> { }
+
+        private EventBus _bus;
+        private BusDataProvider _provider;
+
+        [SetUp]
+        public void SetUp()
+        {
+            _bus = new EventBus();
+            _provider = BusDataProvider.Instance;
+            _provider.StopLogging();
+            _provider.ClearLog();
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            _provider.StopLogging();
+            _provider.ClearLog();
+            _bus.Dispose();
+        }
+
+        [Test]
+        public void WhileLogging_TheBusTrafficLandsInTheLog()
+        {
+            _provider.StartLogging();
+            _provider.AttachTo(_bus);
+            Assert.That(_bus.Observer, Is.Not.Null, "StartLogging/AttachTo must install the observer");
+
+            _bus.Subscribe<Ping>(_ => { });
+            _bus.Publish(new Ping { Value = 9 });
+            _bus.RegisterSignalHandler<Sig>(_ => { });
+            _bus.Send(new Sig());
+            _bus.RegisterQueryHandler<Q, int>(_ => 1);
+            _bus.Query<Q, int>(new Q());
+
+            var entries = _provider.GetLogEntries();
+            Assert.That(entries.Select(e => e.Kind), Is.EqualTo(new[] { MessageKind.Event, MessageKind.Command, MessageKind.Query }));
+            Assert.That(entries[0].MessageType, Is.EqualTo(typeof(Ping)));
+            Assert.That(entries[0].SubscriberCount, Is.EqualTo(1));
+            Assert.That(((Ping)entries[0].Payload).Value, Is.EqualTo(9));
+            Assert.That(entries[1].HasHandler, Is.True);
+            Assert.That(entries[2].HasHandler, Is.True);
+        }
+
+        [Test]
+        public void StopLogging_DetachesAndStopsRecording()
+        {
+            _provider.StartLogging();
+            _provider.AttachTo(_bus);
+            _provider.StopLogging();
+
+            Assert.That(_bus.Observer, Is.Null, "the bus must not keep calling into a provider that stopped");
+            _bus.Publish(new Ping());
+            Assert.That(_provider.GetLogEntries(), Is.Empty);
+        }
+
+        [Test]
+        public void Detach_LeavesAForeignObserverAlone()
+        {
+            var other = new NullObserver();
+            _provider.StartLogging();
+            _provider.AttachTo(_bus);
+            _bus.Observer = other;
+
+            _provider.StopLogging();
+
+            Assert.That(_bus.Observer, Is.SameAs(other));
+        }
+
+        sealed class NullObserver : IMessageObserver
+        {
+            public void OnEvent(System.Type eventType, object payload, int subscriberCount) { }
+            public void OnSignal(System.Type signalType, object payload, bool handled) { }
+            public void OnQuery(System.Type queryType, object payload, double milliseconds, bool handled) { }
+        }
+    }
+}

@@ -27,7 +27,10 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public static BusDataProvider Instance => _instance ??= new BusDataProvider();
 
-        private BusDataProvider() { }
+        private BusDataProvider()
+        {
+            _observer = new Observer(this);
+        }
 
         /// <summary>
         /// Gets whether the MessageBus is available.
@@ -46,21 +49,87 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public bool IsLogging => _isLogging;
 
+        // The bus this provider watches while logging, and the observer it attached to it.
+        private EventBus _observedBus;
+        private readonly Observer _observer;
+
         /// <summary>
-        /// Starts logging messages from MessageBus.
+        /// Starts logging: attaches this provider to the ambient World's EventBus as its
+        /// message observer. StartLogging used to set a flag and wait for records that no
+        /// runtime path ever produced (EDX-04).
         /// </summary>
         public void StartLogging()
         {
             if (_isLogging) return;
             _isLogging = true;
+            AttachTo(World.Current?.EventBus);
         }
 
         /// <summary>
-        /// Stops logging messages.
+        /// Stops logging and detaches from the bus.
         /// </summary>
         public void StopLogging()
         {
             _isLogging = false;
+            Detach();
+        }
+
+        /// <summary>
+        /// Attaches this provider's observer to <paramref name="bus"/> (replacing any bus it
+        /// watched before). Public so a test can hand it a bus directly.
+        /// </summary>
+        public void AttachTo(EventBus bus)
+        {
+            Detach();
+            if (bus == null) return;
+            _observedBus = bus;
+            bus.Observer = _observer;
+        }
+
+        private void Detach()
+        {
+            if (_observedBus == null) return;
+            if (ReferenceEquals(_observedBus.Observer, _observer))
+                _observedBus.Observer = null;
+            _observedBus = null;
+        }
+
+        private sealed class Observer : IMessageObserver
+        {
+            private readonly BusDataProvider _owner;
+            public Observer(BusDataProvider owner) => _owner = owner;
+
+            public void OnEvent(Type eventType, object payload, int subscriberCount) =>
+                _owner.LogMessage(new MessageLogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Kind = MessageKind.Event,
+                    MessageType = eventType,
+                    Payload = payload,
+                    SubscriberCount = subscriberCount,
+                    HasHandler = subscriberCount > 0
+                });
+
+            public void OnSignal(Type signalType, object payload, bool handled) =>
+                _owner.LogMessage(new MessageLogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Kind = MessageKind.Command,
+                    MessageType = signalType,
+                    Payload = payload,
+                    HasHandler = handled
+                });
+
+            public void OnQuery(Type queryType, object payload, double milliseconds, bool handled) =>
+                _owner.LogMessage(new MessageLogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Kind = MessageKind.Query,
+                    MessageType = queryType,
+                    Payload = payload,
+                    HasHandler = handled,
+                    ProcessingTimeMs = milliseconds
+                });
         }
 
         /// <summary>
@@ -322,6 +391,7 @@ namespace Strada.Core.Editor.DataProviders
                     _logEntries.Clear();
                 }
                 _isLogging = false;
+                Detach();
             }
         }
 

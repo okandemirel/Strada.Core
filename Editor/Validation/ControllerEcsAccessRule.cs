@@ -43,8 +43,12 @@ namespace Strada.Core.Editor.Validation
 
         public IEnumerable<ValidationIssue> Validate(Type type)
         {
-            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Static | 
-                                        BindingFlags.Public | BindingFlags.NonPublic);
+            // DeclaredOnly, like the method scan below: the framework's own Base class gives
+            // every controller a World and an EntityManager property, and scanning inherited
+            // members reported those two as violations on an empty controller (ED-04). A
+            // user base class is validated on its own when the walk reaches it.
+            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Static |
+                                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
             foreach (var field in fields)
             {
                 if (IsEcsType(field.FieldType))
@@ -56,8 +60,8 @@ namespace Strada.Core.Editor.Validation
                 }
             }
 
-            var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Static | 
-                                                BindingFlags.Public | BindingFlags.NonPublic);
+            var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Static |
+                                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
             foreach (var prop in properties)
             {
                 if (IsEcsType(prop.PropertyType))
