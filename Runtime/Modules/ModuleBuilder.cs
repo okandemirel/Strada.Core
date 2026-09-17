@@ -83,11 +83,16 @@ namespace Strada.Core.Modules
         public IModuleBuilder RegisterFactory<T>(Func<IServiceLocator, T> factory, Lifetime lifetime = Lifetime.Singleton)
             where T : class
         {
-            // The locator only wraps the container, which never changes, so build it once per
-            // registration instead of allocating a new one on every single resolve.
-            IServiceLocator cached = null;
+            // The container hands the factory whichever resolver is resolving it — the root
+            // container, or the ContainerScope a scoped service is being created in. This used
+            // to cache the first locator "because the container never changes"; the container
+            // does not, but the scope does, so every later scope's factory resolved its
+            // dependencies from the FIRST scope, two scopes shared one set of scoped services,
+            // and once that first scope was disposed every new scope failed with
+            // ObjectDisposedException. One small wrapper per resolve is the price of a factory
+            // that sees its own scope (DI-01).
             _containerBuilder.RegisterFactory<T>(container =>
-                factory(cached ??= new ServiceLocator(container)), lifetime);
+                factory(new ServiceLocator(container)), lifetime);
             return this;
         }
 
