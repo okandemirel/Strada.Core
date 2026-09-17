@@ -86,6 +86,27 @@ namespace Strada.Core.DI
         }
 
         /// <summary>
+        /// Registers an existing instance under a service type known only at runtime.
+        /// </summary>
+        /// <remarks>
+        /// ModuleConfig.Install called RegisterInstance(this) from the base class, so T was
+        /// inferred as ModuleConfig for every module: no module was resolvable by its own type,
+        /// and the ModuleConfig key held whichever asset installed last (DI-02).
+        /// </remarks>
+        public ContainerBuilder RegisterInstance(Type serviceType, object instance)
+        {
+            if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+            if (instance == null) throw new ArgumentNullException(nameof(instance));
+            if (serviceType.IsValueType)
+                throw new ArgumentException($"Cannot register value type '{serviceType.Name}' as a service");
+            if (!serviceType.IsInstanceOfType(instance))
+                throw new ArgumentException($"Instance of '{instance.GetType().Name}' is not a '{serviceType.Name}'");
+
+            _registrations[serviceType] = Registration.FromInstance(serviceType, instance);
+            return this;
+        }
+
+        /// <summary>
         /// Builds the container and validates dependencies.
         /// </summary>
         /// <returns>The built IContainer.</returns>
@@ -205,6 +226,11 @@ namespace Strada.Core.DI
         IContainerBuilder IContainerBuilder.RegisterInstance<T>(T instance)
         {
             return RegisterInstance(instance);
+        }
+
+        IContainerBuilder IContainerBuilder.RegisterInstance(Type serviceType, object instance)
+        {
+            return RegisterInstance(serviceType, instance);
         }
     }
 }

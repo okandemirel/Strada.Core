@@ -110,7 +110,10 @@ namespace Strada.Core.Modules
         /// <param name="builder">The module builder for registering dependencies.</param>
         public void Install(IModuleBuilder builder)
         {
-            builder.RegisterInstance(this);
+            // Under the CONCRETE type. RegisterInstance(this) from this base class inferred T
+            // as ModuleConfig, so no module was resolvable by its own type and the single
+            // ModuleConfig key held whichever asset installed last (DI-02).
+            builder.RegisterInstance(GetType(), this);
 
             foreach (var service in GetEnabledServices())
             {

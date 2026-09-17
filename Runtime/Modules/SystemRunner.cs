@@ -29,6 +29,14 @@ namespace Strada.Core.Modules
         private bool _initialized;
         private bool _disposed;
 
+        // Names of the systems whose Initialize threw. Isolating the throw kept the other
+        // systems running, but nothing told the bootstrap that the framework came up short;
+        // it reported a full success with a system silently dead (DI-08).
+        private readonly List<string> _initializationFailures = new List<string>();
+
+        /// <summary>The systems whose Initialize threw; empty when every system came up.</summary>
+        public IReadOnlyList<string> InitializationFailures => _initializationFailures;
+
         /// <summary>
         /// Wrapper that holds system instance along with its configuration.
         /// </summary>
@@ -156,7 +164,7 @@ namespace Strada.Core.Modules
             {
                 StradaLog.LogWarning("Adding system after initialization. System will be initialized immediately.", LogModule.Modules);
                 InjectSystem(system);
-                system.Initialize();
+                InitializeIsolated(system, name ?? system.GetType().Name);
             }
 
             // C# does not range-check enum casts and Unity deserializes enums as raw ints without
@@ -208,21 +216,26 @@ namespace Strada.Core.Modules
             }
         }
 
-        private static void InitializePhase(List<SystemInstance> systems)
+        private void InitializePhase(List<SystemInstance> systems)
         {
             for (int i = 0; i < systems.Count; i++)
+                InitializeIsolated(systems[i].System, systems[i].Name);
+        }
+
+        private void InitializeIsolated(ISystem system, string name)
+        {
+            try
             {
-                try
-                {
-                    systems[i].System.Initialize();
-                }
-                catch (Exception ex)
-                {
-                    // Without isolation, one system throwing in Initialize leaves every system
-                    // ordered after it uninitialized while the bootstrap still reports success.
-                    StradaLog.LogError($"System '{systems[i].Name}' threw during Initialize.", LogModule.Modules);
-                    Debug.LogException(ex);
-                }
+                system.Initialize();
+            }
+            catch (Exception ex)
+            {
+                // Without isolation, one system throwing in Initialize leaves every system
+                // ordered after it uninitialized. The failure is recorded so the bootstrap can
+                // report a degraded start instead of a full success.
+                _initializationFailures.Add(name);
+                StradaLog.LogError($"System '{name}' threw during Initialize.", LogModule.Modules);
+                Debug.LogException(ex);
             }
         }
 

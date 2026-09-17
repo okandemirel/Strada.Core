@@ -17,6 +17,28 @@ using Strada.Core.Utilities;
 namespace Strada.Core.Bootstrap
 {
     /// <summary>
+    /// Where a <see cref="GameBootstrapper"/> is in its life. One boolean used to stand for
+    /// all of this, and it could not tell a bootstrap that never started from one that was
+    /// interrupted with a container and World already built (DI-07), nor a framework whose
+    /// every system came up from one whose systems threw during Initialize (DI-08).
+    /// </summary>
+    public enum BootstrapState
+    {
+        /// <summary>Nothing has been acquired.</summary>
+        NotStarted,
+        /// <summary>Initialization is running; resources may already be acquired.</summary>
+        Initializing,
+        /// <summary>Every phase succeeded and every system initialized.</summary>
+        Ready,
+        /// <summary>The framework is running, but at least one system threw during Initialize.</summary>
+        Degraded,
+        /// <summary>A phase failed; everything acquired has been released.</summary>
+        Failed,
+        /// <summary>Shutdown ran; everything acquired has been released.</summary>
+        ShutDown
+    }
+
+    /// <summary>
     /// Main entry point for initializing the Strada framework.
     /// Uses GameBootstrapperConfig with ModuleConfig ScriptableObjects.
     /// </summary>
@@ -44,6 +66,20 @@ namespace Strada.Core.Bootstrap
         // guards lie at once — a stale `true` tears down state that was never built.
         private bool _isInitialized;
         private bool _playerLoopInitialized;
+        private BootstrapState _state = BootstrapState.NotStarted;
+
+        /// <summary>Where this bootstrapper is in its life; see <see cref="BootstrapState"/>.</summary>
+        public BootstrapState State => _state;
+
+        /// <summary>
+        /// Names of the systems whose Initialize threw during the last bootstrap. Non-empty
+        /// exactly when <see cref="State"/> is <see cref="BootstrapState.Degraded"/>.
+        /// </summary>
+        public IReadOnlyList<string> InitializationFailures =>
+            _systemRunner?.InitializationFailures ?? (IReadOnlyList<string>)Array.Empty<string>();
+
+        /// <summary>The modules whose Initialize has completed, in initialization order.</summary>
+        public IReadOnlyList<ModuleConfig> InitializedModules => _initializedModuleConfigs;
 
         private readonly List<ModuleConfig> _initializedModuleConfigs = new List<ModuleConfig>();
         private List<ModuleConfig> _sortedModules;
@@ -164,6 +200,7 @@ namespace Strada.Core.Bootstrap
         private IEnumerator InitializeAsync()
         {
             Log("=== Strada Framework Bootstrap Started ===");
+            _state = BootstrapState.Initializing;
 
             Exception error = null;
 
@@ -356,6 +393,21 @@ namespace Strada.Core.Bootstrap
             World = _world;
             Systems = _systemRunner;
 
+            var failures = _systemRunner.InitializationFailures;
+            if (failures.Count > 0)
+            {
+                // The framework runs, but not everything in it: say so rather than report the
+                // same success a clean start reports.
+                _state = BootstrapState.Degraded;
+                StradaLog.LogWarning(
+                    $"Bootstrap complete with {failures.Count} system(s) that failed to initialize: {string.Join(", ", failures)}",
+                    LogModule.Bootstrap);
+            }
+            else
+            {
+                _state = BootstrapState.Ready;
+            }
+
             Log("=== Strada Framework Bootstrap Complete ===");
             OnInitializationComplete?.Invoke();
         }
@@ -384,8 +436,9 @@ namespace Strada.Core.Bootstrap
             Debug.LogError($"[GameBootstrapper] {detail}");
             DisposeResources();
             StradaLog.LogError(detail, LogModule.Bootstrap);
-            OnInitializationFailed?.Invoke(ex);
             _isInitialized = false;
+            _state = BootstrapState.Failed;
+            OnInitializationFailed?.Invoke(ex);
         }
 
         /// <summary>
@@ -424,19 +477,28 @@ namespace Strada.Core.Bootstrap
 
         private void Shutdown()
         {
-            if (!_isInitialized)
+            switch (_state)
             {
-                // A bootstrapper destroyed while still initializing never runs DisposeResources,
-                // so the player loop is released here instead. Duplicate instances bail out of
-                // Awake before PlayerLoop.Initialize, so this is a no-op for them.
-                ReleasePlayerLoop();
-                return;
+                case BootstrapState.NotStarted:
+                    // Nothing acquired but the player loop (duplicate instances bail out of
+                    // Awake before even that, so this is a no-op for them).
+                    ReleasePlayerLoop();
+                    return;
+                case BootstrapState.ShutDown:
+                case BootstrapState.Failed:
+                    // Already released, in HandleInitializationError or an earlier Shutdown.
+                    ReleasePlayerLoop();
+                    return;
             }
 
+            // Initializing, Ready or Degraded: resources exist and are ours. A bootstrapper
+            // destroyed mid-initialization used to take the "not initialized" exit above, so
+            // its container, World and modules were never released (DI-07).
             Log("=== Strada Framework Shutdown Started ===");
 
             DisposeResources();
             _isInitialized = false;
+            _state = BootstrapState.ShutDown;
 
             Log("=== Strada Framework Shutdown Complete ===");
         }
@@ -520,10 +582,23 @@ namespace Strada.Core.Bootstrap
         /// </summary>
         public void Initialize()
         {
-            if (_isInitialized)
+            switch (_state)
             {
-                StradaLog.LogWarning("Already initialized!", LogModule.Bootstrap);
-                return;
+                case BootstrapState.Initializing:
+                    StradaLog.LogWarning("Initialization is already running.", LogModule.Bootstrap);
+                    return;
+                case BootstrapState.Ready:
+                case BootstrapState.Degraded:
+                    StradaLog.LogWarning("Already initialized!", LogModule.Bootstrap);
+                    return;
+            }
+
+            // NotStarted, Failed or ShutDown: everything from any earlier attempt has been
+            // released, including the player loop, which has to come back first.
+            if (!_playerLoopInitialized)
+            {
+                PlayerLoop.Initialize();
+                _playerLoopInitialized = true;
             }
 
             StartCoroutine(InitializeAsync());
@@ -541,7 +616,10 @@ namespace Strada.Core.Bootstrap
         {
             var sb = new System.Text.StringBuilder();
             sb.AppendLine("=== GameBootstrapper Debug Info ===");
+            sb.AppendLine($"State: {_state}");
             sb.AppendLine($"Initialized: {_isInitialized}");
+            if (InitializationFailures.Count > 0)
+                sb.AppendLine($"Systems that failed to initialize: {string.Join(", ", InitializationFailures)}");
 
             if (_gameConfig != null)
             {

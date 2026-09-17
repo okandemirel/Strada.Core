@@ -109,6 +109,14 @@ namespace Strada.Core.Editor.DataProviders
                 Modules = new List<ModuleInfoData>()
             };
 
+            // Measured, not assumed: Priority is the asset's own, and "initialized" means the
+            // running bootstrapper has completed this module's Initialize. The provider used
+            // to write 0 and true for every module regardless (A-08).
+            var bootstrapper = Object.FindFirstObjectByType<GameBootstrapper>();
+            var initialized = bootstrapper != null
+                ? new HashSet<ModuleConfig>(bootstrapper.InitializedModules)
+                : new HashSet<ModuleConfig>();
+
             foreach (var module in enabledModules)
             {
                 var dependencies = module.Dependencies?
@@ -120,9 +128,9 @@ namespace Strada.Core.Editor.DataProviders
                 {
                     ModuleType = module.GetType(),
                     Name = module.ModuleName,
-                    Priority = 0,
+                    Priority = module.Priority,
                     Dependencies = dependencies,
-                    IsInitialized = true
+                    IsInitialized = initialized.Contains(module)
                 });
             }
 

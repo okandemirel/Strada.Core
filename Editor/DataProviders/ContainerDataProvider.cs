@@ -132,14 +132,19 @@ namespace Strada.Core.Editor.DataProviders
                         ServiceType = serviceType,
                         ImplementationType = serviceType,
                         Lifetime = lifetimes[i],
-                        HasInstance = singletons != null && singletons[i] != null,
-                        Dependencies = GetConstructorDependencies(serviceType)
+                        HasInstance = singletons != null && singletons[i] != null
                     };
 
                     if (registration.HasInstance)
                     {
                         registration.ImplementationType = singletons[i].GetType();
                     }
+
+                    // Dependencies come from the implementation's constructor. Asking the
+                    // service type gave an empty list for every interface binding, so the
+                    // graph showed those services as having no dependencies at all (A-08);
+                    // for an interface without a live instance they are genuinely unknown.
+                    registration.Dependencies = GetConstructorDependencies(registration.ImplementationType);
 
                     registrations.Add(registration);
                 }

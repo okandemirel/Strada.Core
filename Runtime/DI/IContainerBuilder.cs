@@ -15,6 +15,13 @@ namespace Strada.Core.DI
 
         IContainerBuilder RegisterInstance<T>(T instance) where T : class;
 
+        /// <summary>
+        /// Registers an existing instance under a service type known only at runtime — the
+        /// instance's own concrete type, typically, when the caller is a base class whose
+        /// generic parameter would otherwise be inferred as itself.
+        /// </summary>
+        IContainerBuilder RegisterInstance(Type serviceType, object instance);
+
         IContainer Build();
     }
 }

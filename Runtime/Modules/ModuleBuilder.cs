@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Strada.Core.DI;
 
 namespace Strada.Core.Modules
@@ -76,6 +77,23 @@ namespace Strada.Core.Modules
         public IModuleBuilder RegisterInstance<T>(T instance) where T : class
         {
             _containerBuilder.RegisterInstance(instance);
+            return this;
+        }
+
+        // Service types registered through the runtime-typed overload, so a second module
+        // asset of the same ModuleConfig type is refused instead of replacing the first.
+        private HashSet<Type> _runtimeTypedInstances;
+
+        /// <inheritdoc/>
+        public IModuleBuilder RegisterInstance(Type serviceType, object instance)
+        {
+            if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+            _runtimeTypedInstances ??= new HashSet<Type>();
+            if (!_runtimeTypedInstances.Add(serviceType))
+                throw new InvalidOperationException(
+                    $"'{serviceType.Name}' is already registered as an instance. Two module assets of the same " +
+                    "ModuleConfig type cannot both be installed; give each its own type, or install one.");
+            _containerBuilder.RegisterInstance(serviceType, instance);
             return this;
         }
 
