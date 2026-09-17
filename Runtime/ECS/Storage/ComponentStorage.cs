@@ -134,9 +134,11 @@ namespace Strada.Core.ECS.Storage
         public void CompletePendingJobs()
         {
             if (!_hasPendingJobs) return;
-            _hasPendingJobs = false;
+            // The flag is cleared only after Complete returned: cleared first, a Complete that
+            // threw would leave the handle pending while every later access skipped the wait.
             _pendingJobs.Complete();
             _pendingJobs = default;
+            _hasPendingJobs = false;
         }
 
         public ComponentStorage(int sparseCapacity = 1024, int denseCapacity = 256)
@@ -221,8 +223,10 @@ namespace Strada.Core.ECS.Storage
         void IBoxedComponentAccess.RestoreBoxed(int entityIndex, object value)
         {
             var typed = (T)value;
+            // Both branches go through the synchronising accessors: a restore must not race a
+            // job that still writes this storage.
             if (_sparseSet.Contains(entityIndex))
-                _sparseSet.Set(entityIndex, typed);
+                Set(entityIndex, typed);
             else
                 Add(entityIndex, typed);
         }

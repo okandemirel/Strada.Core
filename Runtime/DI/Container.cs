@@ -514,45 +514,53 @@ namespace Strada.Core.DI
 
                         instance = rawFactory(this);
 
-                        var prev = Interlocked.CompareExchange(ref _singletons[index], instance, null);
-                        if (prev != null)
+                        // Publication, ownership and the disposal check are ONE critical
+                        // section, under the same lock Dispose() drains the stack with. The
+                        // old lock-free CAS published first and checked afterwards, so a
+                        // factory still running when the container was disposed handed its
+                        // result to the caller and never disposed it (DI-03), and a second
+                        // resolver that lost the CAS returned the winner's object without
+                        // ever checking that the container was still alive. Creation stays
+                        // outside the lock; only the publish is serialised, once per
+                        // singleton.
+                        object published;
+                        object duplicate = null;
+                        bool dead;
+                        lock (_lock)
                         {
-                            if (instance is IDisposable d) d.Dispose();
-                            return prev;
-                        }
-
-                        // Skipped for RegisterInstance: that object is already on the stack
-                        // from build time, and pushing it again disposed it twice.
-                        //
-                        // The push is the publish: it happens under _lock and re-checks
-                        // _disposed there, because Dispose() drains the stack under the same
-                        // lock. A factory that was still running when the container was
-                        // disposed used to publish its result into the dead container's slot
-                        // and onto the already-drained stack, so the object was handed to
-                        // the caller and never disposed (DI-03). Now it is disposed here and
-                        // the caller learns that the container is gone.
-                        if (containerOwnsInstance && instance is IDisposable disposable)
-                        {
-                            bool dead;
-                            lock (_lock)
-                            {
-                                dead = _disposed;
-                                if (!dead) _disposalStack.Push(disposable);
-                            }
+                            dead = _disposed;
+                            var existing = _singletons[index];
                             if (dead)
                             {
-                                Interlocked.CompareExchange(ref _singletons[index], null, instance);
-                                try { disposable.Dispose(); } catch (Exception e) { UnityEngine.Debug.LogException(e); }
-                                ThrowDisposed();
+                                published = null;
+                            }
+                            else if (existing != null)
+                            {
+                                published = existing;
+                                duplicate = instance;
+                            }
+                            else
+                            {
+                                Volatile.Write(ref _singletons[index], instance);
+                                published = instance;
+                                // Skipped for RegisterInstance: that object is already on the
+                                // stack from build time, and pushing it again disposed it twice.
+                                if (containerOwnsInstance && instance is IDisposable owned)
+                                    _disposalStack.Push(owned);
                             }
                         }
-                        else if (_disposed)
+
+                        if (dead)
                         {
-                            Interlocked.CompareExchange(ref _singletons[index], null, instance);
+                            if (containerOwnsInstance && instance is IDisposable late)
+                            {
+                                try { late.Dispose(); } catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                            }
                             ThrowDisposed();
                         }
+                        if (duplicate is IDisposable d) d.Dispose();
 
-                        return instance;
+                        return published;
                     };
                 }
                 else if (reg.Lifetime == Lifetime.Scoped)

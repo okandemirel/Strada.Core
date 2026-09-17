@@ -60,9 +60,17 @@ namespace Strada.Core.DI
             // scope. Hooking its disposal is how the root's Dispose reaches the instances this
             // wrapper caches from its async factories; without it they outlived the container
             // and kept resolving after it was gone (DI-05).
-            if (innerScope is ContainerScope inner)
-                inner.Disposing += OnInnerScopeDisposing;
+            // Atomically with the inner scope's own disposed check: if the root was disposed
+            // while BuildAsync was still pre-warming, the inner scope is already gone and this
+            // wrapper is born disposed instead of subscribing to an event that has fired.
+            if (innerScope is ContainerScope inner && !inner.TryAddDisposing(OnInnerScopeDisposing))
+                _disposed = 1;
         }
+
+        // Guards the async cache against a result being published after the disposer has
+        // walked it: the writer checks disposal and writes under it, the disposer flips the
+        // flag and empties the cache under it. Never held across user code.
+        private readonly object _publishLock = new object();
 
         private void OnInnerScopeDisposing()
         {
@@ -151,12 +159,17 @@ namespace Strada.Core.DI
                     // teardown has already walked the cache, so a result written now would
                     // never be released; the late result is released here and the caller
                     // learns the scope is gone (DI-05).
-                    if (IsDisposed)
+                    bool dead;
+                    lock (_publishLock)
+                    {
+                        dead = IsDisposed;
+                        if (!dead) Volatile.Write(ref _asyncInstances[asyncIndex], created);
+                    }
+                    if (dead)
                     {
                         Release(created);
                         throw new ObjectDisposedException(nameof(AsyncContainerScope));
                     }
-                    Volatile.Write(ref _asyncInstances[asyncIndex], created);
                     cached = created;
                 }
             }
@@ -198,35 +211,86 @@ namespace Strada.Core.DI
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (!ClaimDisposal(out var instances)) return;
 
-            DisposeAsyncFactoryInstances();
-            _innerScope.Dispose();
+            try
+            {
+                for (int i = 0; i < instances.Length; i++)
+                    Release(instances[i]);
+            }
+            finally
+            {
+                _innerScope.Dispose();
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (!ClaimDisposal(out var instances)) return;
 
-            for (int i = 0; i < _asyncInstances.Length; i++)
+            // Each instance isolated, and the inner scope released whatever happened: the
+            // first DisposeAsync that threw used to leave every later instance and the inner
+            // scope alive, and with the flag already set nothing could try again.
+            try
             {
-                var instance = Interlocked.Exchange(ref _asyncInstances[i], null);
-                if (instance is IAsyncDisposable asyncDisposable)
-                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-                else
-                    (instance as IDisposable)?.Dispose();
+                for (int i = 0; i < instances.Length; i++)
+                {
+                    var instance = instances[i];
+                    if (instance == null) continue;
+                    try
+                    {
+                        if (instance is IAsyncDisposable asyncDisposable)
+                            await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                        else
+                            (instance as IDisposable)?.Dispose();
+                    }
+                    catch (Exception e)
+                    {
+                        UnityEngine.Debug.LogException(e);
+                    }
+                }
             }
+            finally
+            {
+                if (_innerScope is IAsyncDisposable innerAsync)
+                    await innerAsync.DisposeAsync().ConfigureAwait(false);
+                else
+                    _innerScope.Dispose();
+            }
+        }
 
-            if (_innerScope is IAsyncDisposable innerAsync)
-                await innerAsync.DisposeAsync().ConfigureAwait(false);
-            else
-                _innerScope.Dispose();
+        /// <summary>
+        /// Flips the disposed flag and empties the cache in one critical section with the
+        /// publisher, so no result can land in the cache after it was drained. Returns false
+        /// when another disposer got there first.
+        /// </summary>
+        private bool ClaimDisposal(out object[] instances)
+        {
+            lock (_publishLock)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    instances = Array.Empty<object>();
+                    return false;
+                }
+                instances = new object[_asyncInstances.Length];
+                for (int i = 0; i < _asyncInstances.Length; i++)
+                    instances[i] = Interlocked.Exchange(ref _asyncInstances[i], null);
+                return true;
+            }
         }
 
         private void DisposeAsyncFactoryInstances()
         {
-            for (int i = 0; i < _asyncInstances.Length; i++)
-                Release(Interlocked.Exchange(ref _asyncInstances[i], null));
+            object[] instances;
+            lock (_publishLock)
+            {
+                instances = new object[_asyncInstances.Length];
+                for (int i = 0; i < _asyncInstances.Length; i++)
+                    instances[i] = Interlocked.Exchange(ref _asyncInstances[i], null);
+            }
+            for (int i = 0; i < instances.Length; i++)
+                Release(instances[i]);
         }
 
         /// <summary>

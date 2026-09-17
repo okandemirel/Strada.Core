@@ -142,7 +142,12 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             AssetDatabase.Refresh();
         }
 
-        private static readonly Regex AsmdefNameRegex = new Regex("\"name\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
+        /// <summary>The one field of an .asmdef this step reads back.</summary>
+        [Serializable]
+        private sealed class AsmdefName
+        {
+            public string name;
+        }
 
         /// <summary>
         /// The name of the nearest .asmdef above <paramref name="modulePath"/> (exclusive), or
@@ -167,8 +172,12 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             {
                 foreach (var asmdef in Directory.GetFiles(dir, "*.asmdef"))
                 {
-                    var match = AsmdefNameRegex.Match(File.ReadAllText(asmdef));
-                    if (match.Success) return match.Groups[1].Value;
+                    // The root "name" field, parsed as JSON: a regex took the first "name"
+                    // anywhere in the file, which a versionDefines entry can supply first.
+                    AsmdefName parsed;
+                    try { parsed = JsonUtility.FromJson<AsmdefName>(File.ReadAllText(asmdef)); }
+                    catch (Exception) { continue; }
+                    if (!string.IsNullOrEmpty(parsed?.name)) return parsed.name;
                 }
                 if (string.Equals(dir, assetsRoot, StringComparison.Ordinal)) break;
                 dir = Path.GetDirectoryName(dir);

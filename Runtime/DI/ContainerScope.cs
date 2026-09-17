@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Strada.Core.Pooling;
 
 namespace Strada.Core.DI
 {
@@ -239,6 +240,7 @@ namespace Strada.Core.DI
                 return;
 
             List<IDisposable> acquired;
+            Action disposing;
             var unlisted = new List<IDisposable>(0);
             lock (_disposeLock)
             {
@@ -247,12 +249,17 @@ namespace Strada.Core.DI
 
                 _disposed = true;
 
-                try { Disposing?.Invoke(); }
-                catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                disposing = Disposing;
                 Disposing = null;
 
                 acquired = _acquired;
                 _acquired = null;
+
+                // Membership by reference: a value-equality override on a service must not
+                // make one instance stand in for another here.
+                var listed = acquired == null
+                    ? null
+                    : new HashSet<IDisposable>(acquired, ReferenceEqualityComparer<IDisposable>.Instance);
 
                 for (int i = 0; i < _scopedInstances.Length; i++)
                 {
@@ -263,14 +270,23 @@ namespace Strada.Core.DI
                     // had not yet recorded it; that resolve will see _disposed and throw, so it
                     // is released here.
                     if (instance is IDisposable d && !ReferenceEquals(instance, DisposedSlot)
-                        && (acquired == null || !acquired.Contains(d)))
+                        && (listed == null || !listed.Contains(d)))
                         unlisted.Add(d);
                 }
             }
 
+            // Everything below runs user code — the wrapper's cleanup and every Dispose — and
+            // so runs OUTSIDE the lock: a cleanup that waited on a thread blocked in a resolve
+            // (which records its acquisition under the same lock) would deadlock.
+            if (disposing != null)
+            {
+                try { disposing(); }
+                catch (Exception e) { UnityEngine.Debug.LogException(e); }
+            }
+
             // Newest first, each isolated: one Dispose that throws used to abort the walk,
             // leaking every instance after it, and since _disposed was already set the scope
-            // could not be disposed again (DI-04). User Dispose() code runs outside the lock.
+            // could not be disposed again (DI-04).
             if (acquired != null)
             {
                 for (int i = acquired.Count - 1; i >= 0; i--)
@@ -281,6 +297,23 @@ namespace Strada.Core.DI
 
             _parent.UnregisterScope(_ownerHandle);
             _ownerHandle = null;
+        }
+
+        /// <summary>
+        /// Registers a handler for <see cref="Disposing"/> unless the scope is already
+        /// disposed, atomically: a wrapper created while its inner scope was being torn down
+        /// (the root disposed during an async pre-warm) must learn that immediately rather
+        /// than subscribe to an event that has already fired.
+        /// </summary>
+        /// <returns>False when the scope is already disposed; the handler is not registered.</returns>
+        internal bool TryAddDisposing(Action handler)
+        {
+            lock (_disposeLock)
+            {
+                if (_disposed) return false;
+                Disposing += handler;
+                return true;
+            }
         }
 
         private static void DisposeIsolated(IDisposable disposable)

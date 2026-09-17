@@ -89,6 +89,40 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             Assert.That(created.Disposed, Is.EqualTo(1), "the late result must be released exactly once");
         }
 
+        [Test]
+        public void RootDisposedWhileSingletonFactoryRuns_ASecondResolverDoesNotReceiveTheLateResult()
+        {
+            // Resolver A is inside the factory; the root is disposed; resolver B asks for the
+            // same singleton. Neither may receive an object: A's result is released, and B
+            // must not pick it up between A's publish and A's reclaim.
+            var started = new ManualResetEventSlim();
+            var proceed = new ManualResetEventSlim();
+            var builder = new ContainerBuilder();
+            builder.RegisterFactory<Tracked>(_ =>
+            {
+                started.Set();
+                proceed.Wait(5000);
+                return new Tracked();
+            }, Lifetime.Singleton);
+            var container = builder.Build();
+
+            object a = null, b = null;
+            Exception ea = null, eb = null;
+            var ta = new Thread(() => { try { a = container.Resolve<Tracked>(); } catch (Exception e) { ea = e; } });
+            ta.Start();
+            Assert.That(started.Wait(5000), Is.True);
+            container.Dispose();
+            var tb = new Thread(() => { try { b = container.Resolve<Tracked>(); } catch (Exception e) { eb = e; } });
+            tb.Start();
+            proceed.Set();
+            Assert.That(ta.Join(5000) && tb.Join(5000), Is.True);
+
+            Assert.That(a, Is.Null);
+            Assert.That(b, Is.Null, "a resolver racing the late publish must not receive the object either");
+            Assert.That(ea, Is.InstanceOf<ObjectDisposedException>());
+            Assert.That(eb, Is.InstanceOf<ObjectDisposedException>());
+        }
+
         // --- DI-04 ------------------------------------------------------------------------------
 
         [Test]
@@ -134,6 +168,81 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
                 Dependency.Order = null;
                 Consumer.Order = null;
             }
+        }
+
+        public sealed class ValueEqual : IDisposable
+        {
+            public int Disposed;
+            public override bool Equals(object obj) => obj is ValueEqual;   // every instance "equals" every other
+            public override int GetHashCode() => 1;
+            public void Dispose() => Disposed++;
+        }
+
+        [Test]
+        public void ScopeDispose_TracksInstancesByReference_NotByEquals()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<ValueEqual>(Lifetime.Scoped);
+            builder.RegisterFactory<Tracked>(_ => new Tracked(), Lifetime.Scoped);
+            using var container = builder.Build();
+            var scope = container.CreateScope();
+            var v = scope.Resolve<ValueEqual>();
+            var t = scope.Resolve<Tracked>();
+
+            scope.Dispose();
+
+            Assert.That(v.Disposed, Is.EqualTo(1));
+            Assert.That(t.Disposed, Is.EqualTo(1));
+        }
+
+        public sealed class SlowInit : IAsyncInitializable
+        {
+            public static TaskCompletionSource<bool> Gate;
+            public async ValueTask InitializeAsync(CancellationToken cancellation = default) => await Gate.Task.ConfigureAwait(false);
+        }
+
+        [Test]
+        public async Task AsyncScopeWhoseRootDiedDuringPreWarm_IsBornDisposed()
+        {
+            SlowInit.Gate = new TaskCompletionSource<bool>();
+            var builder = new ContainerBuilder();
+            builder.Register<SlowInit>(Lifetime.Scoped);
+            var container = builder.Build();
+            var building = container.CreateAsyncScopeBuilder()
+                .PreWarm<SlowInit>()
+                .RegisterAsync<Tracked>((_, ct) => new ValueTask<Tracked>(new Tracked()))
+                .BuildAsync().AsTask();
+
+            container.Dispose();            // the inner scope is torn down while pre-warm waits
+            SlowInit.Gate.SetResult(true);  // BuildAsync resumes and wraps a dead inner scope
+            var scope = await building;
+
+            Exception seen = null;
+            try { await scope.ResolveAsync<Tracked>(); } catch (Exception e) { seen = e; }
+            Assert.That(seen, Is.InstanceOf<ObjectDisposedException>(), "the wrapper must be born disposed, not subscribe to an event that already fired");
+        }
+
+        public sealed class ThrowsOnDisposeAsync : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => throw new InvalidOperationException("async dispose boom");
+        }
+
+        [Test]
+        public async Task DisposeAsync_OneInstanceThrows_TheRestAndTheInnerScopeAreStillReleased()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Tracked>(Lifetime.Scoped);
+            using var container = builder.Build();
+            var scope = await container.CreateAsyncScopeBuilder()
+                .RegisterAsync<ThrowsOnDisposeAsync>((_, ct) => new ValueTask<ThrowsOnDisposeAsync>(new ThrowsOnDisposeAsync()))
+                .BuildAsync();
+            await scope.ResolveAsync<ThrowsOnDisposeAsync>();
+            var scoped = scope.Resolve<Tracked>();
+            LogAssert.Expect(LogType.Exception, new Regex("async dispose boom"));
+
+            await scope.DisposeAsync();
+
+            Assert.That(scoped.Disposed, Is.EqualTo(1), "the inner scope must be released although an async dispose threw");
         }
 
         // --- DI-05 ------------------------------------------------------------------------------
