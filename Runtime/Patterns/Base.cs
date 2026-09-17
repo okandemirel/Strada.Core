@@ -33,7 +33,12 @@ namespace Strada.Core.Patterns
         {
             if (Container != null) return;
             Container = container;
+            // The bootstrapper builds the container before it creates the World, so the World
+            // is never a registration; it is the ambient World.Current by the time modules
+            // initialize and resolve their controllers. A controller injected from the
+            // container alone had World and EntityManager null for the whole run.
             container.TryResolve(out World world);
+            if (world == null) world = World.Current;
             World = world;
             EntityManager = world?.EntityManager;
             container.TryResolve(out EventBus bus);
@@ -132,25 +137,36 @@ namespace Strada.Core.Patterns
             if (_disposed) return;
             _disposed = true;
 
-            OnDispose();
-
-            // Dispose in LIFO order so later-acquired resources release before earlier ones.
-            // The list mixes framework-owned SubscriptionTokens with arbitrary user objects from
-            // AddDisposable, so one throwing item must not abort the loop: _disposed is already
-            // set and Dispose cannot be retried, which would leave every remaining EventBus
-            // subscription live and this torn-down instance still receiving events forever.
-            for (int i = _disposables.Count - 1; i >= 0; i--)
+            // The user hook runs first, but the framework-owned cleanup below runs whatever
+            // the hook does: an OnDispose that threw used to skip it, and since _disposed was
+            // already set the instance kept every EventBus subscription and received events
+            // for the rest of the run (RT-04).
+            try
             {
-                try
-                {
-                    _disposables[i]?.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    UnityEngine.Debug.LogException(ex);
-                }
+                OnDispose();
             }
-            _disposables.Clear();
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogException(ex);
+            }
+            finally
+            {
+                // Dispose in LIFO order so later-acquired resources release before earlier
+                // ones. The list mixes framework-owned SubscriptionTokens with arbitrary user
+                // objects from AddDisposable, so one throwing item must not abort the loop.
+                for (int i = _disposables.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        _disposables[i]?.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        UnityEngine.Debug.LogException(ex);
+                    }
+                }
+                _disposables.Clear();
+            }
 
             GC.SuppressFinalize(this);
         }

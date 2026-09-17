@@ -36,6 +36,8 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
             public IDemoService Service => _service;
             public EventBus Bus => EventBus;
             public IContainer Owner => Container;
+            public Strada.Core.ECS.World.World CurrentWorld => World;
+            public Strada.Core.ECS.Core.EntityManager CurrentEntityManager => EntityManager;
             public bool Initialized;
             public bool Disposed;
             public int Ticks;
@@ -133,6 +135,56 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
 
             Assert.That(_patterns.IsInitialized, Is.True);
             Assert.That(controller.Initialized, Is.True);
+        }
+
+        public sealed class SelfInjecting : Controller
+        {
+            [Inject] private SelfInjecting _self;
+        }
+
+        public sealed class NeedsUnregistered : Controller, System.IDisposable
+        {
+            public static int Disposed;
+            [Inject] private System.IO.Stream _nothingRegistersThis;
+            public new void Dispose() { Disposed++; base.Dispose(); }
+        }
+
+        [Test]
+        public void MemberInjection_ThatResolvesTheTypeItself_IsReportedAsACycle_NotAStackOverflow()
+        {
+            var builder = new ContainerBuilder();
+            new ModuleBuilder(builder).RegisterController<SelfInjecting>();
+            using var container = builder.Build();
+
+            var ex = Assert.Throws<System.InvalidOperationException>(() => container.Resolve<SelfInjecting>());
+            Assert.That(ex.Message, Does.Contain("Circular"));
+        }
+
+        [Test]
+        public void MemberInjection_ThatFails_DisposesTheHalfBuiltInstance()
+        {
+            NeedsUnregistered.Disposed = 0;
+            var builder = new ContainerBuilder();
+            new ModuleBuilder(builder).RegisterController<NeedsUnregistered>();
+            using var container = builder.Build();
+
+            Assert.Throws<System.InvalidOperationException>(() => container.Resolve<NeedsUnregistered>());
+            Assert.That(NeedsUnregistered.Disposed, Is.EqualTo(1), "the constructed object never reached a caller; the container must release it");
+        }
+
+        [Test]
+        public void ControllerFromAModule_SeesTheAmbientWorld()
+        {
+            // GameBootstrapper builds the container in Phase 2 and the World in Phase 3, so the
+            // World is never a registration; Base.Construct falls back to World.Current.
+            // World.Dispose clears World.Current when it is this world, so `using` restores the
+            // ambient state for the next test.
+            using var world = new Strada.Core.ECS.World.ECSBuilder().AsCurrent().Build();
+
+            var controller = _container.Resolve<DemoController>();
+
+            Assert.That(controller.CurrentWorld, Is.SameAs(world));
+            Assert.That(controller.CurrentEntityManager, Is.SameAs(world.EntityManager));
         }
 
         [Test]

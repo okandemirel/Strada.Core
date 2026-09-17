@@ -453,11 +453,48 @@ namespace Strada.Core.DI
                         // [Inject] method, so without this step a controller registered
                         // through a module resolved with every framework property null.
                         var construct = rawFactory;
+                        var injectedType = implementationType;
                         rawFactory = resolver =>
                         {
-                            var instance = construct(resolver);
-                            InjectionProcessor.Inject(instance, resolver as IContainer ?? this);
-                            return instance;
+                            // Build-time cycle detection only sees constructor parameters. An
+                            // [Inject] member of the type's own service (or a ring of them)
+                            // would re-enter this factory before the singleton is published
+                            // and recurse until the stack ran out; the same thread-static
+                            // list the user-factory guard uses catches it here.
+                            var active = t_activeFactories;
+                            if (active == null)
+                            {
+                                active = new List<object>(4);
+                                t_activeFactories = active;
+                            }
+                            for (int i = 0; i < active.Count; i++)
+                            {
+                                if (ReferenceEquals(active[i], injectedType))
+                                    ThrowInjectionCycle(injectedType);
+                            }
+
+                            active.Add(injectedType);
+                            object instance = null;
+                            try
+                            {
+                                instance = construct(resolver);
+                                InjectionProcessor.Inject(instance, resolver as IContainer ?? this);
+                                return instance;
+                            }
+                            catch
+                            {
+                                // The constructor ran but the object never reached the
+                                // caller or the disposal stack: release what it acquired.
+                                if (instance is IDisposable half)
+                                {
+                                    try { half.Dispose(); } catch { /* the original failure is the one to report */ }
+                                }
+                                throw;
+                            }
+                            finally
+                            {
+                                active.RemoveAt(active.Count - 1);
+                            }
                         };
                     }
                 }
@@ -534,6 +571,12 @@ namespace Strada.Core.DI
                 }
             }
         }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowInjectionCycle(Type implementationType) =>
+            throw new InvalidOperationException(
+                $"Circular dependency detected: '{implementationType.Name}' is resolved again through one of its own " +
+                "[Inject] members while it is still being constructed. Member injection cannot depend on the type itself.");
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowFactoryCycle(Type serviceType) =>
