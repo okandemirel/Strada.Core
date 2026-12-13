@@ -59,7 +59,7 @@ Complete performance data for all Strada systems on Apple Silicon (Unity 6, Mono
 | **ECS Query** | Per-entity iteration | **6-28ns** |
 | **Messaging** | Publish (1 subscriber) | **~20ns** |
 | **Object Pool** | Spawn from pool | **~10ns** |
-| **Parallel Jobs** | Speedup vs sequential | **17x** |
+| **Parallel Jobs** | Speedup vs sequential | withdrawn, see "Parallel Jobs" |
 
 All benchmarks use **honest testing methodology** - no pre-compiled delegates or cheating optimizations.
 
@@ -363,6 +363,12 @@ Typical UI binding scenario (10 properties):
 
 ### Burst Compilation Speedup
 
+> **Withdrawn (December 2026 audit).** The test behind these figures compared a managed
+> delegate loop with a Burst job, so it measured Burst, not parallelism, and the real parallel
+> ratio was only logged. In IL2CPP players the generic job wrappers also run without Burst unless
+> every closed job type is registered with `RegisterGenericJobType`. The table is kept for history
+> only; new figures will come from a parallel-vs-single-thread Burst comparison in a player build.
+
 | Scenario (100k entities) | Sequential | Parallel + Burst | Speedup |
 |--------------------------|------------|------------------|---------|
 | Position + Velocity Update | 17ms | 1ms | **17x** |
@@ -429,9 +435,13 @@ Diminishing returns above 8 cores due to memory bandwidth.
 | Entity Creation | 0 bytes (pre-allocated) |
 | Message Publishing | 0 bytes |
 | Pool Spawn/Despawn | 0 bytes |
-| Query Iteration | 0 bytes |
+| Query Iteration | 0 bytes only with a non-capturing lambda (see below) |
 
-All hot paths are allocation-free after initialization.
+Only some of these are asserted. `Tests/Runtime/Allocation` covers entity create/destroy,
+publish/send/query, reactive propagation, scoped resolve and storage access. Query iteration is
+**not** allocation-free with the documented lambda pattern: a lambda that captures (for example
+`deltaTime`) allocates on every `ForEach` call. Pools, timers, command buffers and bindings are
+not covered yet, and `ComponentBinding.Sync` currently boxes on every call.
 
 ---
 
@@ -442,8 +452,16 @@ Unity project, one editor, one interleaved run (2026-09-17 20:30).
 
 Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state.
 
-Every candidate performs the same operation count from the same start state; a checksum
-after every sample must agree across candidates, so nobody is measured doing less work.
+Every candidate performs the same operation count from the same start state. Where a row has a
+checksum, it must agree across candidates after every sample; the build, scope and churn rows have
+none yet.
+
+> **Three rows withdrawn pending re-measurement (December 2026 audit)**, marked ¹ below. In
+> *child scope* the competitors registered a type and built a child container inside the timed
+> body while Strada did not. In *tag add/remove* Unity Entities was driven one entity at a time
+> although the suite uses its batch API to create. In *create 100k* the timed body also destroyed
+> every entity. The corrected suite will publish each of these in two forms: per-entity and
+> each framework's fastest path.
 "alloc" marks a candidate whose single operation allocates managed memory in steady state
 (Unity's allocation callback, after priming). Manual `new()`, a C# event and plain arrays
 are the floor, not competitors; "Strada vs best other" compares against the best framework in
@@ -464,7 +482,7 @@ commit of each is written to `<competitors>/versions.txt`.
 |---|---:|---:|---:|---:|---:|---:|
 | Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
 | Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
-| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | withdrawn, re-measuring ¹ |
 | Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
 | Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
@@ -472,8 +490,8 @@ commit of each is written to `<competitors>/versions.txt`.
 
 | Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
 |---|---:|---:|---:|---:|
-| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
-| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | withdrawn, re-measuring ¹ |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | withdrawn, re-measuring ¹ |
 | Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
 | Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
 | Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
@@ -484,11 +502,12 @@ The suite was run three times back to back. Absolute numbers move with machine l
 run is published — the one that was the median on the most rows. The direction of every row
 below held in all three.
 
-- **Where Strada leads (11 of 13 rows)**: publishing a struct event to one subscriber
-  (1.39x MessagePipe) and to ten (1.07x, and faster there than a bare C# multicast event),
-  scoped resolve (5.0x), the transient 4-level chain (4.9x), singleton resolve (1.4x), and
-  every ECS scenario — 1.5x to 12x over Unity Entities, including the Burst parallel job
-  once both storages share a dense order.
+- **Where Strada leads on rows measured fairly (8 of 13)**: publishing a struct event to one
+  subscriber (1.39x MessagePipe) and to ten (1.07x, and faster there than a bare C# multicast
+  event), subscribe/unsubscribe churn (parity, below), singleton resolve (1.4x), the transient
+  4-level chain (4.9x), create + destroy one by one (2.0x), main-thread iteration (2.8x; neither
+  side uses Burst there) and the Burst parallel job (1.5x, Editor only). The three rows marked ¹
+  are withdrawn until re-measured.
 - **Level on subscribe/unsubscribe churn.** The three runs put it at 0.83x, 1.02x and 1.18x,
   so treat it as parity. Strada replaces the handler array on every subscription change
   rather than writing into the live one, which costs an allocation on a wiring path and buys

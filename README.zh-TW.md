@@ -41,7 +41,7 @@ Strada 將企業級依賴注入與高效能 ECS 結合，以簡潔的模組化�
 - **SparseSet 儲存**：快取友善的元件迭代（每實體 6-28ns）
 - **查詢系統**：`ForEach<T1...T16>()` — 最多 8 個手寫實作，9-16 個透過 Source Generator 產生
 - **安全性**：`EntityCommandBuffer` 確保迭代期間結構變更的安全性
-- **平行作業**：Burst 編譯作業，相較循序執行提升 17 倍速度
+- **平行作業**：Burst 編譯的平行作業（先前的「17 倍」是受控迴圈與 Burst 作業的比較，已撤回，正在重新測量）
 - **實體回收**：自動索引重用與版本追蹤
 - **原始碼產生**：編譯時期為 9-16 個元件產生查詢程式碼
 
@@ -209,7 +209,9 @@ health.Value = 75; // healthBar 自動更新
 
 ## 效能表現
 
-與 Strada 的競爭框架在同一台機器、同一次交錯執行中測得（2026-09-17 20:30）。Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 所有候選執行相同工作，每個樣本後的校驗和必須一致。手動 `new()`、C# event 與一般陣列是下限，不是競爭者。此套件執行了三次，每一列的優劣在三次中一致。可用 `Tools/comparative-bench~/`（見其 README）重現，逐項說明見 `Documentation~/Benchmarks.md`。
+與 Strada 的競爭框架在同一台機器、同一次交錯執行中測得（2026-09-17 20:30）。Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 對有校驗和的列，每個樣本後所有候選的校驗和必須一致（沒有校驗和的列見 ¹）。手動 `new()`、C# event 與一般陣列是下限，不是競爭者。此套件執行了三次，每一列的優劣在三次中一致。可用 `Tools/comparative-bench~/`（見其 README）重現，逐項說明見 `Documentation~/Benchmarks.md`。
+
+> **¹ 在重新測量前撤回（2026 年 12 月稽核）。** 有三列測量的工作量不對等，偏向 Strada：*child scope* 中只有競爭者在計時區間內註冊型別並建立子容器；*tag add/remove* 中讓 Unity Entities 逐一實體操作（而套件其他地方使用了它的批次 API）；*create 100k* 的計時區間還包含銷毀所有實體。build、scope、churn 列目前還沒有校驗和。修正後的套件結果將取代這些列。
 
 ### 訊息傳遞
 
@@ -225,7 +227,7 @@ health.Value = 75; // healthBar 自動更新
 |---|---:|---:|---:|---:|---:|---:|
 | Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
 | Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
-| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | withdrawn, re-measuring ¹ |
 | Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
 | Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
@@ -233,13 +235,13 @@ health.Value = 75; // healthBar 自動更新
 
 | Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
 |---|---:|---:|---:|---:|
-| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
-| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | withdrawn, re-measuring ¹ |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | withdrawn, re-measuring ¹ |
 | Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
 | Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
 | Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-以上為 Editor/Mono 數據。套件內套件（`Tests/Runtime/Performance`、`Tests/Benchmarks`）會將每次變更與修正前基線比較，不允許任何指標退化超過 25%；功能測試斷言熱路徑在穩態下零配置（`Tests/Runtime/Allocation`）。
+以上為 Editor/Mono 數據。套件內套件（`Tests/Runtime/Performance`、`Tests/Benchmarks`）只有每個測試固定的上限，尚無基線比較，因此只能發現較大的退化；功能測試斷言熱路徑在穩態下零配置（`Tests/Runtime/Allocation`）；`ForEach`、物件池、計時器、命令緩衝與繫結尚未涵蓋。
 
 ---
 

@@ -41,7 +41,7 @@ Stradaは、エンタープライズグレードの依存性注入とパフォ�
 - **SparseSetストレージ**: キャッシュフレンドリーなコンポーネントイテレーション（エンティティあたり6〜28ns）
 - **クエリシステム**: `ForEach<T1...T16>()` — 最大8つは手書き、9〜16はソース生成
 - **安全性**: `EntityCommandBuffer` によるイテレーション中の安全な構造変更
-- **並列ジョブ**: Burstコンパイル済みジョブで逐次処理の17倍高速化
+- **並列ジョブ**: Burstコンパイル済み並列ジョブ（以前の「17倍」はマネージドループとBurstジョブの比較だったため撤回し、再計測中）
 - **エンティティリサイクル**: バージョントラッキングによるインデックスの自動再利用
 - **ソース生成**: 9〜16コンポーネント用のコンパイル時クエリ生成
 
@@ -209,7 +209,9 @@ health.Value = 75; // healthBarが自動的に更新される
 
 ## パフォーマンス
 
-Stradaが競合するフレームワークと同一マシン・同一インターリーブ実行で計測（2026-09-17 20:30）。Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 全候補が同じ処理を行い、サンプルごとのチェックサムが一致することを要求します。手動 `new()`、C# event、素の配列は下限であり競合ではありません。スイートは3回実行し、すべての行の優劣は3回とも同じでした。`Tools/comparative-bench~/`（README参照）で再現でき、主張ごとの詳細は `Documentation~/Benchmarks.md` にあります。
+Stradaが競合するフレームワークと同一マシン・同一インターリーブ実行で計測（2026-09-17 20:30）。Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. チェックサムのある行では、サンプルごとに全候補の値が一致することを要求します（チェックサムのない行は ¹ を参照）。手動 `new()`、C# event、素の配列は下限であり競合ではありません。スイートは3回実行し、すべての行の優劣は3回とも同じでした。`Tools/comparative-bench~/`（README参照）で再現でき、主張ごとの詳細は `Documentation~/Benchmarks.md` にあります。
+
+> **¹ 再計測まで撤回（2026年12月の監査）。** 3つの行で Strada に有利な不均等な処理を計測していました。*child scope* では競合だけが計測区間内で型の登録と子コンテナの構築を行い、*tag add/remove* では Unity Entities を（スイートの他の箇所ではバッチAPIを使っているのに）1エンティティずつ操作させ、*create 100k* では計測区間に全エンティティの破棄も含まれていました。build、scope、churn の行にはまだチェックサムがありません。修正後のスイートの結果で置き換えます。
 
 ### メッセージング
 
@@ -225,7 +227,7 @@ Stradaが競合するフレームワークと同一マシン・同一インタ�
 |---|---:|---:|---:|---:|---:|---:|
 | Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
 | Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
-| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | withdrawn, re-measuring ¹ |
 | Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
 | Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
@@ -233,13 +235,13 @@ Stradaが競合するフレームワークと同一マシン・同一インタ�
 
 | Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
 |---|---:|---:|---:|---:|
-| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
-| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | withdrawn, re-measuring ¹ |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | withdrawn, re-measuring ¹ |
 | Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
 | Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
 | Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-Editor/Mono の数値です。パッケージ内のスイート（`Tests/Runtime/Performance`、`Tests/Benchmarks`）はすべての変更を修正前ベースラインと比較し、25%を超える退行を許しません。機能テストはホットパスでの定常状態アロケーションがゼロであることを検証します（`Tests/Runtime/Allocation`）。
+Editor/Mono の数値です。パッケージ内のスイート（`Tests/Runtime/Performance`、`Tests/Benchmarks`）にはテストごとの固定上限はありますが、ベースラインとの比較はまだないため、大きな退行しか検出できません。機能テストはホットパスでの定常状態アロケーションがゼロであることを検証します（`Tests/Runtime/Allocation`）。`ForEach`、プール、タイマー、コマンドバッファ、バインディングはまだ対象外です。
 
 ---
 
