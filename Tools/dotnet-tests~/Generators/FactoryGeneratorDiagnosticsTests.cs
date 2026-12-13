@@ -143,5 +143,118 @@ public interface IDep { }
             Assert.That(diagnostics.Ids, Is.Empty);
             Assert.That(generated, Does.Contain("Service"));
         }
+
+        // --- B4: the output compiles in an assembly with no engine references -----------------
+
+        // What the generated file references from Strada.Core, stubbed: the real types cannot be
+        // compiled here without UnityEngine, which is the point of these tests.
+        const string FrameworkStubs = @"
+namespace Strada.Core.DI
+{
+    public enum Lifetime { Transient, Singleton, Scoped }
+    public interface IContainer { T Resolve<T>() where T : class; }
+    public interface IContainerBuilder
+    {
+        IContainerBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton) where T : class;
+        IContainerBuilder Register<TInterface, TImplementation>(Lifetime lifetime = Lifetime.Singleton)
+            where TInterface : class where TImplementation : class, TInterface;
+    }
+    public static class DirectFactory<T> where T : class
+    {
+        public static void Register(System.Func<IContainer, T> factory) { }
+        public static void Clear() { }
+    }
+}
+namespace Strada.Core.DI.Attributes
+{
+    [System.AttributeUsage(System.AttributeTargets.Class)]
+    public sealed class ServiceAttribute : System.Attribute { }
+}";
+
+        const string EngineStubs = @"
+namespace UnityEngine.Scripting
+{
+    public sealed class PreserveAttribute : System.Attribute { }
+}
+namespace UnityEngine
+{
+    public enum RuntimeInitializeLoadType { SubsystemRegistration }
+    public sealed class RuntimeInitializeOnLoadMethodAttribute : System.Attribute
+    {
+        public RuntimeInitializeOnLoadMethodAttribute(RuntimeInitializeLoadType loadType) { }
+    }
+}";
+
+        /// <summary>Runs the generator and returns the errors of the compilation it produced.</summary>
+        static (List<string> errors, string generated) Compile(bool withEngine, string source)
+        {
+            var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES"))
+                .Split(Path.PathSeparator)
+                .Where(p => Path.GetFileName(p).StartsWith("System.", StringComparison.Ordinal) || Path.GetFileName(p) == "mscorlib.dll" || Path.GetFileName(p) == "netstandard.dll")
+                .Select(p => MetadataReference.CreateFromFile(p))
+                .ToList();
+
+            var trees = new List<SyntaxTree> { CSharpSyntaxTree.ParseText(Attributes), CSharpSyntaxTree.ParseText(FrameworkStubs), CSharpSyntaxTree.ParseText(source) };
+            if (withEngine) trees.Add(CSharpSyntaxTree.ParseText(EngineStubs));
+
+            var compilation = CSharpCompilation.Create(
+                "GeneratorHost", trees, references,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+
+            var driver = CSharpGeneratorDriver.Create(new StradaFactoryGenerator());
+            driver.RunGeneratorsAndUpdateCompilation(compilation, out var output, out _);
+
+            var errors = output.GetDiagnostics()
+                .Where(d => d.Severity == DiagnosticSeverity.Error)
+                .Select(d => d.Id + ": " + d.GetMessage())
+                .ToList();
+            var generated = string.Join("\n---\n", output.SyntaxTrees.Skip(trees.Count).Select(t => t.ToString()));
+            return (errors, generated);
+        }
+
+        [Test]
+        public void AServiceOnlyAssembly_WithoutEngineReferences_Compiles()
+        {
+            var (errors, generated) = Compile(withEngine: false, @"
+[Strada.Core.DI.Attributes.Service] public class OnlyAService { }");
+
+            Assert.That(generated, Does.Contain("StradaGeneratedRegistry"), "precondition: the registry is emitted");
+            Assert.That(errors, Is.Empty);
+            Assert.That(generated, Does.Not.Contain("UnityEngine"));
+            Assert.That(generated, Does.Not.Contain("StradaGeneratedInitializer"), "no factories, so no initializer");
+        }
+
+        [Test]
+        public void FactoriesWithoutEngineReferences_Compile()
+        {
+            var (errors, generated) = Compile(withEngine: false, @"
+[Strada.Core.DI.Attributes.AutoRegister] public class Factoried { }");
+
+            Assert.That(generated, Does.Contain("Factoried"), "precondition: the factory is emitted");
+            Assert.That(errors, Is.Empty);
+            Assert.That(generated, Does.Not.Contain("UnityEngine"));
+        }
+
+        [Test]
+        public void WithTheEngine_TheRegistryIsPreserved_AndTheFactoriesRegisterOnLoad()
+        {
+            var (errors, generated) = Compile(withEngine: true, @"
+[Strada.Core.DI.Attributes.AutoRegister] public class Factoried { }");
+
+            Assert.That(errors, Is.Empty);
+            Assert.That(generated, Does.Contain("[UnityEngine.Scripting.Preserve]\n    public static class StradaGeneratedRegistry").Or.Contain("[UnityEngine.Scripting.Preserve]\r\n    public static class StradaGeneratedRegistry"));
+            Assert.That(generated, Does.Contain("[UnityEngine.RuntimeInitializeOnLoadMethod("));
+        }
+
+        [Test]
+        public void WithTheEngine_AServiceOnlyAssembly_GetsNoEmptyInitializer()
+        {
+            var (errors, generated) = Compile(withEngine: true, @"
+[Strada.Core.DI.Attributes.Service] public class OnlyAService { }");
+
+            Assert.That(errors, Is.Empty);
+            Assert.That(generated, Does.Contain("[UnityEngine.Scripting.Preserve]"));
+            Assert.That(generated, Does.Not.Contain("StradaGeneratedInitializer"));
+        }
     }
 }

@@ -257,6 +257,28 @@ namespace Strada.Core.DI
             return typeId <= _maxTypeId && _typeIdToIndex[typeId] >= 0;
         }
 
+        /// <summary>
+        /// Hands the disposal of <paramref name="instance"/> (by reference) to the caller: this
+        /// container no longer disposes it. For an owner that cleans the instance up itself, while
+        /// this container and the dependencies it serves are still alive, so the instance is
+        /// disposed once and in its own OnDispose can still use them. True when this container
+        /// would have disposed it. A teardown-time call, linear in the number of disposables.
+        /// </summary>
+        internal bool ReleaseOwnership(object instance)
+        {
+            if (instance == null) return false;
+            lock (_lock)
+            {
+                var owned = _disposalStack.ToArray(); // top first
+                int at = Array.FindIndex(owned, o => ReferenceEquals(o, instance));
+                if (at < 0) return false;
+                _disposalStack.Clear();
+                for (int i = owned.Length - 1; i >= 0; i--)
+                    if (i != at) _disposalStack.Push(owned[i]);
+                return true;
+            }
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
@@ -413,12 +435,13 @@ namespace Strada.Core.DI
 
                 // True when the container itself constructs the instance, and therefore owns
                 // its disposal. For a RegisterInstance'd object the caller already handed us a
-                // live instance; it is pushed onto the disposal stack once, here.
+                // live instance; it is pushed onto the disposal stack once, here, unless the
+                // caller registered it as one it keeps ownership of.
                 bool containerOwnsInstance = reg.Instance == null;
 
                 if (reg.Instance != null)
                 {
-                    if (reg.Instance is IDisposable d)
+                    if (reg.DisposeWithContainer && reg.Instance is IDisposable d)
                     {
                         lock (_lock) _disposalStack.Push(d);
                     }

@@ -11,6 +11,9 @@ namespace Strada.Core.ECS.World
         private readonly EntityManager _entities;
         private readonly SystemScheduler _scheduler;
         private readonly EventBus _bus;
+        // False when the bus was handed in through ECSBuilder.WithEventBus: its owner may still
+        // be publishing on it, and other Worlds or services may be subscribed (M02-04).
+        private readonly bool _ownsBus;
         private bool _initialized;
         private bool _disposed;
 
@@ -60,11 +63,12 @@ namespace Strada.Core.ECS.World
         /// </summary>
         public bool IsInitialized => _initialized;
 
-        internal World(EntityManager entities, SystemScheduler scheduler, EventBus bus)
+        internal World(EntityManager entities, SystemScheduler scheduler, EventBus bus, bool ownsBus = true)
         {
             _entities = entities;
             _scheduler = scheduler;
             _bus = bus;
+            _ownsBus = ownsBus;
         }
 
         /// <summary>
@@ -153,7 +157,7 @@ namespace Strada.Core.ECS.World
             finally
             {
                 _entities.Dispose();
-                _bus?.Dispose();
+                if (_ownsBus) _bus?.Dispose();
             }
         }
     }

@@ -1,5 +1,6 @@
 using System;
 using NUnit.Framework;
+using Strada.Core.Communication;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Archetypes;
 using Strada.Core.ECS.Core;
@@ -133,6 +134,37 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS
 
             Assert.That(adder.Added.Initialized, Is.EqualTo(1), "ECS-08: a system added into a phase already passed must still be initialized, once");
             scheduler.Dispose();
+        }
+
+        // --- M02-04: a World does not dispose a bus it was handed ------------------------------
+
+        private struct Ping { }
+
+        [Test]
+        public void WorldDispose_LeavesABusPassedThroughWithEventBus_Alive()
+        {
+            using var bus = new EventBus();
+            int received = 0;
+            bus.Subscribe<Ping>(_ => received++);
+
+            var world = new ECSBuilder().WithEventBus(bus).Build();
+            world.Dispose();
+
+            Assert.DoesNotThrow(() => bus.Publish(new Ping()), "M02-04: the caller owns the bus it passed in");
+            Assert.That(received, Is.EqualTo(1), "its subscriptions must survive the World");
+        }
+
+        [Test]
+        public void FailedBuild_LeavesABusPassedThroughWithEventBus_Alive()
+        {
+            using var bus = new EventBus();
+            var builder = new ECSBuilder()
+                .WithEventBus(bus)
+                .WithSystem<NeverBuilt>(_ => throw new InvalidOperationException("factory failed"));
+
+            Assert.Throws<InvalidOperationException>(() => builder.Build());
+
+            Assert.DoesNotThrow(() => bus.Publish(new Ping()));
         }
     }
 }

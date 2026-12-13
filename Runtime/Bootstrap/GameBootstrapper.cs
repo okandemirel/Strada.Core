@@ -89,6 +89,12 @@ namespace Strada.Core.Bootstrap
         private EntityHandleRegistry _sharedHandleRegistry;
         private TimerService _timerService;
         private Patterns.PatternManager _patternManager;
+        // Kept from Phase 3 to Phase 6 for the pattern registrations it recorded.
+        private ModuleBuilder _moduleBuilder;
+        // Phase 4 to 6: the components each module handed to the PatternManager itself during
+        // its Initialize, with that module's position, and the module initializing now.
+        private List<(int Module, object Component)> _handOffs;
+        private int _initializingModule;
 
         private IContainer _container;
         private IServiceLocator _serviceLocator;
@@ -173,6 +179,8 @@ namespace Strada.Core.Bootstrap
         private void Update()
         {
             if (!_isInitialized) return;
+            // Initialization ahead of Update, as World.Update runs its scheduler (M04-03).
+            _systemRunner?.InitializationUpdate(Time.deltaTime);
             _timerService?.Update(Time.deltaTime);
             _systemRunner?.Update(Time.deltaTime);
         }
@@ -226,15 +234,18 @@ namespace Strada.Core.Bootstrap
                 }
             }
 
-            Log("Phase 2: Building Container");
-            if (!TryExecute(() => BuildContainer(), "Container Building", out error))
+            // The World comes first: it needs only the bus, and the container registers it, its
+            // EntityManager and the bus under IEventBus, which services and EntityMediators
+            // resolve (M01-01).
+            Log("Phase 2: Creating ECS World");
+            if (!TryExecute(() => CreateWorld(), "World Creation", out error))
             {
                 HandleInitializationError(error);
                 yield break;
             }
 
-            Log("Phase 3: Creating ECS World");
-            if (!TryExecute(() => CreateWorld(), "World Creation", out error))
+            Log("Phase 3: Building Container");
+            if (!TryExecute(() => BuildContainer(), "Container Building", out error))
             {
                 HandleInitializationError(error);
                 yield break;
@@ -259,7 +270,7 @@ namespace Strada.Core.Bootstrap
             // Inside the error handling and before the success flag: a controller whose
             // OnInitialize throws is an initialization failure, not a ready framework.
             Log("Phase 6: Pattern Initialization");
-            if (!TryExecute(() => _patternManager.Initialize(), "Pattern Initialization", out error))
+            if (!TryExecute(() => { EnrolModulePatterns(); _patternManager.Initialize(); }, "Pattern Initialization", out error))
             {
                 HandleInitializationError(error);
                 yield break;
@@ -271,10 +282,9 @@ namespace Strada.Core.Bootstrap
         private void BuildContainer()
         {
             var builder = new ContainerBuilder();
-            var moduleBuilder = new ModuleBuilder(builder);
+            _moduleBuilder = new ModuleBuilder(builder);
+            var moduleBuilder = _moduleBuilder;
 
-            _sharedEventBus = new EventBus();
-            _sharedHandleRegistry = new EntityHandleRegistry();
             _timerService = new TimerService();
             // ONE PatternManager for the run, owned here and reachable from every module's
             // Initialize(IServiceLocator) so controllers and services registered by modules
@@ -282,24 +292,50 @@ namespace Strada.Core.Bootstrap
             // them: the generated ModuleConfig registered types in the container and nothing
             // ever ticked or initialized them (ED-03).
             _patternManager = new Patterns.PatternManager();
-            builder.RegisterInstance(_sharedEventBus);
-            builder.RegisterInstance(_sharedHandleRegistry);
-            builder.RegisterInstance(_timerService);
-            builder.RegisterInstance(_patternManager);
+
+            // OWNERSHIP. This bootstrapper owns the bus, the handle registry, the timer service,
+            // the PatternManager and the World (which owns its EntityManager; the bus was handed
+            // to it, so it is not the World's). The container serves them but disposes only what
+            // it constructs itself, so they are registered as borrowed; DisposeResourcesCore
+            // disposes the container first and these after it, so a service's Dispose can still
+            // publish, cancel a timer or touch an entity (M01-05).
+            builder.RegisterBorrowedInstance(_sharedEventBus);
+            builder.RegisterBorrowedInstance<IEventBus>(_sharedEventBus);
+            builder.RegisterBorrowedInstance(_sharedHandleRegistry);
+            builder.RegisterBorrowedInstance(_timerService);
+            builder.RegisterBorrowedInstance(_patternManager);
+            builder.RegisterBorrowedInstance(_world);
+            builder.RegisterBorrowedInstance(_world.EntityManager);
+            // The same locator modules receive and GameBootstrapper.Services returns.
+            builder.RegisterFactory<IServiceLocator>(c => new ServiceLocator(c), Lifetime.Singleton);
 
             // Topologically sort modules to ensure dependencies are initialized first
             _sortedModules = TopologicalSortModules(_gameConfig.GetEnabledModules().ToList());
 
-            foreach (var module in _sortedModules)
+            for (int i = 0; i < _sortedModules.Count; i++)
             {
+                var module = _sortedModules[i];
                 Log($"Installing module: {module.ModuleName}");
+                moduleBuilder.CurrentModule = i;
                 module.Install(moduleBuilder);
             }
 
             _container = builder.Build();
-            _serviceLocator = new ServiceLocator(_container);
+            _serviceLocator = _container.Resolve<IServiceLocator>();
+            // One disposal owner per instance: the PatternManager disposes every controller and
+            // service it holds, one the container built included, before the container, so their
+            // OnDispose can still use what the container serves; the container then skips them.
+            if (_container is Container owner)
+                _patternManager.ReleaseOwnership = owner.ReleaseOwnership;
+            // Published as soon as they exist, not after every phase: modules, systems and
+            // controllers read them while they initialize, as ECS.md and TimerService.md show
+            // (M01-02). A failed bootstrap clears them again in DisposeResourcesCore.
+            Container = _container;
+            Services = _serviceLocator;
 
             Log($"Container built with {_sortedModules.Count} modules");
+
+            CreateSystemRunner();
         }
 
         /// <summary>
@@ -334,32 +370,101 @@ namespace Strada.Core.Bootstrap
 
         private void CreateWorld()
         {
+            _sharedEventBus = new EventBus();
+            _sharedHandleRegistry = new EntityHandleRegistry();
             _world = new ECSBuilder()
                 .WithEventBus(_sharedEventBus)
                 .Build();
             ECS.World.World.Current = _world;
-            // The registry was created before the container, so it could not be given the
-            // EntityManager then; without this every handle stayed valid after its entity
-            // was destroyed (RT-06).
+            World = _world;
+            // The registry is created without an EntityManager; without this every handle
+            // stayed valid after its entity was destroyed (RT-06).
             _sharedHandleRegistry.AttachManager(_world.EntityManager);
 
+            Log("World created");
+        }
+
+        private void CreateSystemRunner()
+        {
             _systemRunner = new SystemRunner(_world.EntityManager, _world.EventBus, _sharedHandleRegistry, _container);
             // Use the same deduplicated, topologically sorted list that Install and Initialize use.
             // Re-querying GetEnabledModules() here returned the raw (undeduplicated) enumeration,
             // so a module listed twice had all of its systems instantiated and ticked twice while
             // Install/Initialize ran once.
             _systemRunner.AddSystemsFromConfigs(_sortedModules);
+            Systems = _systemRunner;
 
-            Log($"World created with {_systemRunner.SystemCount} systems");
+            Log($"System runner created with {_systemRunner.SystemCount} systems");
+        }
+
+        /// <summary>
+        /// Hands every controller and service a module registered through
+        /// RegisterController/RegisterService to the PatternManager, which then initializes,
+        /// ticks and disposes it. Runs after every module's Initialize: a generated module hands
+        /// its own over there, and those are not registered twice. Initialization then follows
+        /// module order, whichever way a component arrived: each module's hand-offs, then its
+        /// recorded registrations, then the next module's (M01-03).
+        /// </summary>
+        private void EnrolModulePatterns()
+        {
+            var registrations = _moduleBuilder.PatternRegistrations;
+            var handOffs = _handOffs ?? new List<(int, object)>();
+            var order = new List<object>(registrations.Count + handOffs.Count);
+            for (int module = 0; module < _sortedModules.Count; module++)
+            {
+                for (int i = 0; i < handOffs.Count; i++)
+                {
+                    if (handOffs[i].Module == module && IndexOfReference(order, handOffs[i].Component) < 0)
+                        order.Add(handOffs[i].Component);
+                }
+
+                for (int i = 0; i < registrations.Count; i++)
+                {
+                    // Only registrations that survived: a key a later registration replaced was
+                    // dropped from the list, so a scoped replacement is never resolved from the root.
+                    var (key, isController, registeredBy) = registrations[i];
+                    if (registeredBy != module) continue;
+                    var component = _container.Resolve(key);
+                    if (IndexOfReference(order, component) < 0) order.Add(component);
+                    if (_patternManager.Contains(component)) continue;
+
+                    if (isController)
+                    {
+                        if (component is Patterns.Interfaces.IController controller)
+                            _patternManager.RegisterController(controller);
+                    }
+                    else if (component is Patterns.Interfaces.IService service)
+                    {
+                        _patternManager.RegisterService(service);
+                    }
+                }
+            }
+            _patternManager.OrderFirst(order);
+            _moduleBuilder = null;
+            _handOffs = null;
+        }
+
+        private static int IndexOfReference(List<object> list, object item)
+        {
+            for (int i = 0; i < list.Count; i++)
+                if (ReferenceEquals(list[i], item)) return i;
+            return -1;
         }
 
         private IEnumerator InitializeModulesAsync()
         {
             _initializationError = null;
 
+            // What each module hands to the PatternManager itself is initialized in that
+            // module's turn, ahead of what a later module registered (EnrolModulePatterns).
+            _handOffs = new List<(int, object)>();
+            _patternManager.Registered = component => _handOffs?.Add((_initializingModule, component));
+
             // Use topologically sorted modules to ensure dependencies are initialized first
-            foreach (var module in _sortedModules)
+            for (int moduleIndex = 0; moduleIndex < _sortedModules.Count; moduleIndex++)
             {
+                var module = _sortedModules[moduleIndex];
+                _initializingModule = moduleIndex;
                 try
                 {
                     Log($"Initializing module: {module.ModuleName}");
@@ -388,6 +493,8 @@ namespace Strada.Core.Bootstrap
                 }
             }
 
+            // Later registrations (a system's Initialize) belong to no module's turn.
+            _patternManager.Registered = null;
             Log($"Initialized {_initializedModuleConfigs.Count} modules");
         }
 
@@ -401,10 +508,6 @@ namespace Strada.Core.Bootstrap
         private void CompleteInitialization()
         {
             _isInitialized = true;
-            Container = _container;
-            Services = _serviceLocator;
-            World = _world;
-            Systems = _systemRunner;
 
             var failures = _systemRunner.InitializationFailures;
             if (failures.Count > 0)
@@ -554,14 +657,28 @@ namespace Strada.Core.Bootstrap
             }
             _initializedModuleConfigs.Clear();
 
-            // Controllers and services go before the World and the container they were built
-            // from, so an OnDispose that touches either still finds it alive. The container
-            // also holds this manager on its disposal stack; Dispose is idempotent.
+            // Teardown runs in the reverse of ownership: what uses a thing goes before it.
+            // Controllers, services and systems are disposed here, by their runner, before the
+            // container and the World they were built from (the container is told to skip the
+            // ones it built), so an OnDispose that resolves or uses a cached singleton still
+            // finds it alive.
             _patternManager?.Dispose();
             _patternManager = null;
 
             _systemRunner?.Dispose();
             _systemRunner = null;
+
+            // The container disposes only the singletons it constructed (the framework objects
+            // are registered as borrowed), and it goes before the timer service, the World and
+            // the bus, so a singleton's Dispose can still use them (M01-05).
+            if (_container is IDisposable disposable)
+            {
+                disposable.Dispose();
+            }
+            _container = null;
+            _serviceLocator = null;
+            _moduleBuilder = null;
+            _handOffs = null;
 
             _timerService?.Dispose();
             _timerService = null;
@@ -577,17 +694,9 @@ namespace Strada.Core.Bootstrap
                 ECS.World.World.Current = null;
             }
 
-            if (_container is IDisposable disposable)
-            {
-                disposable.Dispose();
-            }
-            _container = null;
-            _serviceLocator = null;
-
-            // The container only takes ownership of these once builder.Build() returns, so when
-            // BuildContainer throws between creating them and building, nothing else ever releases
-            // the EventBus handler tables. EventBus.Dispose is idempotent, so disposing here as
-            // well on the success path (where World.Dispose already disposed it) is harmless.
+            // The bus is this bootstrapper's alone: the World was handed it and does not
+            // dispose it (M02-04), and the container holds it as borrowed. Last, because
+            // everything above may publish while it shuts down.
             _sharedEventBus?.Dispose();
             _sharedEventBus = null;
             _sharedHandleRegistry = null;

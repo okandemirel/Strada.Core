@@ -41,6 +41,7 @@ namespace Strada.Core.Modules
             where TImplementation : class, TInterface
         {
             _containerBuilder.Register<TInterface, TImplementation>(lifetime);
+            ForgetPattern(typeof(TInterface));
             return this;
         }
 
@@ -48,6 +49,7 @@ namespace Strada.Core.Modules
         public IModuleBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton) where T : class
         {
             _containerBuilder.Register<T>(lifetime);
+            ForgetPattern(typeof(T));
             return this;
         }
 
@@ -70,6 +72,7 @@ namespace Strada.Core.Modules
                 genericMethod.Invoke(_containerBuilder, new object[] { lifetime });
             }
 
+            ForgetPattern(interfaceType);
             return this;
         }
 
@@ -77,6 +80,7 @@ namespace Strada.Core.Modules
         public IModuleBuilder RegisterInstance<T>(T instance) where T : class
         {
             _containerBuilder.RegisterInstance(instance);
+            ForgetPattern(typeof(T));
             return this;
         }
 
@@ -94,6 +98,7 @@ namespace Strada.Core.Modules
                     $"'{serviceType.Name}' is already registered as an instance. Two module assets of the same " +
                     "ModuleConfig type cannot both be installed; give each its own type, or install one.");
             _containerBuilder.RegisterInstance(serviceType, instance);
+            ForgetPattern(serviceType);
             return this;
         }
 
@@ -111,6 +116,7 @@ namespace Strada.Core.Modules
             // that sees its own scope (DI-01).
             _containerBuilder.RegisterFactory<T>(container =>
                 factory(new ServiceLocator(container)), lifetime);
+            ForgetPattern(typeof(T));
             return this;
         }
 
@@ -129,10 +135,49 @@ namespace Strada.Core.Modules
         // the generated lifecycle bodies never received anything (ED-03). These registrations
         // ask the container to run member injection after construction.
 
+        //
+        // The keys are also recorded, so the bootstrapper can hand each one to its
+        // PatternManager once the container is built. Registering alone left a hand-written
+        // module's controllers never created, initialized or ticked (M01-03).
+
+        // Pattern registrations, in registration order: the service key, whether it was
+        // registered as a controller, and the module that registered it. Only implementations
+        // that are an IController (for RegisterController) or an IService (for RegisterService)
+        // are recorded; anything else has no lifecycle for the PatternManager to run.
+        private List<(Type Key, bool IsController, int Module)> _patternRegistrations;
+
+        /// <summary>
+        /// The position, in installation order, of the module being installed; recorded with each
+        /// pattern registration so it initializes in its module's turn.
+        /// </summary>
+        internal int CurrentModule { get; set; }
+
+        /// <summary>The RegisterController/RegisterService keys that have a pattern lifecycle, in order.</summary>
+        internal IReadOnlyList<(Type Key, bool IsController, int Module)> PatternRegistrations =>
+            (IReadOnlyList<(Type, bool, int)>)_patternRegistrations ?? Array.Empty<(Type, bool, int)>();
+
+        // A later registration of the same key replaces the pattern one in the container, so
+        // the lifecycle entry goes with it: enrolment follows the registration that survives.
+        private void ForgetPattern(Type serviceType)
+        {
+            if (_patternRegistrations == null) return;
+            for (int i = _patternRegistrations.Count - 1; i >= 0; i--)
+                if (_patternRegistrations[i].Key == serviceType) _patternRegistrations.RemoveAt(i);
+        }
+
+        private void RecordPattern(Type serviceType, Type implementationType, bool isController)
+        {
+            ForgetPattern(serviceType);
+            var lifecycle = isController ? typeof(Patterns.Interfaces.IController) : typeof(Patterns.Interfaces.IService);
+            if (lifecycle.IsAssignableFrom(implementationType))
+                (_patternRegistrations ??= new List<(Type, bool, int)>()).Add((serviceType, isController, CurrentModule));
+        }
+
         /// <inheritdoc/>
         public IModuleBuilder RegisterController<T>() where T : class
         {
             _containerBuilder.RegisterWithMemberInjection(typeof(T), typeof(T), Lifetime.Singleton);
+            RecordPattern(typeof(T), typeof(T), isController: true);
             return this;
         }
 
@@ -142,6 +187,7 @@ namespace Strada.Core.Modules
             where TImplementation : class, TInterface
         {
             _containerBuilder.RegisterWithMemberInjection(typeof(TInterface), typeof(TImplementation), Lifetime.Singleton);
+            RecordPattern(typeof(TInterface), typeof(TImplementation), isController: false);
             return this;
         }
 
@@ -149,6 +195,7 @@ namespace Strada.Core.Modules
         public IModuleBuilder RegisterService<T>() where T : class
         {
             _containerBuilder.RegisterWithMemberInjection(typeof(T), typeof(T), Lifetime.Singleton);
+            RecordPattern(typeof(T), typeof(T), isController: false);
             return this;
         }
 

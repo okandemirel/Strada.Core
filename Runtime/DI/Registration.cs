@@ -25,6 +25,13 @@ namespace Strada.Core.DI
         /// </summary>
         public bool InjectMembers { get; }
 
+        /// <summary>
+        /// False for an instance the caller keeps ownership of: the container serves it but
+        /// never disposes it. GameBootstrapper registers the bus, the World and the other
+        /// framework objects this way, because it disposes them itself, after the container.
+        /// </summary>
+        public bool DisposeWithContainer { get; }
+
         // Cycle-detection mark, 0 = unvisited, 1 = visiting, 2 = visited. Set and reset within
         // one Build(); a field read is what the HashSet<Type> lookups it replaces cost per type.
         internal int VisitState;
@@ -41,7 +48,7 @@ namespace Strada.Core.DI
         internal int TypeId;
 
         private Registration(Type serviceType, Type implementationType, Lifetime lifetime,
-            Func<IContainer, object> factory, object instance, bool injectMembers = false)
+            Func<IContainer, object> factory, object instance, bool injectMembers = false, bool disposeWithContainer = true)
         {
             ServiceType = serviceType;
             ImplementationType = implementationType;
@@ -49,6 +56,7 @@ namespace Strada.Core.DI
             Factory = factory;
             Instance = instance;
             InjectMembers = injectMembers;
+            DisposeWithContainer = disposeWithContainer;
         }
 
         public static Registration FromType(Type serviceType, Type implementationType, Lifetime lifetime, bool injectMembers = false)
@@ -61,9 +69,10 @@ namespace Strada.Core.DI
             return new Registration(serviceType, null, lifetime, factory, null);
         }
 
-        public static Registration FromInstance(Type serviceType, object instance)
+        public static Registration FromInstance(Type serviceType, object instance, bool disposeWithContainer = true)
         {
-            return new Registration(serviceType, instance.GetType(), Lifetime.Singleton, null, instance);
+            return new Registration(serviceType, instance.GetType(), Lifetime.Singleton, null, instance,
+                disposeWithContainer: disposeWithContainer);
         }
     }
 }

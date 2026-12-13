@@ -359,6 +359,16 @@ namespace Strada.Core.Play
             _record.phasesSeen = s.phasesSeen;
         }
 
+        // GameBootstrapper.Services is published as soon as the container is built, while the
+        // modules are still initializing, so it no longer means "booted". A failed bootstrap
+        // clears it again, so this stays false for one.
+        static bool BootstrapFinished()
+        {
+            if (GameBootstrapper.Services == null) return false;
+            var bootstrapper = UnityEngine.Object.FindFirstObjectByType<GameBootstrapper>();
+            return bootstrapper != null && bootstrapper.IsInitialized;
+        }
+
         IEnumerator Run()
         {
             var started = Time.realtimeSinceStartup;
@@ -387,9 +397,9 @@ namespace Strada.Core.Play
             try
             {
                 var bootDeadline = started + bootSeconds;
-                while (Time.realtimeSinceStartup < bootDeadline && GameBootstrapper.Services == null)
+                while (Time.realtimeSinceStartup < bootDeadline && !BootstrapFinished())
                     yield return null;
-                if (GameBootstrapper.Services == null)
+                if (!BootstrapFinished())
                 {
                     _record.missing = "GameBootstrapper.Services stayed null for " + bootSeconds + " s — the entry scene holds no GameBootstrapper, or its config is unassigned, or a module threw while starting";
                     _record.exitReason = "no-bootstrap";

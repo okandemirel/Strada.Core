@@ -33,10 +33,9 @@ namespace Strada.Core.Patterns
         {
             if (Container != null) return;
             Container = container;
-            // The bootstrapper builds the container before it creates the World, so the World
-            // is never a registration; it is the ambient World.Current by the time modules
-            // initialize and resolve their controllers. A controller injected from the
-            // container alone had World and EntityManager null for the whole run.
+            // GameBootstrapper registers its World; a container built by hand may not, and then
+            // the ambient World.Current stands in. A controller injected from the container
+            // alone had World and EntityManager null for the whole run.
             container.TryResolve(out World world);
             if (world == null) world = World.Current;
             World = world;

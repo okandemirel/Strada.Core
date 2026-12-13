@@ -78,7 +78,9 @@ namespace Strada.Core.ECS.World
             // With the EntityManager, so handles report a destroyed entity as invalid (RT-06).
             var handleRegistry = new Sync.EntityHandleRegistry(entities);
 
-            var world = new World(entities, scheduler, bus);
+            // The World disposes the bus only when this builder made it; one passed in through
+            // WithEventBus belongs to the caller.
+            var world = new World(entities, scheduler, bus, ownsBus: _eventBus == null);
 
             try
             {

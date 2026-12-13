@@ -16,6 +16,9 @@ namespace Strada.SourceGeneration
         private const string AutoRegisterSingletonAttribute = "Strada.Core.DI.Attributes.AutoRegisterSingletonAttribute";
         private const string AutoRegisterTransientAttribute = "Strada.Core.DI.Attributes.AutoRegisterTransientAttribute";
         private const string AutoRegisterScopedAttribute = "Strada.Core.DI.Attributes.AutoRegisterScopedAttribute";
+        private const string ServiceAttribute = "Strada.Core.DI.Attributes.ServiceAttribute";
+        private const string PreserveAttribute = "UnityEngine.Scripting.PreserveAttribute";
+        private const string RuntimeInitializeOnLoadMethodAttribute = "UnityEngine.RuntimeInitializeOnLoadMethodAttribute";
 
         // StradaServiceAttribute used to be listed here too, but no such type exists in the
         // package (in this or any other namespace), so it could never match.
@@ -91,11 +94,64 @@ namespace Strada.SourceGeneration
 
             var all = auto.Combine(singleton).Combine(transient).Combine(scoped);
 
-            context.RegisterSourceOutput(all, static (spc, source) =>
+            // Every class and record class that carries one of the five registration attributes,
+            // for the registry's AttributedTypes. The runtime builds the registrations from this
+            // list with the reflection scanner's own attribute rules, so an assembly served by its
+            // registry registers exactly what a scan of it would, without the GetTypes() walk.
+            // Factories stay limited to the four AutoRegister attributes on classes.
+            var listed = CreateListingProvider(context, AutoRegisterAttribute).Collect()
+                .Combine(CreateListingProvider(context, AutoRegisterSingletonAttribute).Collect())
+                .Combine(CreateListingProvider(context, AutoRegisterTransientAttribute).Collect())
+                .Combine(CreateListingProvider(context, AutoRegisterScopedAttribute).Collect())
+                .Combine(CreateListingProvider(context, ServiceAttribute).Collect());
+
+            // Which Unity attributes this compilation can name. An asmdef with noEngineReferences
+            // has neither, and output that names them fails with CS0246/CS0103; Select reduces the
+            // compilation to two bools, which compare by value, so the cache still holds.
+            var engine = context.CompilationProvider.Select(static (compilation, _) => (
+                Preserve: compilation.GetTypeByMetadataName(PreserveAttribute) != null,
+                RuntimeInitialize: compilation.GetTypeByMetadataName(RuntimeInitializeOnLoadMethodAttribute) != null));
+
+            context.RegisterSourceOutput(all.Combine(listed).Combine(engine), static (spc, source) =>
             {
-                var (((fromAuto, fromSingleton), fromTransient), fromScoped) = source;
-                Execute(spc, fromAuto, fromSingleton, fromTransient, fromScoped);
+                var (((((fromAuto, fromSingleton), fromTransient), fromScoped), ((((l1, l2), l3), l4), l5)), (preserve, runtimeInitialize)) = source;
+                Execute(spc, fromAuto, fromSingleton, fromTransient, fromScoped,
+                    new[] { l1, l2, l3, l4, l5 }, preserve, runtimeInitialize);
             });
+        }
+
+        private static IncrementalValuesProvider<ListedType?> CreateListingProvider(
+            IncrementalGeneratorInitializationContext context,
+            string attributeMetadataName)
+        {
+            return context.SyntaxProvider
+                .ForAttributeWithMetadataName(
+                    attributeMetadataName,
+                    predicate: static (node, _) => node is ClassDeclarationSyntax || node is RecordDeclarationSyntax,
+                    transform: static (ctx, _) => ListType(ctx))
+                .Where(static r => r is not null);
+        }
+
+        /// <summary>
+        /// The scanner's rule for which attributed types it considers: a concrete, non-generic
+        /// class. Such a type that generated code cannot name (private or protected anywhere up
+        /// its containing chain) is reported as unnameable, and the registry then says it does
+        /// not cover its assembly, which the runtime scans instead.
+        /// </summary>
+        private static ListedType? ListType(GeneratorAttributeSyntaxContext context)
+        {
+            if (context.TargetSymbol is not INamedTypeSymbol symbol || symbol.TypeKind != TypeKind.Class)
+                return null;
+            if (symbol.IsAbstract || symbol.IsStatic || IsGenericOrNestedInGeneric(symbol))
+                return null;
+
+            for (INamedTypeSymbol? t = symbol; t != null; t = t.ContainingType)
+            {
+                if (t.DeclaredAccessibility != Accessibility.Public && t.DeclaredAccessibility != Accessibility.Internal && t.DeclaredAccessibility != Accessibility.ProtectedOrInternal)
+                    return new ListedType(null);
+            }
+
+            return new ListedType(symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
         }
 
         private static IncrementalValuesProvider<ExtractionResult?> CreateProvider(
@@ -115,7 +171,10 @@ namespace Strada.SourceGeneration
             ImmutableArray<ExtractionResult?> fromAuto,
             ImmutableArray<ExtractionResult?> fromSingleton,
             ImmutableArray<ExtractionResult?> fromTransient,
-            ImmutableArray<ExtractionResult?> fromScoped)
+            ImmutableArray<ExtractionResult?> fromScoped,
+            ImmutableArray<ListedType?>[] listings,
+            bool preserve,
+            bool runtimeInitialize)
         {
             var services = new List<ServiceInfo>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -125,10 +184,24 @@ namespace Strada.SourceGeneration
             Drain(context, fromTransient, services, seen);
             Drain(context, fromScoped, services, seen);
 
-            if (services.Count == 0)
+            // Sorted so the emitted file is byte-identical whatever order the providers ran in;
+            // a set because a partial class or a type with two attributes is reported twice.
+            var listed = new SortedSet<string>(StringComparer.Ordinal);
+            bool coversAll = true;
+            foreach (var listing in listings)
+            {
+                foreach (var item in listing)
+                {
+                    if (item == null) continue;
+                    if (item.TypeName == null) coversAll = false;
+                    else listed.Add(item.TypeName);
+                }
+            }
+
+            if (services.Count == 0 && listed.Count == 0)
                 return;
 
-            var source = GenerateSource(services);
+            var source = GenerateSource(services, listed, coversAll, preserve, runtimeInitialize);
             context.AddSource("Strada.Generated.Factories.g.cs", SourceText.From(source, Encoding.UTF8));
         }
 
@@ -292,7 +365,7 @@ namespace Strada.SourceGeneration
             return false;
         }
 
-        private static string GenerateSource(List<ServiceInfo> services)
+        private static string GenerateSource(List<ServiceInfo> services, SortedSet<string> listed, bool coversAll, bool preserve, bool runtimeInitialize)
         {
             var sb = new StringBuilder();
 
@@ -321,8 +394,11 @@ namespace Strada.SourceGeneration
                 GenerateFactory(sb, service);
             }
 
-            GenerateRegistry(sb, sortedServices);
-            GenerateInitializer(sb, sortedServices);
+            GenerateRegistry(sb, sortedServices, listed, coversAll, preserve);
+            // Only where there is a factory to register: a [Service]-only assembly gets no
+            // initializer, which would register nothing.
+            if (sortedServices.Count > 0)
+                GenerateInitializer(sb, sortedServices, runtimeInitialize);
 
             sb.AppendLine("}");
 
@@ -351,14 +427,37 @@ namespace Strada.SourceGeneration
             sb.AppendLine();
         }
 
-        private static void GenerateRegistry(StringBuilder sb, List<ServiceInfo> services)
+        private static void GenerateRegistry(StringBuilder sb, List<ServiceInfo> services, SortedSet<string> listed, bool coversAll, bool preserve)
         {
+            // Strada.Core reaches this class only by reflection (Assembly.GetType), so IL2CPP's
+            // managed code stripping removes it unless it is preserved, and the build silently
+            // falls back to the reflection scanner, or finds nothing.
+            if (preserve) sb.AppendLine("    [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("    public static class StradaGeneratedRegistry");
             sb.AppendLine("    {");
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static int ServiceCount => " + services.Count + ";");
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static bool IsSourceGenerated => true;");
             sb.AppendLine();
 
+            // What the runtime registers from: every attributed type in this assembly, and whether
+            // that list is complete (false when some attributed type cannot be named from here).
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
+            sb.AppendLine("        public static bool CoversAllAttributedTypes => " + (coversAll ? "true" : "false") + ";");
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
+            sb.Append("        public static Type[] AttributedTypes => new Type[] {");
+            bool first = true;
+            foreach (var typeName in listed)
+            {
+                sb.Append(first ? " " : ", ");
+                sb.Append("typeof(").Append(typeName).Append(')');
+                first = false;
+            }
+            sb.AppendLine(" };");
+            sb.AppendLine();
+
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static void RegisterAll(IContainerBuilder builder)");
             sb.AppendLine("        {");
 
@@ -391,13 +490,16 @@ namespace Strada.SourceGeneration
             sb.AppendLine();
         }
 
-        private static void GenerateInitializer(StringBuilder sb, List<ServiceInfo> services)
+        private static void GenerateInitializer(StringBuilder sb, List<ServiceInfo> services, bool runtimeInitialize)
         {
             sb.AppendLine("    internal static class StradaGeneratedInitializer");
             sb.AppendLine("    {");
             sb.AppendLine("        private static bool _initialized;");
             sb.AppendLine();
-            sb.AppendLine("        [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]");
+            // Without the engine nothing runs it on load; the factories are then unused, and the
+            // container constructs these types by reflection as it does any other.
+            if (runtimeInitialize)
+                sb.AppendLine("        [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]");
             sb.AppendLine("        internal static void Initialize()");
             sb.AppendLine("        {");
             sb.AppendLine("            if (_initialized) return;");
@@ -520,6 +622,16 @@ namespace Strada.SourceGeneration
                     return ((Service?.GetHashCode() ?? 0) * 397) ^ (Diagnostic?.GetHashCode() ?? 0);
                 }
             }
+        }
+
+        /// <summary>An attributed type for the registry's list; a null name means it cannot be named.</summary>
+        private sealed class ListedType : IEquatable<ListedType>
+        {
+            public ListedType(string? typeName) => TypeName = typeName;
+            public string? TypeName { get; }
+            public bool Equals(ListedType? other) => other is not null && TypeName == other.TypeName;
+            public override bool Equals(object? obj) => Equals(obj as ListedType);
+            public override int GetHashCode() => TypeName?.GetHashCode() ?? 0;
         }
 
         private sealed class ServiceInfo : IEquatable<ServiceInfo>

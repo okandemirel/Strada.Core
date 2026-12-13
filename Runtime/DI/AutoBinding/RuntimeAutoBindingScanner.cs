@@ -17,8 +17,8 @@ namespace Strada.Core.DI.AutoBinding
 
     public static class RuntimeAutoBindingScanner
     {
-        private static readonly string[] DefaultIncludePatterns = { "Strada.*", "Game.*", "Assembly-CSharp" };
-        private static readonly string[] DefaultExcludePatterns = { "Unity.*", "System.*", "Mono.*", "mscorlib", "*.Tests", "*.Editor" };
+        internal static readonly string[] DefaultIncludePatterns = { "Strada.*", "Game.*", "Assembly-CSharp" };
+        internal static readonly string[] DefaultExcludePatterns = { "Unity.*", "System.*", "Mono.*", "mscorlib", "*.Tests", "*.Editor" };
 
         // volatile: read lock-free on the fast path below. Without it a reader on another core can
         // see the published reference before the snapshot's own field writes are visible, and then
@@ -36,7 +36,21 @@ namespace Strada.Core.DI.AutoBinding
             IReadOnlyList<string> includePatterns = null,
             IReadOnlyList<string> excludePatterns = null)
         {
-            var entries = ScanAssemblies(includePatterns, excludePatterns);
+            RegisterEntries(builder, ScanAssemblies(includePatterns, excludePatterns));
+        }
+
+        // Entries registered by the most recent registration pass, -1 before the first one.
+        private static volatile int _lastRegisteredCount = -1;
+
+        /// <summary>How many entries the most recent registration pass registered; -1 before any pass.</summary>
+        internal static int LastRegisteredCount => _lastRegisteredCount;
+
+        /// <summary>
+        /// Registers a set of entries in one global order, whichever assembly or path (generated
+        /// registry or reflection scan) each came from: priority, then implementation type name.
+        /// </summary>
+        internal static void RegisterEntries(IContainerBuilder builder, IReadOnlyList<AutoBindingEntry> entries)
+        {
             var sorted = new List<AutoBindingEntry>(entries);
 
             // List<T>.Sort is introsort — unstable — and its input order is itself unspecified
@@ -70,6 +84,8 @@ namespace Strada.Core.DI.AutoBinding
 
                 RegisterEntry(builder, entry);
             }
+
+            _lastRegisteredCount = sorted.Count;
         }
 
         public static List<AutoBindingEntry> ScanAssemblies(
@@ -184,12 +200,22 @@ namespace Strada.Core.DI.AutoBinding
 
         private static void ScanAssembly(Assembly assembly, List<AutoBindingEntry> entries)
         {
+            AddEntries(assembly, assembly.GetTypes(), entries);
+        }
+
+        /// <summary>
+        /// Builds the entries for the given types of one assembly with the scan's own rules. A
+        /// generated registry supplies the types, so its assembly needs no GetTypes() walk.
+        /// </summary>
+        internal static void AddEntries(Assembly assembly, IReadOnlyList<Type> types, List<AutoBindingEntry> entries)
+        {
             WarnIfMissingScopeAttribute(assembly);
 
             var assemblyName = assembly.GetName().Name;
 
-            foreach (var type in assembly.GetTypes())
+            foreach (var type in types)
             {
+                if (type == null) continue;
                 if (type.IsAbstract || type.IsInterface || type.IsGenericTypeDefinition)
                     continue;
 
@@ -334,7 +360,7 @@ namespace Strada.Core.DI.AutoBinding
             }
         }
 
-        private static bool MatchesAnyPattern(string name, IReadOnlyList<string> patterns)
+        internal static bool MatchesAnyPattern(string name, IReadOnlyList<string> patterns)
         {
             foreach (var pattern in patterns)
             {

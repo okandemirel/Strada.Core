@@ -19,7 +19,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Bootstrap
     /// logged and forgotten while the bootstrap reported a full success.
     /// </summary>
     [TestFixture]
-    public class GameBootstrapperStateTests
+    public partial class GameBootstrapperStateTests
     {
         public sealed class TrackedService : IDisposable
         {
@@ -64,7 +64,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Bootstrap
         /// <summary>Declares a system whose Initialize throws.</summary>
         public class BrokenSystemModule : ModuleConfig
         {
-            public void Declare() => EditorAddSystem(new SystemEntry(typeof(ThrowingSystem)));
+            public void Declare() => _systems.Add(new SystemEntry(typeof(ThrowingSystem)));
         }
 
         /// <summary>Destroys the bootstrapper from inside Initialize: an interrupted bootstrap.</summary>

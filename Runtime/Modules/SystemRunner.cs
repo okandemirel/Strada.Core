@@ -29,6 +29,13 @@ namespace Strada.Core.Modules
         private bool _initialized;
         private bool _disposed;
 
+        // Non-zero while Initialize or a phase walks the phase lists. A system added then is
+        // inserted when the walk ends: inserting ahead of the walk's index shifted the current
+        // system under it, which updated (or initialized) it a second time. Allocated on first
+        // use only, so a frame that adds nothing allocates nothing.
+        private int _walking;
+        private List<(SystemInstance Instance, int Phase)> _pendingInserts;
+
         // Names of the systems whose Initialize threw. Isolating the throw kept the other
         // systems running, but nothing told the bootstrap that the framework came up short;
         // it reported a full success with a system silently dead (DI-08).
@@ -74,12 +81,19 @@ namespace Strada.Core.Modules
             /// </summary>
             public bool Faulted;
 
+            /// <summary>
+            /// Set when Initialize threw. Such a system is never updated (it never came up), but it
+            /// stays in the runner so teardown still disposes it.
+            /// </summary>
+            public bool InitFailed;
+
             public SystemInstance(ISystem system, int order, string name)
             {
                 System = system;
                 Order = order;
                 Name = name;
                 Faulted = false;
+                InitFailed = false;
             }
         }
 
@@ -182,11 +196,12 @@ namespace Strada.Core.Modules
             // _disposed short-circuit makes a second Dispose() a no-op.
             ThrowIfDisposed();
 
+            bool initFailed = false;
             if (_initialized)
             {
                 StradaLog.LogWarning("Adding system after initialization. System will be initialized immediately.", LogModule.Modules);
                 InjectSystem(system);
-                InitializeIsolated(system, name ?? system.GetType().Name);
+                initFailed = !InitializeIsolated(system, name ?? system.GetType().Name);
             }
 
             // C# does not range-check enum casts and Unity deserializes enums as raw ints without
@@ -201,18 +216,36 @@ namespace Strada.Core.Modules
                 phaseIndex = (int)UpdatePhase.Update;
             }
 
-            var instance = new SystemInstance(system, order, name ?? system.GetType().Name);
+            var instance = new SystemInstance(system, order, name ?? system.GetType().Name) { InitFailed = initFailed };
+            _allSystems.Add(instance);
+
+            if (_walking > 0)
+                (_pendingInserts ??= new List<(SystemInstance, int)>()).Add((instance, phaseIndex));
+            else
+                InsertIntoPhase(instance, phaseIndex);
+        }
+
+        private void InsertIntoPhase(SystemInstance instance, int phaseIndex)
+        {
             var phaseList = _systemsByPhase[phaseIndex];
 
             int insertIndex = 0;
             for (int i = 0; i < phaseList.Count; i++)
             {
-                if (phaseList[i].Order > order)
+                if (phaseList[i].Order > instance.Order)
                     break;
                 insertIndex++;
             }
             phaseList.Insert(insertIndex, instance);
-            _allSystems.Add(instance);
+        }
+
+        private void EndWalk()
+        {
+            if (--_walking > 0 || _pendingInserts == null || _pendingInserts.Count == 0 || _disposed) return;
+            // An insert can itself add nothing (insertion runs no system code), so one pass drains it.
+            for (int i = 0; i < _pendingInserts.Count; i++)
+                InsertIntoPhase(_pendingInserts[i].Instance, _pendingInserts[i].Phase);
+            _pendingInserts.Clear();
         }
 
         /// <summary>
@@ -229,26 +262,42 @@ namespace Strada.Core.Modules
                 InjectSystem(instance.System);
             }
 
-            var initSystems = _systemsByPhase[(int)UpdatePhase.Initialization];
-            InitializePhase(initSystems);
-
-            for (int phase = 1; phase < _systemsByPhase.Length; phase++)
+            // A system added from another's Initialize is initialized by AddSystem and inserted
+            // after this walk, so it is never initialized a second time by a later phase's pass.
+            _walking++;
+            try
             {
-                InitializePhase(_systemsByPhase[phase]);
+                var initSystems = _systemsByPhase[(int)UpdatePhase.Initialization];
+                InitializePhase(initSystems);
+
+                for (int phase = 1; phase < _systemsByPhase.Length; phase++)
+                {
+                    InitializePhase(_systemsByPhase[phase]);
+                }
+            }
+            finally
+            {
+                EndWalk();
             }
         }
 
         private void InitializePhase(List<SystemInstance> systems)
         {
             for (int i = 0; i < systems.Count; i++)
-                InitializeIsolated(systems[i].System, systems[i].Name);
+            {
+                if (InitializeIsolated(systems[i].System, systems[i].Name)) continue;
+                var failed = systems[i];
+                failed.InitFailed = true;
+                systems[i] = failed;
+            }
         }
 
-        private void InitializeIsolated(ISystem system, string name)
+        private bool InitializeIsolated(ISystem system, string name)
         {
             try
             {
                 system.Initialize();
+                return true;
             }
             catch (Exception ex)
             {
@@ -258,7 +307,22 @@ namespace Strada.Core.Modules
                 _initializationFailures.Add(name);
                 StradaLog.LogError($"System '{name}' threw during Initialize.", LogModule.Modules);
                 Debug.LogException(ex);
+                return false;
             }
+        }
+
+        /// <summary>
+        /// Updates systems in the Initialization phase. GameBootstrapper calls it once per frame
+        /// ahead of <see cref="Update"/>, as World.Update does with SystemScheduler's.
+        /// </summary>
+        /// <remarks>
+        /// Without it, a system in UpdatePhase.Initialization was injected and initialized, so
+        /// the registration looked live, but never updated (M04-03).
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void InitializationUpdate(float deltaTime)
+        {
+            RunPhase((int)UpdatePhase.Initialization, deltaTime);
         }
 
         /// <summary>
@@ -300,40 +364,50 @@ namespace Strada.Core.Modules
             if (_disposed) return;
 
             var systems = _systemsByPhase[phase];
-            for (int i = 0; i < systems.Count; i++)
+            _walking++;
+            try
             {
-                try
+                for (int i = 0; i < systems.Count; i++)
                 {
-#if UNITY_EDITOR
-                    long start = System.Diagnostics.Stopwatch.GetTimestamp();
-#endif
-                    systems[i].System.Update(deltaTime);
-#if UNITY_EDITOR
-                    // Same measurement the World's SystemScheduler takes, so the profiler and
-                    // dashboard see the bootstrapper's systems too (EDX-03).
-                    _lastExecutionTimes[systems[i].System.GetType()] =
-                        (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                    _lastExecutionFrame = UnityEngine.Time.frameCount;
-                    _lastExecutionFrames[systems[i].System.GetType()] = _lastExecutionFrame;
-#endif
-                }
-                catch (Exception ex)
-                {
-                    var instance = systems[i];
-                    if (!instance.Faulted)
+                    // Never came up: not updated, only disposed at teardown.
+                    if (systems[i].InitFailed) continue;
+                    try
                     {
-                        // Only the first throw is reported. A system that faults every frame would
-                        // otherwise write one stack trace per frame for the rest of the run — the
-                        // exception is still surfaced through Unity exactly as it was when it
-                        // escaped to the MonoBehaviour boundary.
-                        instance.Faulted = true;
-                        systems[i] = instance;
-                        StradaLog.LogError(
-                            $"System '{instance.Name}' threw during Update; further exceptions from it are not reported.",
-                            LogModule.Modules);
-                        Debug.LogException(ex);
+#if UNITY_EDITOR
+                        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
+                        systems[i].System.Update(deltaTime);
+#if UNITY_EDITOR
+                        // Same measurement the World's SystemScheduler takes, so the profiler and
+                        // dashboard see the bootstrapper's systems too (EDX-03).
+                        _lastExecutionTimes[systems[i].System.GetType()] =
+                            (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        _lastExecutionFrame = UnityEngine.Time.frameCount;
+                        _lastExecutionFrames[systems[i].System.GetType()] = _lastExecutionFrame;
+#endif
+                    }
+                    catch (Exception ex)
+                    {
+                        var instance = systems[i];
+                        if (!instance.Faulted)
+                        {
+                            // Only the first throw is reported. A system that faults every frame would
+                            // otherwise write one stack trace per frame for the rest of the run — the
+                            // exception is still surfaced through Unity exactly as it was when it
+                            // escaped to the MonoBehaviour boundary.
+                            instance.Faulted = true;
+                            systems[i] = instance;
+                            StradaLog.LogError(
+                                $"System '{instance.Name}' threw during Update; further exceptions from it are not reported.",
+                                LogModule.Modules);
+                            Debug.LogException(ex);
+                        }
                     }
                 }
+            }
+            finally
+            {
+                EndWalk();
             }
         }
 
@@ -346,8 +420,13 @@ namespace Strada.Core.Modules
             _disposed = true;
             _lastExecutionTimes.Clear();
 
+            // Every system is disposed here, a system the container built included: the
+            // bootstrapper disposes this runner before the container, so its OnDispose can still
+            // use what the container serves, and the container is told not to dispose it again.
+            var owner = _container as Container;
             for (int i = _allSystems.Count - 1; i >= 0; i--)
             {
+                owner?.ReleaseOwnership(_allSystems[i].System);
                 try
                 {
                     _allSystems[i].System.Dispose();
@@ -362,6 +441,7 @@ namespace Strada.Core.Modules
             }
 
             _allSystems.Clear();
+            _pendingInserts?.Clear();
             for (int i = 0; i < _systemsByPhase.Length; i++)
                 _systemsByPhase[i].Clear();
         }

@@ -120,6 +120,23 @@ namespace Strada.Core.DI
         }
 
         /// <summary>
+        /// Registers an existing instance that the caller keeps ownership of: the container
+        /// resolves it but never disposes it. For objects whose owner disposes them on its own
+        /// schedule, and objects reachable under several keys, which RegisterInstance would
+        /// push onto the disposal stack once per key.
+        /// </summary>
+        internal ContainerBuilder RegisterBorrowedInstance<T>(T instance) where T : class
+        {
+            if (instance == null)
+                throw new ArgumentNullException(nameof(instance));
+
+            var registration = Registration.FromInstance(typeof(T), instance, disposeWithContainer: false);
+            registration.TypeId = TypeRegistry.GetId<T>();
+            _registrations[typeof(T)] = registration;
+            return this;
+        }
+
+        /// <summary>
         /// Registers an existing instance under a service type known only at runtime.
         /// </summary>
         /// <remarks>

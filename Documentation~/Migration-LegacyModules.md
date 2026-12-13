@@ -86,8 +86,9 @@ this class, the asset and the registration in one step.
   container and could resolve anything at any time. `Initialize` now receives an
   `IServiceLocator` (`Get<T>` / `TryGet<T>`), which cannot register.
 - **Lifecycle is owned by the bootstrapper.** Controllers and services registered with
-  `RegisterController` / `RegisterService` are created, member-injected, initialized and
-  disposed by the single `PatternManager`; do not `new` them or call `Initialize` yourself.
+  `RegisterController` / `RegisterService` are created and member-injected by the container,
+  then initialized, ticked and disposed by the single `PatternManager` (before the container,
+  so their cleanup can still use what it serves); do not `new` them or call `Initialize` yourself.
 - **Config assets register under their concrete type.** Two assets of the same
   `ModuleConfig` class in one bootstrapper is an error (each module is one asset).
 - **State is observable.** `GameBootstrapper.State` reports Initializing / Ready / Degraded /
