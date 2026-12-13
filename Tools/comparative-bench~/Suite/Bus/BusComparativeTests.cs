@@ -24,11 +24,15 @@ namespace Strada.ComparativeBench.Bus
                 {
                     var local = a;
                     long before = 0;
+                    // Counts deliveries (one per handler invocation), not the payload sum, so fewer publishes
+                    // with a bigger payload cannot pass. `before` is taken in the untimed Reset, so a skipped
+                    // sample reads 0, not the previous delta.
                     candidates.Add(new Candidate(a.Name,
-                        () => { before = local.Total; for (int i = 0; i < PublishOps; i++) local.Publish(new Payload { Value = 1 }); },
-                        () => local.Total - before));
+                        () => { for (int i = 0; i < PublishOps; i++) local.Publish(new Payload { Value = 1 }); },
+                        () => local.Deliveries - before,
+                        () => before = local.Deliveries));
                 }
-                var rows = CompBench.Run(Domain, label, PublishOps, candidates);
+                var rows = CompBench.Run(Domain, label, PublishOps, (long)PublishOps * subscribers, candidates);
                 foreach (var a in adapters) CompBench.RecordAllocation(rows, a.Name, CompBench.Allocates(() => a.Publish(new Payload { Value = 1 })));
             }
             finally { foreach (var a in adapters) a.Dispose(); }
@@ -50,9 +54,22 @@ namespace Strada.ComparativeBench.Bus
                 foreach (var a in adapters)
                 {
                     var local = a;
-                    candidates.Add(new Candidate(a.Name, () => { for (int i = 0; i < ChurnOps; i++) local.SubscribeUnsubscribe(); }));
+                    // Op i subscribes handler i and unsubscribes handler i-1 (Reset leaves handler 0 live and
+                    // the counters at zero). Then, untimed: exactly ChurnOps completed subscriptions and
+                    // removals, and a publish reaches exactly one handler, the one with id ChurnOps.
+                    candidates.Add(new Candidate(a.Name,
+                        () => { for (int i = 1; i <= ChurnOps; i++) local.ChurnOp(i); },
+                        () =>
+                        {
+                            var st = local.Churn;
+                            long callsBefore = st.Calls;
+                            local.Publish(new Payload { Value = 1 });
+                            return CompBench.Mix(st.Subscribed, st.Removed, st.Calls - callsBefore, st.LastId);
+                        },
+                        () => local.ChurnReset()));
                 }
-                CompBench.Run(Domain, "Subscribe + unsubscribe churn", ChurnOps, candidates);
+                var rows = CompBench.Run(Domain, "Subscribe + unsubscribe churn (one subscribe and one unsubscribe per op)", ChurnOps, CompBench.Mix(ChurnOps, ChurnOps, 1, ChurnOps), candidates);
+                foreach (var a in adapters) { a.ChurnReset(); int id = 0; CompBench.RecordAllocation(rows, a.Name, CompBench.Allocates(() => a.ChurnOp(++id))); }
             }
             finally { foreach (var a in adapters) a.Dispose(); }
         }

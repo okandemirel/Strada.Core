@@ -7,6 +7,18 @@ namespace Strada.ComparativeBench.Bus
 {
     public struct Payload { public int Value; }
 
+    /// <summary>
+    /// What a churn run did. The adapter bumps Subscribed/Removed after each completed library
+    /// call; the churn handler bumps Calls and records its id when it is invoked. An untimed
+    /// publish then shows whether exactly one handler (the last one) is still live.
+    /// </summary>
+    public sealed class ChurnStats
+    {
+        public long Subscribed, Removed, Calls;
+        public int LastId = -1;
+        public void Clear() { Subscribed = 0; Removed = 0; Calls = 0; LastId = -1; }
+    }
+
     /// <summary>A publish/subscribe bus: N handlers receive a struct message.</summary>
     public interface IBusAdapter : IDisposable
     {
@@ -14,9 +26,18 @@ namespace Strada.ComparativeBench.Bus
         /// <summary>Subscribes <paramref name="count"/> handlers that add the payload to <see cref="Total"/>.</summary>
         void Subscribe(int count);
         void Publish(Payload p);
-        /// <summary>Subscribes one handler and removes it again.</summary>
-        void SubscribeUnsubscribe();
+        /// <summary>
+        /// One churn op: subscribes a new handler tagged <paramref name="id"/> and unsubscribes
+        /// the handler of the previous op. Exactly one churn handler stays live between ops, so
+        /// an untimed publish afterwards shows which one survived.
+        /// </summary>
+        void ChurnOp(int id);
+        /// <summary>Untimed: drops the live churn handler, subscribes the handler with id 0, then clears <see cref="Churn"/>.</summary>
+        void ChurnReset();
+        ChurnStats Churn { get; }
         long Total { get; }
+        /// <summary>Handler invocations from <see cref="Subscribe"/>'s handlers: one per delivery, whatever the payload.</summary>
+        long Deliveries { get; }
     }
 
     public sealed class CSharpEventAdapter : IBusAdapter
@@ -26,9 +47,21 @@ namespace Strada.ComparativeBench.Bus
         private long _total;
         public long Total => _total;
         public void Subscribe(int count) { for (int i = 0; i < count; i++) Handlers += Handler(i); }
-        private Action<Payload> Handler(int k) => p => _total += p.Value;
+        private Action<Payload> Handler(int k) => p => { _total += p.Value; _deliveries++; };
+        private long _deliveries;
+        public long Deliveries => _deliveries;
         public void Publish(Payload p) => Handlers?.Invoke(p);
-        public void SubscribeUnsubscribe() { Action<Payload> h = p => _total += p.Value; Handlers += h; Handlers -= h; }
+        private Action<Payload> _churn;
+        public ChurnStats Churn { get; } = new ChurnStats();
+        public void ChurnOp(int id)
+        {
+            var st = Churn;
+            Action<Payload> h = p => { st.Calls++; st.LastId = id; };
+            Handlers += h; st.Subscribed++;
+            if (_churn != null) { Handlers -= _churn; st.Removed++; }
+            _churn = h;
+        }
+        public void ChurnReset() { Handlers -= _churn; _churn = null; ChurnOp(0); Churn.Clear(); }
         public void Dispose() { Handlers = null; }
     }
 
@@ -38,9 +71,20 @@ namespace Strada.ComparativeBench.Bus
         private readonly EventBus _bus = new EventBus();
         private long _total;
         public long Total => _total;
-        public void Subscribe(int count) { for (int i = 0; i < count; i++) { int k = i; _bus.Subscribe<Payload>(p => _total += p.Value + k * 0); } }
+        public void Subscribe(int count) { for (int i = 0; i < count; i++) { int k = i; _bus.Subscribe<Payload>(p => { _total += p.Value + k * 0; _deliveries++; }); } }
+        private long _deliveries;
+        public long Deliveries => _deliveries;
         public void Publish(Payload p) => _bus.Publish(p);
-        public void SubscribeUnsubscribe() { var t = _bus.Subscribe<Payload>(p => _total += p.Value); t.Dispose(); }
+        private Strada.Core.SubscriptionToken _churn;
+        public ChurnStats Churn { get; } = new ChurnStats();
+        public void ChurnOp(int id)
+        {
+            var st = Churn;
+            var t = _bus.Subscribe<Payload>(p => { st.Calls++; st.LastId = id; }); st.Subscribed++;
+            if (_churn != null) { _churn.Dispose(); st.Removed++; }
+            _churn = t;
+        }
+        public void ChurnReset() { _churn?.Dispose(); _churn = null; ChurnOp(0); Churn.Clear(); }
         public void Dispose() => _bus.Dispose();
     }
 
@@ -62,15 +106,28 @@ namespace Strada.ComparativeBench.Bus
             _publisher = MessagePipe.GlobalMessagePipe.GetPublisher<Payload>();
             _subscriber = MessagePipe.GlobalMessagePipe.GetSubscriber<Payload>();
         }
-        public void Subscribe(int count) { for (int i = 0; i < count; i++) { int k = i; _subs.Add(_subscriber.Subscribe(p => _total += p.Value + k * 0)); } }
+        public void Subscribe(int count) { for (int i = 0; i < count; i++) { int k = i; _subs.Add(_subscriber.Subscribe(p => { _total += p.Value + k * 0; _deliveries++; })); } }
+        private long _deliveries;
+        public long Deliveries => _deliveries;
         public void Publish(Payload p) => _publisher.Publish(p);
-        public void SubscribeUnsubscribe() { var d = _subscriber.Subscribe(p => _total += p.Value); d.Dispose(); }
-        public void Dispose() { foreach (var s in _subs) s.Dispose(); _subs.Clear(); }
+        private IDisposable _churn;
+        public ChurnStats Churn { get; } = new ChurnStats();
+        public void ChurnOp(int id)
+        {
+            var st = Churn;
+            var d = _subscriber.Subscribe(p => { st.Calls++; st.LastId = id; }); st.Subscribed++;
+            if (_churn != null) { _churn.Dispose(); st.Removed++; }
+            _churn = d;
+        }
+        public void ChurnReset() { _churn?.Dispose(); _churn = null; ChurnOp(0); Churn.Clear(); }
+        public void Dispose() { _churn?.Dispose(); _churn = null; foreach (var s in _subs) s.Dispose(); _subs.Clear(); }
     }
 
     public sealed class ZenjectSignalBusAdapter : IBusAdapter
     {
-        private sealed class Slot { private readonly ZenjectSignalBusAdapter _o; public Slot(ZenjectSignalBusAdapter o) => _o = o; public void Handle(Payload p) => _o._total += p.Value; }
+        private sealed class Slot { private readonly ZenjectSignalBusAdapter _o; public Slot(ZenjectSignalBusAdapter o) => _o = o; public void Handle(Payload p) { _o._total += p.Value; _o._deliveries++; } }
+        private long _deliveries;
+        public long Deliveries => _deliveries;
         public string Name => "Zenject SignalBus";
         private readonly Zenject.SignalBus _bus;
         private readonly System.Collections.Generic.List<Action<Payload>> _handlers = new System.Collections.Generic.List<Action<Payload>>();
@@ -89,7 +146,18 @@ namespace Strada.ComparativeBench.Bus
             for (int i = 0; i < count; i++) { Action<Payload> h = new Slot(this).Handle; _handlers.Add(h); _bus.Subscribe(h); }
         }
         public void Publish(Payload p) => _bus.Fire(p);
-        public void SubscribeUnsubscribe() { Action<Payload> h = p => _total += p.Value; _bus.Subscribe(h); _bus.TryUnsubscribe(h); }
-        public void Dispose() { foreach (var h in _handlers) _bus.TryUnsubscribe(h); _handlers.Clear(); }
+        // Each churn handler closes over its own id, so no two live delegates are equal (Zenject refuses duplicates).
+        private Action<Payload> _churn;
+        public ChurnStats Churn { get; } = new ChurnStats();
+        public void ChurnOp(int id)
+        {
+            var st = Churn;
+            Action<Payload> h = p => { st.Calls++; st.LastId = id; };
+            _bus.Subscribe(h); st.Subscribed++;
+            if (_churn != null) { _bus.TryUnsubscribe(_churn); st.Removed++; }
+            _churn = h;
+        }
+        public void ChurnReset() { if (_churn != null) _bus.TryUnsubscribe(_churn); _churn = null; ChurnOp(0); Churn.Clear(); }
+        public void Dispose() { if (_churn != null) _bus.TryUnsubscribe(_churn); _churn = null; foreach (var h in _handlers) _bus.TryUnsubscribe(h); _handlers.Clear(); }
     }
 }

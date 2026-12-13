@@ -105,5 +105,14 @@ MonoBehaviour:
   <RootScopes>k__BackingField: []
 YAML
 cp -R "$HERE/Suite" "$PROJ/Assets/ComparativeBench"
+# Tools/ci/compile.sh runs -executeMethod CiBuild.CompileOnly. Reaching it means every
+# assembly compiled; without the class the editor exits 1 even on a clean build.
+mkdir -p "$PROJ/Assets/Editor"
+cat > "$PROJ/Assets/Editor/CiBuild.cs" <<'CSHARP'
+public static class CiBuild
+{
+    public static void CompileOnly() => UnityEditor.EditorApplication.Exit(0);
+}
+CSHARP
 echo "Comparative project assembled at: $PROJ"
 echo "  competitors: $COMP"

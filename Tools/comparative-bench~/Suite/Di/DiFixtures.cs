@@ -8,7 +8,17 @@ namespace Strada.ComparativeBench.Di
     public class ServiceB { public ServiceC C; public ServiceB(ServiceC c) => C = c; }
     public class ServiceA { public ServiceB B; public ServiceA(ServiceB b) => B = b; }
 
-    public class ScopedDep { public int Value = 1; }
+    /// <summary>
+    /// Counts its constructions: a scope checksum compares constructions with operations, so a
+    /// cached instance, or one shared across scopes, cannot pass for fresh scoped work.
+    /// </summary>
+    public class ScopedDep
+    {
+        public static long Constructed;
+        public readonly long Serial;
+        public int Value = 1;
+        public ScopedDep() { Serial = ++Constructed; }
+    }
 
     // 100 distinct closed types for the build-cost scenario.
     public sealed class T0 { } public sealed class T1 { } public sealed class T2 { } public sealed class T3 { } public sealed class T4 { }

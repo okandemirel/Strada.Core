@@ -26,10 +26,18 @@ namespace Strada.ComparativeBench
     {
         public readonly string Name;
         public readonly Action Body;
+        /// <summary>Untimed, after every run: must equal the scenario's independently computed expected value.</summary>
         public readonly Func<long> Checksum;
         /// <summary>Restores the start state before every run (untimed), so each checksum is the same known number.</summary>
         public readonly Action Reset;
-        public Candidate(string name, Action body, Func<long> checksum = null, Action reset = null) { Name = name; Body = body; Checksum = checksum; Reset = reset; }
+        /// <summary>Optional untimed step between <see cref="Body"/> and <see cref="Body2"/>.</summary>
+        public readonly Action Between;
+        /// <summary>Optional second timed phase; its time is added to <see cref="Body"/>'s.</summary>
+        public readonly Action Body2;
+        public Candidate(string name, Action body, Func<long> checksum, Action reset = null, Action between = null, Action body2 = null)
+        {
+            Name = name; Body = body; Checksum = checksum ?? throw new ArgumentNullException(nameof(checksum)); Reset = reset; Between = between; Body2 = body2;
+        }
     }
 
     /// <summary>
@@ -46,14 +54,18 @@ namespace Strada.ComparativeBench
         public const int Warmup = 2;
         public const int Samples = 7;
 
-        public static List<Row> Run(string domain, string scenario, long operations, IList<Candidate> candidates, int warmup = Warmup, int samples = Samples)
+        /// <summary>
+        /// Runs the scenario. <paramref name="expected"/> is computed by the test from the
+        /// scenario's definition, not from any candidate, and every warm-up and every sample of
+        /// every candidate must produce it.
+        /// </summary>
+        public static List<Row> Run(string domain, string scenario, long operations, long expected, IList<Candidate> candidates, int warmup = Warmup, int samples = Samples)
         {
             foreach (var c in candidates)
-                for (int i = 0; i < warmup; i++) { c.Reset?.Invoke(); c.Body(); if (c.Checksum != null) SinkValue = c.Checksum(); }
+                for (int i = 0; i < warmup; i++) { c.Reset?.Invoke(); c.Body(); c.Between?.Invoke(); c.Body2?.Invoke(); Verify(scenario, c, expected, "warm-up"); }
 
             var ns = new double[candidates.Count][];
             for (int i = 0; i < candidates.Count; i++) ns[i] = new double[samples];
-            long expected = long.MinValue;
             for (int s = 0; s < samples; s++)
             {
                 for (int k = 0; k < candidates.Count; k++)
@@ -63,15 +75,16 @@ namespace Strada.ComparativeBench
                     c.Reset?.Invoke();
                     long start = Stopwatch.GetTimestamp();
                     c.Body();
-                    ns[i][s] = (Stopwatch.GetTimestamp() - start) * 1_000_000_000.0 / Stopwatch.Frequency;
-                    if (c.Checksum != null)
+                    long ticks = Stopwatch.GetTimestamp() - start;
+                    if (c.Body2 != null)
                     {
-                        long sum = c.Checksum();
-                        SinkValue = sum;
-                        if (expected == long.MinValue) expected = sum;
-                        else if (sum != expected)
-                            throw new InvalidOperationException($"{scenario}: {c.Name} checksum {sum} != {expected}; the candidates are not doing the same work");
+                        c.Between?.Invoke();
+                        start = Stopwatch.GetTimestamp();
+                        c.Body2();
+                        ticks += Stopwatch.GetTimestamp() - start;
                     }
+                    ns[i][s] = ticks * 1_000_000_000.0 / Stopwatch.Frequency;
+                    Verify(scenario, c, expected, $"sample {s + 1}");
                 }
             }
 
@@ -89,10 +102,31 @@ namespace Strada.ComparativeBench
             return rows;
         }
 
-        /// <summary>Whether one call of <paramref name="body"/> allocates managed memory, after priming.</summary>
-        public static bool Allocates(Action body)
+        private static void Verify(string scenario, Candidate c, long expected, string when)
         {
-            for (int i = 0; i < 50; i++) body();
+            long sum = c.Checksum();
+            SinkValue = sum;
+            if (sum != expected)
+                throw new InvalidOperationException($"{scenario}: {c.Name} checksum {sum} != expected {expected} ({when}); the candidate did not do the scenario's work");
+        }
+
+        /// <summary>Folds several checked quantities into one checksum; the expected side folds the expected quantities the same way.</summary>
+        public static long Mix(params long[] parts)
+        {
+            long h = 17;
+            foreach (var p in parts) h = unchecked(h * 1_000_003 + p);
+            return h;
+        }
+
+        /// <summary>
+        /// Whether one call of <paramref name="body"/> allocates managed memory, after priming.
+        /// <paramref name="reset"/> runs before every call, outside the measured one, so state
+        /// restoration (e.g. disposing the previous container) is not charged to the body.
+        /// </summary>
+        public static bool Allocates(Action body, Action reset = null)
+        {
+            for (int i = 0; i < 50; i++) { reset?.Invoke(); body(); }
+            reset?.Invoke();
             try
             {
                 Assert.That(new TestDelegate(body), UnityConstraints.Is.Not.AllocatingGCMemory());
@@ -141,7 +175,7 @@ namespace Strada.ComparativeBench
             md.AppendLine($"# Comparative benchmark — {DateTime.Now:yyyy-MM-dd HH:mm}");
             md.AppendLine();
             md.AppendLine($"Unity {Application.unityVersion}, {SystemInfo.processorType} ({SystemInfo.processorCount} cores), {SystemInfo.operatingSystem}, Editor/Mono, batchmode. " +
-                          $"Median of {CompBench.Samples} interleaved samples after {CompBench.Warmup} warm-ups per candidate; ns per operation; \"alloc\" = one operation allocates managed memory in steady state.");
+                          $"Median of interleaved samples (default {CompBench.Samples} after {CompBench.Warmup} warm-ups per candidate; the heavy build and ECS structural rows use 5 after 1–2); ns per operation.");
             md.AppendLine();
             foreach (var domain in Rows.Select(r => r.Domain).Distinct())
             {
@@ -162,7 +196,7 @@ namespace Strada.ComparativeBench
                     {
                         var r = Rows.FirstOrDefault(x => x.Domain == domain && x.Scenario == scenario && x.Adapter == a);
                         if (r == null) { md.Append(" — |"); continue; }
-                        md.Append(' ').Append(Format(r.PerOpNs)).Append(r.AllocatesPerOp == true ? " (alloc)" : "").Append(" |");
+                        md.Append(' ').Append(Format(r.PerOpNs)).Append(r.AllocatesPerOp == true ? " (alloc)" : r.AllocatesPerOp == false ? "" : " ·").Append(" |");
                         if (a.StartsWith("Strada")) strada = r.PerOpNs;
                         else if (!a.StartsWith("Manual") && !a.StartsWith("Plain") && !a.StartsWith("C# ")) bestOther = double.IsNaN(bestOther) ? r.PerOpNs : Math.Min(bestOther, r.PerOpNs);
                     }
@@ -172,7 +206,11 @@ namespace Strada.ComparativeBench
                 }
                 md.AppendLine();
             }
-            md.AppendLine("Baselines (Manual new(), C# event, plain arrays) are the floor, not competitors; \"Strada vs best other\" compares against the best framework in the row.");
+            md.AppendLine("Baselines (Manual new(), C# event, plain arrays) are the floor, not competitors; \"Strada vs best other\" compares against the best framework in the row, using only the cells that are present.");
+            md.AppendLine();
+            md.AppendLine("- \"(alloc)\": one operation was measured in steady state and allocates managed memory. No marker: measured, and it allocates nothing.");
+            md.AppendLine("- \" ·\": allocation was not measured for this cell.");
+            md.AppendLine("- \"—\": the framework does not support the scenario or it does not apply to it, so it is not a candidate in that row.");
             File.WriteAllText(Path.Combine(dir, "comparative-results.md"), md.ToString());
             UnityEngine.Debug.Log($"[Comparative] report written to {dir}");
         }
