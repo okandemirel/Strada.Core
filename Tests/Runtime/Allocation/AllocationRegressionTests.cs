@@ -823,5 +823,87 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
             int count = CountGcAllocations(Body);
             Assert.LessOrEqual(count, 2, $"create + dispose of an unused scope made {count} GC allocations");
         }
+
+        sealed class GateView : Strada.Core.Patterns.View { }
+
+        sealed class GateMediator : EntityMediator<GateView>
+        {
+            public int Updates;
+            protected override void OnBind() => AutoSync<Position>(_ => { });
+            protected override void OnUnbind() { }
+            protected override void OnUpdate(float deltaTime) => Updates++;
+        }
+
+        [Test]
+        public void MediatorRegistry_UpdateAll_DoesNotAllocate()
+        {
+            // M03-04: the per-frame mediator driver.
+            using var em = new EntityManager();
+            var builder = new ContainerBuilder();
+            builder.RegisterInstance(em);
+            using var container = builder.Build();
+            var go = new GameObject("gate view");
+            try
+            {
+                var registry = new MediatorRegistry(container);
+                var view = go.AddComponent<GateView>();
+                GateMediator last = null;
+                for (int i = 0; i < 8; i++)
+                {
+                    var e = em.CreateEntity();
+                    em.AddComponent(e, new Position { X = i });
+                    last = registry.Create<GateMediator, GateView>(e, view);
+                }
+                void Body() => registry.UpdateAll(0.016f);
+                BenchmarkSink.Prime(Body);
+                int before = last.Updates;
+
+                Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+                Assert.That(last.Updates, NUnit.Framework.Is.GreaterThan(before), "UpdateAll did not reach the mediators");
+                registry.Dispose();
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        sealed class GateDescriptor : Strada.Core.ECS.Archetypes.EntityDescriptor
+        {
+            protected override void Define() => Add<Position>();
+        }
+
+        [Test]
+        public void ArchetypeManager_GetEntitiesIntoList_DoesNotAllocate()
+        {
+            // M02-02: the caller-buffer form of the snapshot, for per-frame reads.
+            using var em = new EntityManager();
+            using var archetypes = new Strada.Core.ECS.Archetypes.ArchetypeManager(em);
+            archetypes.CreateEntities<GateDescriptor>(32);
+            var buffer = new System.Collections.Generic.List<Entity>(64);
+            void Body() => archetypes.GetEntities<GateDescriptor>(buffer);
+            BenchmarkSink.Prime(Body);
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.That(buffer.Count, NUnit.Framework.Is.EqualTo(32));
+        }
+
+        [Test]
+        public void ECSAdapter_SetComponent_WithPublishSyncEvents_DoesNotAllocate()
+        {
+            // M10-13: the opt-in publisher reads the old value and publishes a struct event.
+            using var adapter = new ECSAdapter(new Strada.Core.ECS.World.ECSBuilder().Build()) { PublishSyncEvents = true };
+            var e = adapter.CreateEntity();
+            adapter.AddComponent(e, new Position { X = 0 });
+            int seen = 0;
+            using var token = adapter.EventBus.Subscribe<ComponentChanged<Position>>(_ => seen++);
+            float x = 0;
+            void Body() => adapter.SetComponent(e, new Position { X = ++x });
+            BenchmarkSink.Prime(Body);
+            int before = seen;
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.That(seen, NUnit.Framework.Is.GreaterThan(before), "no ComponentChanged was published");
+        }
     }
 }

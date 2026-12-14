@@ -8,7 +8,26 @@ using Strada.Core.Patterns;
 
 namespace Strada.Core.Sync
 {
-    public abstract class EntityMediator<TView> : IDisposable where TView : View
+    /// <summary>
+    /// What <see cref="MediatorRegistry"/> drives: EntityMediator&lt;TView&gt; has no
+    /// non-generic base, so the registry walks its mediators through this.
+    /// </summary>
+    internal interface IMediatorDriver : IDisposable
+    {
+        void SyncBindings();
+        void UpdateMediator(float deltaTime);
+
+        /// <summary>
+        /// False while a teardown is running, after one failed, and after Dispose: such a
+        /// mediator must never go back to the pool for the next Create to rent.
+        /// </summary>
+        bool CanReturnToPool { get; }
+
+        /// <summary>True while Unbind is running further up the stack.</summary>
+        bool TeardownInProgress { get; }
+    }
+
+    public abstract class EntityMediator<TView> : IDisposable, IMediatorDriver where TView : View
     {
         private readonly List<IComponentBinding> _bindings = new(8);
         private readonly List<IDisposable> _disposables = new(4);
@@ -47,41 +66,99 @@ namespace Strada.Core.Sync
             _entity = entity;
             _view = view;
             _bound = true;
+            _bindGeneration++;
 
             OnBind();
         }
 
+        private bool _unbinding;
+        private bool _teardownFailed;
+        // Bumped by every Bind, so UpdateMediator can tell that the mediator it started with was
+        // released (and perhaps rented and bound again) by one of its own binding callbacks.
+        private int _bindGeneration;
+
+        bool IMediatorDriver.CanReturnToPool => !_bound && !_unbinding && !_disposed && !_teardownFailed;
+        bool IMediatorDriver.TeardownInProgress => _unbinding;
+
         public void Unbind()
         {
-            if (!_bound) return;
+            // As EntityView.Unbind: _bound stays true during OnUnbind so the override can still
+            // read the entity, and the separate flag keeps an OnUnbind that calls Unbind again
+            // from recursing without end. Every step runs even if an earlier one throws: a
+            // throwing OnUnbind used to skip the rest, leaking the mediator's bus subscriptions
+            // for good (M03-05). The first exception is then rethrown, so a caller of Unbind,
+            // Release or Dispose still sees it, as before.
+            if (!_bound || _unbinding) return;
+            _unbinding = true;
 
-            OnUnbind();
+            Exception first = null;
+            try
+            {
+                try { OnUnbind(); }
+                catch (Exception ex) { KeepFirst(ref first, ex); }
 
-            foreach (var binding in _bindings)
-                binding.Dispose();
-            _bindings.Clear();
+                for (int i = 0; i < _bindings.Count; i++)
+                {
+                    try { _bindings[i].Dispose(); }
+                    catch (Exception ex) { KeepFirst(ref first, ex); }
+                }
 
-            for (int i = _bindSubscriptions.Count - 1; i >= 0; i--)
-                _bindSubscriptions[i].Dispose();
-            _bindSubscriptions.Clear();
+                for (int i = _bindSubscriptions.Count - 1; i >= 0; i--)
+                {
+                    try { _bindSubscriptions[i].Dispose(); }
+                    catch (Exception ex) { KeepFirst(ref first, ex); }
+                }
 
-            // Drained here, not only in Dispose: a pooled mediator is Unbound and rented
-            // again, and Initialize re-runs OnInitialize each time. Without this every
-            // rent/release cycle left one more subscription registered forever.
-            for (int i = _disposables.Count - 1; i >= 0; i--)
-                _disposables[i].Dispose();
-            _disposables.Clear();
+                // Drained here, not only in Dispose: a pooled mediator is Unbound and rented
+                // again, and Initialize re-runs OnInitialize each time. Without this every
+                // rent/release cycle left one more subscription registered forever.
+                DisposeAll(_disposables, ref first);
+            }
+            finally
+            {
+                _bindings.Clear();
+                _bindSubscriptions.Clear();
+                _disposables.Clear();
+                _entity = default;
+                _view = null;
+                _bound = false;
+                _unbinding = false;
+                if (first != null) _teardownFailed = true;
+            }
 
-            _entity = default;
-            _view = null;
-            _bound = false;
+            if (first != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
+        }
+
+        // The first exception of a teardown is rethrown at its end; any later one is logged.
+        private static void KeepFirst(ref Exception first, Exception ex)
+        {
+            if (first == null) first = ex;
+            else UnityEngine.Debug.LogException(ex);
+        }
+
+        private static void DisposeAll(List<IDisposable> disposables, ref Exception first)
+        {
+            for (int i = disposables.Count - 1; i >= 0; i--)
+            {
+                try { disposables[i].Dispose(); }
+                catch (Exception ex) { KeepFirst(ref first, ex); }
+            }
+            disposables.Clear();
         }
 
         public void SyncBindings()
         {
             if (!_bound) return;
+            // A binding callback may release this mediator, and Create may rent the same
+            // instance for another entity at once: the list then holds the replacement's
+            // bindings, which belong to the replacement's own pass, not this one.
+            int generation = _bindGeneration;
             for (int i = 0; i < _bindings.Count; i++)
+            {
                 _bindings[i].Sync();
+                if (!_bound || generation != _bindGeneration) return;
+            }
         }
 
         public void PushBindings()
@@ -94,7 +171,11 @@ namespace Strada.Core.Sync
         public void UpdateMediator(float deltaTime)
         {
             if (!_bound) return;
+            int generation = _bindGeneration;
             SyncBindings();
+            // A binding callback may have released this mediator, and Create may have bound it
+            // again to another entity: OnUpdate belongs to the binding the pass started with.
+            if (!_bound || generation != _bindGeneration) return;
             OnUpdate(deltaTime);
         }
 
@@ -204,13 +285,20 @@ namespace Strada.Core.Sync
             if (_disposed) return;
             _disposed = true;
 
-            Unbind();
+            // Every step runs; the first exception is rethrown at the end.
+            Exception first = null;
+            try { Unbind(); }
+            catch (Exception ex) { KeepFirst(ref first, ex); }
 
-            foreach (var d in _disposables)
-                d.Dispose();
-            _disposables.Clear();
+            // Disposables added while unbound (from OnInitialize, say); a bound mediator's were
+            // drained by Unbind.
+            DisposeAll(_disposables, ref first);
 
-            OnDispose();
+            try { OnDispose(); }
+            catch (Exception ex) { KeepFirst(ref first, ex); }
+
+            if (first != null)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
         }
 
         protected virtual void OnDispose() { }

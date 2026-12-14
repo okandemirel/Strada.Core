@@ -38,6 +38,13 @@ namespace Strada.Core.ECS.Jobs
     /// <para><b>Disposal:</b> The buffer owns native memory and must be disposed. Allocator
     /// determines lifetime (e.g. <see cref="Unity.Collections.Allocator.TempJob"/> requires
     /// disposal within 4 frames).</para>
+    /// <para><b>Pass by <c>ref</c>:</b> this is a mutable struct. A copy (a by-value parameter,
+    /// a <c>readonly</c> field, a local <c>var copy = ecb</c>) shares the command stream but not
+    /// the deferred-entity counter, the command count or the created flag, so
+    /// <see cref="CreateEntity"/> through a copy hands out deferred indices the original hands
+    /// out again, and playback then puts components on the wrong entity. Pass the buffer as
+    /// <c>ref EntityCommandBuffer</c>, keep it in a mutable field, and let only the code that
+    /// created it dispose it, once (M02-03).</para>
     /// </remarks>
     public unsafe struct EntityCommandBuffer : IDisposable
     {

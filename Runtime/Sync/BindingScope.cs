@@ -16,8 +16,17 @@ namespace Strada.Core.Sync
             // Registering after teardown used to append to a list nothing walks again, leaving
             // the subscription live and unreachable. Dispose it immediately instead.
             if (_disposed) { disposable.Dispose(); return disposable; }
+            TakeOwnership(disposable);
             _disposables.Add(disposable);
             return disposable;
+        }
+
+        // Every way into the scope goes through here. An operator the scope holds is the
+        // scope's: a binding or computed built on it and disposed early must not take it down
+        // with that consumer's chain while the scope is alive.
+        private static void TakeOwnership(object disposable)
+        {
+            if (disposable is IReactiveOperator op) op.TakeOwnership();
         }
 
         /// <summary>
@@ -29,6 +38,7 @@ namespace Strada.Core.Sync
         {
             if (disposable == null) throw new ArgumentNullException(nameof(disposable));
             if (_disposed) { disposable.Dispose(); return disposable; }
+            TakeOwnership(disposable);
             _disposables.Add(disposable);
             return disposable;
         }
@@ -160,6 +170,8 @@ namespace Strada.Core.Sync
         private Strada.Core.SubscriptionToken _sourceToken;
         private Strada.Core.SubscriptionToken _targetToken;
         private bool _updating;
+        private bool _settingUp;
+        private bool _sourceChangedDuringSetup;
         private bool _disposed;
 
         public TwoWayBinding(ReactiveProperty<T> source, ReactiveProperty<T> target)
@@ -169,14 +181,33 @@ namespace Strada.Core.Sync
             _sourceHandler = OnSourceChanged;
             _targetHandler = OnTargetChanged;
 
-            _target.SetWithoutNotify(_source.Value);
+            // The target is set through its setter, so its subscribers see the initial value
+            // (M03-07). The source is observed first, guarded: a target subscriber that
+            // normalizes the source (clamps 101 to 100) during that write is only recorded, and
+            // the target is written again once the write has finished notifying, so both
+            // converge. The target handler is subscribed last, so the initial write cannot echo
+            // back. If a target subscriber throws, nothing stays subscribed.
+            _settingUp = true;
             _sourceToken = _source.Subscribe(_sourceHandler);
+            try
+            {
+                int passes = 0;
+                do
+                {
+                    if (++passes > ReactiveExtensions.MaxSetupPasses) ReactiveExtensions.ThrowSetupDidNotSettle(GetType());
+                    _sourceChangedDuringSetup = false;
+                    _target.Value = _source.Value;
+                } while (_sourceChangedDuringSetup);
+            }
+            catch { _sourceToken.Dispose(); throw; }
+            finally { _settingUp = false; }
             _targetToken = _target.Subscribe(_targetHandler);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void OnSourceChanged(T value)
         {
+            if (_settingUp) { _sourceChangedDuringSetup = true; return; }
             if (_updating) return;
             _updating = true;
             try { _target.Value = value; }
@@ -212,6 +243,8 @@ namespace Strada.Core.Sync
         private Strada.Core.SubscriptionToken _sourceToken;
         private Strada.Core.SubscriptionToken _targetToken;
         private bool _updating;
+        private bool _settingUp;
+        private bool _sourceChangedDuringSetup;
         private bool _disposed;
 
         public TwoWayBinding(
@@ -227,14 +260,29 @@ namespace Strada.Core.Sync
             _sourceHandler = OnSourceChanged;
             _targetHandler = OnTargetChanged;
 
-            _target.SetWithoutNotify(_toTarget(_source.Value));
+            // Guarded source first, then the initial value through the setter, then the target
+            // handler; see TwoWayBinding<T> (M03-07).
+            _settingUp = true;
             _sourceToken = _source.Subscribe(_sourceHandler);
+            try
+            {
+                int passes = 0;
+                do
+                {
+                    if (++passes > ReactiveExtensions.MaxSetupPasses) ReactiveExtensions.ThrowSetupDidNotSettle(GetType());
+                    _sourceChangedDuringSetup = false;
+                    _target.Value = _toTarget(_source.Value);
+                } while (_sourceChangedDuringSetup);
+            }
+            catch { _sourceToken.Dispose(); throw; }
+            finally { _settingUp = false; }
             _targetToken = _target.Subscribe(_targetHandler);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void OnSourceChanged(TSource value)
         {
+            if (_settingUp) { _sourceChangedDuringSetup = true; return; }
             if (_updating) return;
             _updating = true;
             try { _target.Value = _toTarget(value); }
@@ -270,6 +318,8 @@ namespace Strada.Core.Sync
         private Strada.Core.SubscriptionToken _sourceToken;
         private Strada.Core.SubscriptionToken _targetToken;
         private bool _updating;
+        private bool _settingUp;
+        private bool _sourceChangedDuringSetup;
         private bool _disposed;
 
         public ValidatedBinding(
@@ -285,16 +335,30 @@ namespace Strada.Core.Sync
             _sourceHandler = OnSourceChanged;
             _targetHandler = OnTargetChanged;
 
-            if (_validator(_source.Value))
-                _target.SetWithoutNotify(_source.Value);
-
+            // Guarded source first, then the initial value through the setter, then the target
+            // handler; see TwoWayBinding<T> (M03-07).
+            _settingUp = true;
             _sourceToken = _source.Subscribe(_sourceHandler);
+            try
+            {
+                int passes = 0;
+                do
+                {
+                    if (++passes > ReactiveExtensions.MaxSetupPasses) ReactiveExtensions.ThrowSetupDidNotSettle(GetType());
+                    _sourceChangedDuringSetup = false;
+                    if (_validator(_source.Value))
+                        _target.Value = _source.Value;
+                } while (_sourceChangedDuringSetup);
+            }
+            catch { _sourceToken.Dispose(); throw; }
+            finally { _settingUp = false; }
             _targetToken = _target.Subscribe(_targetHandler);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void OnSourceChanged(T value)
         {
+            if (_settingUp) { _sourceChangedDuringSetup = true; return; }
             if (_updating) return;
             if (!_validator(value))
             {

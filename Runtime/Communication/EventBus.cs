@@ -92,6 +92,18 @@ namespace Strada.Core.Communication
         private object[] _asyncSignalHandlers = new object[64];
         private object[] _asyncQueryHandlers = new object[64];
 
+        // Which registration each single-handler slot holds: a bus-wide serial stamped on every
+        // registration, written under _lock and read only by token disposal. A token clears its
+        // slot only while the slot still holds ITS registration. Comparing the handler instance
+        // instead let a stale token remove a later registration of the same handler — after a
+        // Clear, or h -> h2 -> h — and the next Send threw "No signal handler registered"
+        // (M03-10). Dispatch never reads these.
+        private int _registrationSerial;
+        private int[] _signalSerials = new int[64];
+        private int[] _querySerials = new int[64];
+        private int[] _asyncSignalSerials = new int[64];
+        private int[] _asyncQuerySerials = new int[64];
+
         // Written by Dispose on one thread and read by every dispatch on others; without
         // volatile the JIT may hoist the read out of a loop and keep dispatching into a
         // disposed bus. Matches Container._disposed.
@@ -212,15 +224,16 @@ namespace Strada.Core.Communication
         /// <summary>
         /// Registers a signal handler and returns a <see cref="Strada.Core.SubscriptionToken"/>
         /// whose disposal removes <paramref name="handler"/> from the single-handler slot
-        /// for <typeparamref name="TSignal"/>. Disposal is race-safe: if a later
-        /// <c>RegisterSignalHandler</c> call has already replaced the slot with a
-        /// different handler, the token does not clear it.
+        /// for <typeparamref name="TSignal"/>. Disposal is race-safe: once a later
+        /// <c>RegisterSignalHandler</c> call (even with the same handler) or a Clear has taken
+        /// the slot, the token is inert.
         /// </summary>
         public Strada.Core.SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct
         {
             if (_disposed) ThrowDisposed();
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
+            int serial;
             lock (_lock)
             {
                 var id = SignalTypeId<TSignal>.Id;
@@ -229,6 +242,7 @@ namespace Strada.Core.Communication
                 if (_signalHandlers[id] != null)
                     Debug.LogWarning($"[EventBus] Signal handler for '{typeof(TSignal).Name}' is being replaced.");
 
+                serial = StampSlot(ref _signalSerials, id);
                 Volatile.Write(ref _signalHandlers[id], handler);
             }
 
@@ -237,10 +251,7 @@ namespace Strada.Core.Communication
                 if (_disposed) return;
                 lock (_lock)
                 {
-                    var id = SignalTypeId<TSignal>.Id;
-                    var arr = _signalHandlers;
-                    if (id < arr.Length && ReferenceEquals(arr[id], handler))
-                        Volatile.Write(ref arr[id], null);
+                    ClearSlotIfCurrent(_signalHandlers, _signalSerials, SignalTypeId<TSignal>.Id, serial);
                 }
             });
         }
@@ -263,9 +274,9 @@ namespace Strada.Core.Communication
         /// <summary>
         /// Registers a query handler and returns a <see cref="Strada.Core.SubscriptionToken"/>
         /// whose disposal removes <paramref name="handler"/> from the single-handler slot
-        /// for <typeparamref name="TQuery"/>. Disposal is race-safe: if a later
-        /// <c>RegisterQueryHandler</c> call has already replaced the slot with a
-        /// different handler, the token does not clear it.
+        /// for <typeparamref name="TQuery"/>. Disposal is race-safe: once a later
+        /// <c>RegisterQueryHandler</c> call (even with the same handler) or a Clear has taken
+        /// the slot, the token is inert.
         /// </summary>
         public Strada.Core.SubscriptionToken RegisterQueryHandler<TQuery, TResult>(IQueryHandler<TQuery, TResult> handler)
             where TQuery : struct, IQuery<TResult>
@@ -273,10 +284,12 @@ namespace Strada.Core.Communication
             if (_disposed) ThrowDisposed();
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
+            int serial;
             lock (_lock)
             {
                 var id = QueryTypeId<TQuery>.Id;
                 EnsureCapacity(ref _queryHandlers, id);
+                serial = StampSlot(ref _querySerials, id);
                 Volatile.Write(ref _queryHandlers[id], handler);
             }
 
@@ -285,10 +298,7 @@ namespace Strada.Core.Communication
                 if (_disposed) return;
                 lock (_lock)
                 {
-                    var id = QueryTypeId<TQuery>.Id;
-                    var arr = _queryHandlers;
-                    if (id < arr.Length && ReferenceEquals(arr[id], handler))
-                        Volatile.Write(ref arr[id], null);
+                    ClearSlotIfCurrent(_queryHandlers, _querySerials, QueryTypeId<TQuery>.Id, serial);
                 }
             });
         }
@@ -440,18 +450,20 @@ namespace Strada.Core.Communication
         /// <summary>
         /// Registers an async signal handler and returns a <see cref="Strada.Core.SubscriptionToken"/>
         /// whose disposal removes <paramref name="handler"/> from the single-handler slot for
-        /// <typeparamref name="TSignal"/>. Disposal is race-safe: if a later registration has
-        /// already replaced the slot, the token does not clear it.
+        /// <typeparamref name="TSignal"/>. Disposal is race-safe: once a later registration (even
+        /// of the same handler) or a Clear has taken the slot, the token is inert.
         /// </summary>
         public Strada.Core.SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct
         {
             if (_disposed) ThrowDisposed();
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
+            int serial;
             lock (_lock)
             {
                 var id = AsyncSignalTypeId<TSignal>.Id;
                 EnsureCapacity(ref _asyncSignalHandlers, id);
+                serial = StampSlot(ref _asyncSignalSerials, id);
                 Volatile.Write(ref _asyncSignalHandlers[id], handler);
             }
 
@@ -460,10 +472,7 @@ namespace Strada.Core.Communication
                 if (_disposed) return;
                 lock (_lock)
                 {
-                    var id = AsyncSignalTypeId<TSignal>.Id;
-                    var arr = _asyncSignalHandlers;
-                    if (id < arr.Length && ReferenceEquals(arr[id], handler))
-                        Volatile.Write(ref arr[id], null);
+                    ClearSlotIfCurrent(_asyncSignalHandlers, _asyncSignalSerials, AsyncSignalTypeId<TSignal>.Id, serial);
                 }
             });
         }
@@ -512,8 +521,8 @@ namespace Strada.Core.Communication
         /// <summary>
         /// Registers an async query handler and returns a <see cref="Strada.Core.SubscriptionToken"/>
         /// whose disposal removes <paramref name="handler"/> from the single-handler slot for
-        /// <typeparamref name="TQuery"/>. Disposal is race-safe: if a later registration has
-        /// already replaced the slot, the token does not clear it.
+        /// <typeparamref name="TQuery"/>. Disposal is race-safe: once a later registration (even
+        /// of the same handler) or a Clear has taken the slot, the token is inert.
         /// </summary>
         public Strada.Core.SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler)
             where TQuery : struct, IAsyncQuery<TResult>
@@ -521,10 +530,12 @@ namespace Strada.Core.Communication
             if (_disposed) ThrowDisposed();
             if (handler == null) throw new ArgumentNullException(nameof(handler));
 
+            int serial;
             lock (_lock)
             {
                 var id = AsyncQueryTypeId<TQuery>.Id;
                 EnsureCapacity(ref _asyncQueryHandlers, id);
+                serial = StampSlot(ref _asyncQuerySerials, id);
                 Volatile.Write(ref _asyncQueryHandlers[id], handler);
             }
 
@@ -533,10 +544,7 @@ namespace Strada.Core.Communication
                 if (_disposed) return;
                 lock (_lock)
                 {
-                    var id = AsyncQueryTypeId<TQuery>.Id;
-                    var arr = _asyncQueryHandlers;
-                    if (id < arr.Length && ReferenceEquals(arr[id], handler))
-                        Volatile.Write(ref arr[id], null);
+                    ClearSlotIfCurrent(_asyncQueryHandlers, _asyncQuerySerials, AsyncQueryTypeId<TQuery>.Id, serial);
                 }
             });
         }
@@ -590,6 +598,28 @@ namespace Strada.Core.Communication
             var newArray = new object[newSize];
             Array.Copy(array, newArray, array.Length);
             Volatile.Write(ref array, newArray);
+        }
+
+        // Under _lock. Stamps slot id with a fresh registration serial and returns it.
+        private int StampSlot(ref int[] serials, int id)
+        {
+            if (id >= serials.Length)
+            {
+                var newSize = serials.Length;
+                while (newSize <= id)
+                    newSize *= 2;
+                Array.Resize(ref serials, newSize);
+            }
+            int serial = ++_registrationSerial;
+            serials[id] = serial;
+            return serial;
+        }
+
+        // Under _lock. Empties slot id only if it still holds the registration stamped serial.
+        private static void ClearSlotIfCurrent(object[] handlers, int[] serials, int id, int serial)
+        {
+            if (id < serials.Length && serials[id] == serial && id < handlers.Length)
+                Volatile.Write(ref handlers[id], null);
         }
 
         // The observer is editor tooling. Its failures are logged, never propagated into the

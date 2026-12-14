@@ -23,6 +23,10 @@ namespace Strada.Core.Sync
         // skipped the next handler whenever one unsubscribed itself from inside the callback.
         private Action<T>[] _handlers = Array.Empty<Action<T>>();
         private readonly List<IDisposable> _subscriptions = new(4);
+        // Dependencies built by the operator extensions (From(hp.Select(f), ...)): this
+        // property is their terminal consumer, so it releases them on Dispose (M03-06).
+        // Null until one is watched, so a property over plain sources allocates nothing more.
+        private List<object> _chainDependencies;
         private T _cachedValue;
         private bool _isDirty = true;
         private bool _disposed;
@@ -160,6 +164,7 @@ namespace Strada.Core.Sync
             if (dependency is IUntypedReactiveProperty untyped)
             {
                 _subscriptions.Add(untyped.SubscribeUntyped(Invalidate));
+                TrackChainDependency(dependency);
                 return;
             }
 
@@ -186,6 +191,7 @@ namespace Strada.Core.Sync
 
                     var token = (IDisposable)subscribeMethod.Invoke(dependency, new object[] { handler });
                     _subscriptions.Add(token);
+                    TrackChainDependency(dependency);
                     return;
                 }
             }
@@ -232,6 +238,13 @@ namespace Strada.Core.Sync
             // Subscribe returns a SubscriptionToken (IDisposable) directly from the
             // interface — zero extra wrapper objects on the concrete-type fast path.
             _subscriptions.Add(dependency.Subscribe(handler));
+            TrackChainDependency(dependency);
+        }
+
+        private void TrackChainDependency(object dependency)
+        {
+            if (dependency is IReactiveOperator)
+                (_chainDependencies ??= new List<object>(1)).Add(dependency);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -277,6 +290,15 @@ namespace Strada.Core.Sync
         public Strada.Core.SubscriptionToken Subscribe(Action<T> handler)
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
+            // Without subscribers Invalidate leaves the cache dirty and stale; the first
+            // subscriber's first change would then be compared against that stale value, and a
+            // real change was missed (or a non-change reported) (M03-08). Refreshing here keeps
+            // the unobserved path lazy.
+            if (_isDirty && _handlers.Length == 0)
+            {
+                _cachedValue = _computation();
+                _isDirty = false;
+            }
             var current = _handlers;
             var grown = new Action<T>[current.Length + 1];
             Array.Copy(current, grown, current.Length);
@@ -323,6 +345,14 @@ namespace Strada.Core.Sync
 
             _subscriptions.Clear();
             _handlers = Array.Empty<Action<T>>();
+
+            // After the tokens above, so a released operator sees no subscriber left.
+            if (_chainDependencies != null)
+            {
+                foreach (var dependency in _chainDependencies)
+                    ReactiveExtensions.ReleaseIfOperator(dependency);
+                _chainDependencies = null;
+            }
         }
 
     }
