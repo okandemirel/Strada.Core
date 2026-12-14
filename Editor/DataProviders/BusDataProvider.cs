@@ -145,6 +145,15 @@ namespace Strada.Core.Editor.DataProviders
         }
 
         /// <summary>
+        /// How many messages the log holds, without copying them: the Dashboard's status
+        /// bar reads this on every repaint.
+        /// </summary>
+        public int LogEntryCount
+        {
+            get { lock (_logLock) return _logEntries.Count; }
+        }
+
+        /// <summary>
         /// Gets log entries matching the specified filter.
         /// </summary>
         public IReadOnlyList<MessageLogEntry> GetLogEntries(MessageFilter filter = null)

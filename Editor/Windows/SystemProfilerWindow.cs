@@ -24,6 +24,7 @@ namespace Strada.Core.Editor.Windows
         private float _criticalThresholdMs = 5.0f;
 
         private SystemProfiler _profiler;
+        private Profiling.SystemTimingCollector _collector;
         private bool _isRecording;
         private double _lastUpdateTime;
         private float _updateInterval = 0.1f;
@@ -115,6 +116,7 @@ namespace Strada.Core.Editor.Windows
         private void OnEnable()
         {
             _profiler = new SystemProfiler();
+            _collector = new Profiling.SystemTimingCollector(_profiler);
             _phaseFoldouts = new Dictionary<UpdatePhase, bool>();
             _systemDetailFoldouts = new Dictionary<Type, bool>();
 
@@ -998,11 +1000,6 @@ namespace Strada.Core.Editor.Windows
             Repaint();
         }
 
-        private readonly List<(Type type, ECS.World.UpdatePhase phase)> _systemScratch = new List<(Type, ECS.World.UpdatePhase)>();
-        // The frame each source was last sampled at, so a source that has not run since is
-        // not recorded again as if it had.
-        private readonly Dictionary<(ECS.World.ISystemTimingSource source, Type system), int> _sampledFrames = new Dictionary<(ECS.World.ISystemTimingSource, Type), int>();
-
         private void RefreshSystemList()
         {
             try
@@ -1010,13 +1007,7 @@ namespace Strada.Core.Editor.Windows
                 // Every runner the editor can see — the World's scheduler AND the
                 // bootstrapper's SystemRunner — through the typed contract rather than a
                 // reflected private field of one of them (EDX-03).
-                foreach (var source in Profiling.SystemTimingSources.All())
-                {
-                    _systemScratch.Clear();
-                    source.CollectSystems(_systemScratch);
-                    foreach (var (type, phase) in _systemScratch)
-                        _profiler.RegisterSystem(type, ConvertToEditorPhase(phase));
-                }
+                _collector.RegisterSystems(Profiling.SystemTimingSources.All());
             }
             catch (Exception ex)
             {
@@ -1024,38 +1015,11 @@ namespace Strada.Core.Editor.Windows
             }
         }
 
-        private UpdatePhase ConvertToEditorPhase(ECS.World.UpdatePhase runtimePhase)
-        {
-            return runtimePhase switch
-            {
-                ECS.World.UpdatePhase.Initialization => UpdatePhase.PreUpdate,
-                ECS.World.UpdatePhase.Update => UpdatePhase.Update,
-                ECS.World.UpdatePhase.LateUpdate => UpdatePhase.LateUpdate,
-                ECS.World.UpdatePhase.FixedUpdate => UpdatePhase.FixedUpdate,
-                _ => UpdatePhase.Update
-            };
-        }
-
         private void CollectTimingSamples()
         {
             try
             {
-                foreach (var source in Profiling.SystemTimingSources.All())
-                {
-                    // One sample per execution: the editor loop polls faster than the game
-                    // may run, and re-recording the same frame's numbers inflated the stats.
-                    // Per system, not per source: a FixedUpdate system that did not run this
-                    // frame must not be re-recorded because an Update system did.
-                    var frames = source.LastExecutionFrames;
-                    foreach (var kvp in source.LastExecutionTimes)
-                    {
-                        if (!frames.TryGetValue(kvp.Key, out var frame)) continue;
-                        var key = (source, kvp.Key);
-                        if (_sampledFrames.TryGetValue(key, out var seen) && seen == frame) continue;
-                        _sampledFrames[key] = frame;
-                        _profiler.RecordSample(kvp.Key, kvp.Value);
-                    }
-                }
+                _collector.Collect(Profiling.SystemTimingSources.All());
             }
             catch (Exception ex)
             {

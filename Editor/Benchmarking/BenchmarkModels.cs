@@ -95,6 +95,8 @@ namespace Strada.Core.Editor.Benchmarking
         public BenchmarkResult Current;
         public double PercentageChange;
         public bool IsRegression;
+        /// <summary>The current run produced no timings (it threw), so there is nothing to compare.</summary>
+        public bool CurrentFailed;
         
         /// <summary>
         /// Compares two benchmark results and determines if there's a regression.
@@ -112,6 +114,21 @@ namespace Strada.Core.Editor.Benchmarking
                     Current = current,
                     PercentageChange = 0,
                     IsRegression = false
+                };
+            }
+
+            // A run that threw has no timings at all (Passed is also false when a threshold
+            // fails, but that run did produce timings). Comparing its zeros gave −100%, drawn
+            // as an improvement and hidden by "Show Only Regressions" (M05-05).
+            if (!current.Passed && current.TotalTimeMs <= 0 && current.AverageTimeMs <= 0)
+            {
+                return new BenchmarkComparison
+                {
+                    Baseline = baseline,
+                    Current = current,
+                    PercentageChange = 0,
+                    IsRegression = true,
+                    CurrentFailed = true
                 };
             }
 

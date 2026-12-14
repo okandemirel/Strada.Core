@@ -379,8 +379,9 @@ namespace Strada.Core.Editor.Windows
 
             DrawUtilizationBar(pool.Utilization);
 
-            EditorGUI.BeginDisabledGroup(pool.ActiveCount == 0);
-            if (GUILayout.Button("Return All", EditorStyles.miniButton, GUILayout.Width(75)))
+            EditorGUI.BeginDisabledGroup(pool.ActiveCount == 0 || pool.ReturnAllMethod == null);
+            var returnAllLabel = pool.ReturnAllMethod == null ? ReturnAllUnsupportedLabel : ReturnAllLabel;
+            if (GUILayout.Button(returnAllLabel, EditorStyles.miniButton, GUILayout.Width(75)))
             {
                 if (EditorUtility.DisplayDialog(
                     "Force Return All",
@@ -691,8 +692,22 @@ namespace Strada.Core.Editor.Windows
             info.CountActiveProperty = FindProperty(poolType, "CountActive", "ActiveCount", "Count");
             info.CountInactiveProperty = FindProperty(poolType, "CountInactive", "InactiveCount", "AvailableCount");
             info.CountAllProperty = FindProperty(poolType, "CountAll", "TotalCount", "Capacity", "Size");
-            info.ClearMethod = FindMethod(poolType, "Clear", "ReleaseAll", "ReturnAll", "Reset");
+            info.ReturnAllMethod = FindReturnAllMethod(poolType);
         }
+
+        private static readonly GUIContent ReturnAllLabel = new GUIContent("Return All");
+        private static readonly GUIContent ReturnAllUnsupportedLabel =
+            new GUIContent("Return All", "This pool has no method that returns its active objects.");
+
+        /// <summary>The method "Return All" invokes on a pool of this type, or null when it has none.</summary>
+        /// <remarks>
+        /// Only methods that return the active objects. Clear() used to come first: on an
+        /// ObjectPool it throws the idle instances away and returns nothing, on a ViewPool it
+        /// destroys the whole pool, and on a List picked up by its name it wipes the list
+        /// (M05-03, M05-09). A pool without such a method gets a disabled button.
+        /// </remarks>
+        internal static MethodInfo FindReturnAllMethod(Type poolType)
+            => FindMethod(poolType, "DespawnAll", "ReturnAll", "ReleaseAll");
 
         private static PropertyInfo FindProperty(Type type, params string[] candidateNames)
         {
@@ -802,15 +817,15 @@ namespace Strada.Core.Editor.Windows
         /// </summary>
         private void ForceReturnAll(PoolInfo pool)
         {
-            if (pool.ClearMethod == null)
+            if (pool.ReturnAllMethod == null)
             {
-                Debug.LogWarning($"[PoolMonitor] No clear/return method found for pool '{pool.TypeName}'.");
+                Debug.LogWarning($"[PoolMonitor] No return-all method found for pool '{pool.TypeName}'.");
                 return;
             }
 
             try
             {
-                pool.ClearMethod.Invoke(pool.PoolInstance, null);
+                pool.ReturnAllMethod.Invoke(pool.PoolInstance, null);
                 Debug.Log($"[PoolMonitor] Forced return of all objects in pool '{pool.TypeName}'.");
                 RefreshPoolData();
             }
@@ -887,7 +902,7 @@ namespace Strada.Core.Editor.Windows
             public PropertyInfo CountActiveProperty;
             public PropertyInfo CountInactiveProperty;
             public PropertyInfo CountAllProperty;
-            public MethodInfo ClearMethod;
+            public MethodInfo ReturnAllMethod;
         }
     }
 }

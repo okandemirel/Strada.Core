@@ -505,17 +505,34 @@ Debug.Log($"Allocated: {after - before} bytes");
 
 ## Hot Reload Issues
 
+> **Experimental.** Hot Reload is an experimental editor feature and is labelled so in its
+> menu (**Strada → Settings → Hot Reload (Experimental)**) and in Project Settings. Its
+> limits today:
+>
+> - It watches only `ConfigData` assets whose name starts with `CD_`, saved during Play
+>   Mode. `ModuleConfig` assets and `ConfigData` assets with other names are not watched.
+> - It notifies only `IConfigDependentService` listeners registered with
+>   `HotReloadManager.RegisterDependentService<TConfig>()`. That interface lives in the
+>   Editor assembly, and nothing in the package registers one, so runtime services are not
+>   told about a change.
+> - Each reload captures and restores every entity's components, which costs time
+>   proportional to the size of the world.
+>
+> A ScriptableObject edited in Play Mode is the same object the game reads, so code that
+> reads its fields each time it needs them sees the edit without Hot Reload.
+
 ### Config Changes Not Applying
 
 **Symptom:**
-ModuleConfig changes not reflected in Play mode.
+`CD_` config changes not reflected in Play mode.
 
 **Checklist:**
 
-1. ✅ Hot Reload enabled: **Strada → Settings → Hot Reload → Enable Hot Reload**
+1. ✅ Hot Reload enabled: **Strada → Settings → Hot Reload (Experimental) → Enable Hot Reload**
 2. ✅ Notifications enabled (helps debugging)
 3. ✅ Config is saved (Ctrl+S)
 4. ✅ Playing in Editor (not standalone build)
+5. ✅ The asset is a `ConfigData` whose name starts with `CD_` (a `ModuleConfig` is not watched)
 
 ### Entity State Lost on Reload
 
@@ -584,14 +601,28 @@ static void SaveState()
 - Detect circular references
 - Module relationships
 
-### Time Machine
+### Time Machine (Experimental)
 
-**Location:** Strada → Debugger → Time Machine (Ctrl+Shift+T)
+**Location:** Strada → Debugger → Time Machine (Experimental) (Ctrl+Shift+T)
 
 **Features:**
 - Record entity states
 - Playback timeline
 - Debug state transitions
+
+> **Experimental.** Replay restores snapshots into the live Play Mode world; it does not
+> use a separate inspection world. Known limits:
+>
+> - The game is not paused during replay, so systems keep running on the restored state.
+>   Pause the game yourself before scrubbing.
+> - Pressing **Clear** or closing the window while replaying drops the live backup, and
+>   the world stays at the replayed frame. Use **Return to Live** first.
+> - Components of a `ReactiveEntityManager` are not captured, and replay (including
+>   Return to Live) clears them.
+> - Recording follows the editor clock, so it keeps capturing while the game is paused,
+>   and playback speed ignores the capture interval.
+>
+> These affect only the Play Mode session; nothing is written to disk.
 
 ---
 

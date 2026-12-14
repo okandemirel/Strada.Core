@@ -309,7 +309,8 @@ namespace Strada.Core.Editor.Windows
                 {
                     var comparison = _comparisons.FirstOrDefault(c => c.Current?.Name == result.Name);
 
-                    if (_showOnlyRegressions && (comparison == null || !comparison.IsRegression))
+                    // A failed run belongs in the regression view, with or without a baseline.
+                    if (_showOnlyRegressions && result.Passed && (comparison == null || !comparison.IsRegression))
                         continue;
 
                     DrawResultItem(result, comparison);
@@ -378,6 +379,15 @@ namespace Strada.Core.Editor.Windows
 
         private void DrawComparisonIndicator(BenchmarkComparison comparison)
         {
+            if (comparison.CurrentFailed)
+            {
+                var prevFailColor = GUI.contentColor;
+                GUI.contentColor = _regressionColor;
+                EditorGUILayout.LabelField("✖ failed", GUILayout.Width(80));
+                GUI.contentColor = prevFailColor;
+                return;
+            }
+
             var changeText = comparison.PercentageChange >= 0
                 ? $"+{comparison.PercentageChange:F1}%"
                 : $"{comparison.PercentageChange:F1}%";

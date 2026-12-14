@@ -81,6 +81,7 @@ namespace Strada.Core.Editor.Windows
         private Vector2 _messageDetailScroll;
 
         private SystemProfiler _profiler;
+        private SystemTimingCollector _collector;
         private bool _isRecording;
         private float _warningThresholdMs = 1.0f;
         private float _criticalThresholdMs = 5.0f;
@@ -98,11 +99,8 @@ namespace Strada.Core.Editor.Windows
         private readonly Color _normalColor = new Color(0.7f, 0.9f, 0.7f);
 
         // FPS tracking
-        private double _lastFpsTime;
-        private int _frameCount;
         private float _currentFps;
         private float _currentFrameTime;
-        private double _previousUpdateTime;
 
         // Sparkline history
         private const int SparklineHistorySize = 30;
@@ -171,6 +169,7 @@ namespace Strada.Core.Editor.Windows
             _moduleProvider = ModuleDataProvider.Instance;
             _busProvider = BusDataProvider.Instance;
             _profiler = new SystemProfiler();
+            _collector = new SystemTimingCollector(_profiler);
 
             EditorApplication.playModeStateChanged += OnPlayModeStateChanged;
 
@@ -211,23 +210,61 @@ namespace Strada.Core.Editor.Windows
             Repaint();
         }
 
+        /// <summary>
+        /// The status bar's FPS and frame-time readout. It is sampled from the editor's
+        /// OnInspectorUpdate tick (about 10 Hz) but measures the game: frames are counted
+        /// from Time.frameCount, not from the ticks, which read a 144 fps game as 10 (M05-08).
+        /// </summary>
+        internal sealed class FrameRateSampler
+        {
+            private double _windowStart = -1;
+            private int _windowStartFrame;
+
+            public float Fps { get; private set; }
+            public float FrameMs { get; private set; }
+
+            public void Sample(int gameFrameCount, double now, float unscaledDeltaTime)
+            {
+                FrameMs = unscaledDeltaTime * 1000f;
+
+                if (_windowStart < 0 || gameFrameCount < _windowStartFrame)
+                {
+                    _windowStart = now;
+                    _windowStartFrame = gameFrameCount;
+                    return;
+                }
+
+                if (now - _windowStart >= 1.0)
+                {
+                    Fps = (gameFrameCount - _windowStartFrame) / (float)(now - _windowStart);
+                    _windowStart = now;
+                    _windowStartFrame = gameFrameCount;
+                }
+            }
+
+            public void Reset()
+            {
+                _windowStart = -1;
+                Fps = 0f;
+                FrameMs = 0f;
+            }
+        }
+
+        private readonly FrameRateSampler _frameRate = new FrameRateSampler();
+
         private void OnInspectorUpdate()
         {
-            // FPS tracking (works in both play and edit mode)
             var currentTime = EditorApplication.timeSinceStartup;
-            if (_previousUpdateTime > 0)
-            {
-                _currentFrameTime = (float)(currentTime - _previousUpdateTime) * 1000f;
-            }
-            _previousUpdateTime = currentTime;
-            _frameCount++;
 
-            if (currentTime - _lastFpsTime >= 1.0)
-            {
-                _currentFps = _frameCount / (float)(currentTime - _lastFpsTime);
-                _frameCount = 0;
-                _lastFpsTime = currentTime;
-            }
+            // There is no game frame rate outside Play Mode; the readout is hidden there.
+            if (Application.isPlaying) _frameRate.Sample(Time.frameCount, currentTime, Time.unscaledDeltaTime);
+            else _frameRate.Reset();
+            _currentFps = _frameRate.Fps;
+            _currentFrameTime = _frameRate.FrameMs;
+
+            // Fed whatever the tab and the auto-refresh setting: the Performance tab's
+            // profiler used to be read but never written (M05-02).
+            if (Application.isPlaying && _isRecording) CollectTimingSamples();
 
             if (!Application.isPlaying || !_autoRefresh) return;
 
@@ -262,8 +299,7 @@ namespace Strada.Core.Editor.Windows
 
             if (_busProvider.IsAvailable)
             {
-                var entries = _busProvider.GetLogEntries();
-                AddToHistory(_messageCountHistory, entries.Count);
+                AddToHistory(_messageCountHistory, _busProvider.LogEntryCount);
             }
         }
 
@@ -472,8 +508,7 @@ namespace Strada.Core.Editor.Windows
 
             if (_busProvider.IsAvailable)
             {
-                var entries = _busProvider.GetLogEntries();
-                GUILayout.Label($"Messages: {entries.Count}", EditorStyles.miniLabel);
+                GUILayout.Label($"Messages: {_busProvider.LogEntryCount}", EditorStyles.miniLabel);
                 DrawInlineSparkline(_messageCountHistory, _warningColor);
             }
         }
@@ -752,7 +787,7 @@ namespace Strada.Core.Editor.Windows
             {
                 var entityCount = _worldProvider.IsAvailable ? (_worldProvider.GetData()?.EntityCount ?? 0) : 0;
                 var serviceCount = _containerProvider.IsAvailable ? (_containerProvider.GetData()?.RegistrationCount ?? 0) : 0;
-                var msgCount = _busProvider.IsAvailable ? _busProvider.GetLogEntries().Count : 0;
+                var msgCount = _busProvider.IsAvailable ? _busProvider.LogEntryCount : 0;
                 Debug.Log($"[Strada Snapshot] Entities: {entityCount} | Services: {serviceCount} | Messages: {msgCount} | FPS: {_currentFps:F0}");
                 AddAlert("Snapshot logged to Console", _normalColor, 3f);
             }
@@ -869,11 +904,10 @@ namespace Strada.Core.Editor.Windows
             GUILayout.Space(10);
 
             GUILayout.Label("Lifetime:", GUILayout.Width(55));
-            var lifetimeOptions = new[] { "All", "Singleton", "Transient", "Scoped" };
-            var currentIndex = _lifetimeFilter.HasValue ? (int)_lifetimeFilter.Value + 1 : 0;
-            var newIndex = EditorGUILayout.Popup(currentIndex, lifetimeOptions, EditorStyles.toolbarPopup, GUILayout.Width(80));
+            var currentIndex = LifetimeFilterIndexOf(_lifetimeFilter);
+            var newIndex = EditorGUILayout.Popup(currentIndex, LifetimeFilterOptions, EditorStyles.toolbarPopup, GUILayout.Width(80));
 
-            var newFilter = newIndex == 0 ? (Lifetime?)null : (Lifetime)(newIndex - 1);
+            var newFilter = LifetimeFromFilterIndex(newIndex);
             if (newFilter != _lifetimeFilter)
             {
                 _lifetimeFilter = newFilter;
@@ -918,7 +952,7 @@ namespace Strada.Core.Editor.Windows
             var lifetimeColor = GetLifetimeColor(reg.Lifetime);
             var prevBg = GUI.backgroundColor;
             GUI.backgroundColor = lifetimeColor;
-            GUILayout.Label(reg.Lifetime.ToString().Substring(0, 1), EditorStyles.miniButton, GUILayout.Width(20));
+            GUILayout.Label(LifetimeBadge(reg.Lifetime), EditorStyles.miniButton, GUILayout.Width(20));
             GUI.backgroundColor = prevBg;
 
             var typeName = reg.ServiceType.Name;
@@ -973,6 +1007,29 @@ namespace Strada.Core.Editor.Windows
 
             EditorGUILayout.EndVertical();
         }
+
+        internal static readonly string[] LifetimeFilterOptions = { "All", "Singleton", "Transient", "Scoped" };
+
+        // Mapped by name, not by enum ordinal: Lifetime is { Transient, Singleton, Scoped },
+        // so "index - 1" turned "Singleton" into Transient and back (M05-07).
+        private static readonly Lifetime?[] LifetimeFilterValues = { null, Lifetime.Singleton, Lifetime.Transient, Lifetime.Scoped };
+
+        /// <summary>The lifetime the DI filter popup's <paramref name="index"/> selects; null for "All".</summary>
+        internal static Lifetime? LifetimeFromFilterIndex(int index)
+            => index > 0 && index < LifetimeFilterValues.Length ? LifetimeFilterValues[index] : null;
+
+        /// <summary>The popup index that shows <paramref name="filter"/>.</summary>
+        internal static int LifetimeFilterIndexOf(Lifetime? filter)
+            => Math.Max(0, Array.IndexOf(LifetimeFilterValues, filter));
+
+        /// <summary>The one-letter badge drawn beside a registration (legend: S, T, C).</summary>
+        internal static string LifetimeBadge(Lifetime lifetime) => lifetime switch
+        {
+            Lifetime.Singleton => "S",
+            Lifetime.Transient => "T",
+            Lifetime.Scoped => "C",
+            _ => "?"
+        };
 
         private Color GetLifetimeColor(Lifetime lifetime)
         {
@@ -1747,8 +1804,7 @@ namespace Strada.Core.Editor.Windows
                 }
                 else
                 {
-                    _profiler.StartRecording();
-                    _isRecording = true;
+                    StartRecording();
                 }
             }
 
@@ -2007,6 +2063,33 @@ namespace Strada.Core.Editor.Windows
                         }
                     }
                 }
+            }
+        }
+
+        private void StartRecording()
+        {
+            _collector.Reset();
+            try
+            {
+                _collector.RegisterSystems(SystemTimingSources.All());
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[Dashboard] Failed to enumerate systems: {ex.Message}");
+            }
+            _profiler.StartRecording();
+            _isRecording = true;
+        }
+
+        private void CollectTimingSamples()
+        {
+            try
+            {
+                _collector.Collect(SystemTimingSources.All());
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[Dashboard] Failed to collect timing samples: {ex.Message}");
             }
         }
 

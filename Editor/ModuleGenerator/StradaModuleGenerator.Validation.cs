@@ -178,12 +178,38 @@ namespace Strada.Core.Editor.ModuleGenerator
                 return false;
             }
 
-            assetsRoot = assetsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                         + Path.DirectorySeparatorChar;
+            // Never culture-sensitive, and with a trailing separator; see IsPathInsideRoot.
+            return IsPathInsideRoot(fullPath, assetsRoot, Path.DirectorySeparatorChar);
+        }
 
-            // Ordinal, because path containment must never depend on the current culture, and
-            // with the trailing separator so "AssetsEvil" cannot prefix-match "Assets".
-            return fullPath.StartsWith(assetsRoot, StringComparison.Ordinal);
+        /// <summary>
+        /// True when the absolute <paramref name="fullPath"/> lies inside <paramref name="root"/>
+        /// on a file system whose directory separator is <paramref name="separator"/>.
+        /// </summary>
+        /// <remarks>
+        /// On Windows ('\\') both separators are accepted and folded together, because
+        /// Path.GetFullPath returns backslashes while Application.dataPath always uses
+        /// forward slashes; a raw StartsWith of the two rejected every file (M06-01), and
+        /// the comparison ignores case as the file system does. Elsewhere a backslash is an
+        /// ordinary file-name character, so nothing is folded and the comparison is exact.
+        /// The separator is a parameter so the Windows behaviour is testable on any host.
+        /// </remarks>
+        internal static bool IsPathInsideRoot(string fullPath, string root, char separator)
+        {
+            if (string.IsNullOrEmpty(fullPath) || string.IsNullOrEmpty(root))
+                return false;
+
+            bool windows = separator == '\\';
+            if (windows)
+            {
+                fullPath = fullPath.Replace('/', '\\');
+                root = root.Replace('/', '\\');
+            }
+
+            root = root.TrimEnd(separator, '/') + separator;
+
+            // With the trailing separator so "AssetsEvil" cannot prefix-match "Assets".
+            return fullPath.StartsWith(root, windows ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
 
         private void ValidateModuleType()

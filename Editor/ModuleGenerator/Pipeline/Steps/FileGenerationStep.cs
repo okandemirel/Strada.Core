@@ -86,8 +86,11 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
 
         private void CreateFile(string path, string content, GenerationContext context)
         {
+            // The generator's own containment check: a raw StartsWith(Application.dataPath)
+            // compared backslashes with forward slashes on Windows and refused every file,
+            // and let a sibling such as "AssetsEvil" through everywhere else (M06-01).
             var fullPath = Path.GetFullPath(path);
-            if (!fullPath.StartsWith(Application.dataPath))
+            if (!StradaModuleGenerator.IsInsideAssetsFolder(fullPath))
                 throw new InvalidOperationException($"Path outside project: {fullPath}");
 
             var dir = Path.GetDirectoryName(fullPath);

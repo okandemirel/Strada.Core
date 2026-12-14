@@ -95,7 +95,8 @@ namespace Strada.Core.Editor.Windows
 
         public static void ShowWindow()
         {
-            var window = GetWindow<TimeMachineWindow>("Time Machine");
+            // Experimental: replay writes into the live world (see Documentation~/Debugging.md).
+            var window = GetWindow<TimeMachineWindow>("Time Machine (Experimental)");
             window.minSize = new Vector2(400, 300);
             window.Show();
         }
