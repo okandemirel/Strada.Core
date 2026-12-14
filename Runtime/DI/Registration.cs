@@ -33,7 +33,8 @@ namespace Strada.Core.DI
         public bool DisposeWithContainer { get; }
 
         // Cycle-detection mark, 0 = unvisited, 1 = visiting, 2 = visited. Set and reset within
-        // one Build(); a field read is what the HashSet<Type> lookups it replaces cost per type.
+        // one Build() (by the container's validation pass); a field read is what the
+        // HashSet<Type> lookups it replaces cost per type.
         internal int VisitState;
 
         // The constructor this registration will be built through, looked up once per Build()
@@ -46,6 +47,11 @@ namespace Strada.Core.DI
         // another name for. Such a registration builds nothing of its own; both keys share the
         // target's factory and singleton slot (M01-08).
         internal Type AliasOf;
+
+        // The process-wide facts of ImplementationType, when the builder already looked them up
+        // to validate the registration: the constructor plan is then reached through it, with
+        // no second Type-keyed lookup in Build(). Null for instance, factory and alias registrations.
+        internal TypeMeta ImplementationMeta;
 
         // TypeRegistry id of ServiceType, 0 when not yet known. The generic Register<T>
         // overloads read it from a static field for free; the Type-taking overloads pay the
