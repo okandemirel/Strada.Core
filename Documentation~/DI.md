@@ -315,6 +315,33 @@ using var outer = container.CreateScope();
 using var inner = outer.CreateScope(); // Inner scope inherits outer's singletons
 ```
 
+### Scope Registrations
+
+A scope can carry registrations of its own, which live and die with it. `Scoped` (the
+default) is one instance per scope, released with the scope in reverse order of
+acquisition along with its other instances; `Transient` is a new instance per resolve;
+`Singleton` is refused. Constructor dependencies come from the scope's own registrations
+and then the container's. They are visible to that scope only: not to the container, a
+sibling, or a scope created from it (which is rooted at the container). A type the
+container already registers cannot be registered again here.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.DI;
+
+public sealed class LevelState { }
+public sealed class LevelRules { public LevelRules(LevelState state) { } }
+
+var container = new ContainerBuilder().Build();
+using (var level = container.CreateScope(s => s
+    .Register<LevelState>()                       // Lifetime.Scoped by default
+    .Register<LevelRules>(Lifetime.Transient)))
+{
+    var rules = level.Resolve<LevelRules>();      // built with this scope's LevelState
+}                                                 // LevelState is released here
+container.Dispose();
+```
+
 ---
 
 ## Factory Registration
@@ -594,6 +621,7 @@ bool TryResolve<T>(out T instance) where T : class
 bool IsRegistered<T>() where T : class
 bool IsRegistered(Type type)
 IContainerScope CreateScope()
+IContainerScope CreateScope(Action<IScopeBuilder> configure)   // extension; see Scope Registrations
 void Dispose()
 ```
 

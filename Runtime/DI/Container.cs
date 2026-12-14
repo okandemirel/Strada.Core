@@ -186,12 +186,31 @@ namespace Strada.Core.DI
         /// Scoped services will return the same instance within a single scope but different instances
         /// across different scopes. The scope must be disposed to properly clean up scoped instances.
         /// </remarks>
-        public IContainerScope CreateScope()
+        public IContainerScope CreateScope() => CreateScopeCore(null);
+
+        /// <summary>
+        /// Creates a scope with registrations of its own, which <paramref name="configure"/> makes
+        /// on the builder it is handed; see <see cref="IScopeBuilder"/>. Scoped semantics are those
+        /// of <see cref="CreateScope()"/>: one instance per scope, released with the scope in
+        /// reverse order of acquisition. With no registrations this is <see cref="CreateScope()"/>.
+        /// </summary>
+        public IContainerScope CreateScope(Action<IScopeBuilder> configure)
+        {
+            if (configure == null) throw new ArgumentNullException(nameof(configure));
+            if (_disposed) ThrowDisposed();
+            var locals = new ScopeBuilder(this);
+            configure(locals);
+            locals.Seal();
+            return CreateScopeCore(locals.Count == 0 ? null : locals);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private IContainerScope CreateScopeCore(ScopeBuilder locals)
         {
             if (_disposed) ThrowDisposed();
             var scopedSlots = Volatile.Read(ref _scopedSlots) ?? BuildScopedSlots();
             var scope = new ContainerScope(this, _factories, _scopedFactories, _lifetimes, _typeIdToIndex, _maxTypeId, _singletons,
-                scopedSlots, _scopedCount);
+                scopedSlots, _scopedCount, locals);
             // The disposed check and the registration are one atomic step: with the check
             // outside the lock, a Dispose that ran in between had already walked the
             // outstanding scopes, and this one stayed alive, resolving scoped services from
@@ -360,6 +379,9 @@ namespace Strada.Core.DI
         /// </summary>
         /// <param name="type">The service type to check.</param>
         /// <returns>true if the type is registered; otherwise, false.</returns>
+        /// <summary>Whether a <see cref="TypeRegistry"/> id is registered here, without hashing a Type.</summary>
+        internal bool IsRegisteredId(int typeId) => typeId <= _maxTypeId && _typeIdToIndex[typeId] >= 0;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool IsRegistered(Type type)
         {
@@ -408,17 +430,8 @@ namespace Strada.Core.DI
                     pending[i] = _disposalStack.Pop();
             }
 
-            // One object can be on the stack more than once: an instance registered under two
-            // keys, or a singleton factory that returns another singleton. It is released once,
-            // at its deepest position, where it was first owned: everything built on it was
-            // owned later, so it is still released after all of that. Decided here, at
-            // teardown, so resolving pays nothing for it.
-            if (pending.Length > 1)
-            {
-                var seen = new HashSet<object>(Pooling.ReferenceEqualityComparer<object>.Instance);
-                for (int i = pending.Length - 1; i >= 0; i--)
-                    if (!seen.Add(pending[i])) pending[i] = null;
-            }
+            // pending is newest first: its deepest position is where each object was first owned.
+            DropRepeatOwnership(pending, newestFirst: true);
 
             // Scoped instances go first: they may hold references to the singletons below.
             DisposeOutstandingScopes();
@@ -870,10 +883,69 @@ namespace Strada.Core.DI
             }
         }
 
+        /// <summary>
+        /// Whether this container owns <paramref name="instance"/> (it is on the disposal stack: a
+        /// singleton or a registered instance). A scope asks before taking ownership of what one
+        /// of its factories returned. Disposables only; walks the stack, no allocation.
+        /// </summary>
+        internal bool OwnsDisposable(object instance)
+        {
+            if (!(instance is IDisposable)) return false;
+            lock (_lock)
+            {
+                foreach (var owned in _disposalStack)
+                    if (ReferenceEquals(owned, instance)) return true;
+            }
+            return false;
+        }
+
+        // Scratch for DropRepeatOwnership past the in-place threshold, kept per thread and
+        // cleared after use, so a scope's teardown allocates nothing in steady state.
+        [ThreadStatic] private static HashSet<object> t_seenOwned;
+
+        /// <summary>
+        /// One object can be owned more than once: an instance registered under two keys, or a
+        /// factory that returns another registration's instance. It is released once, where it
+        /// was first owned: everything built on it was owned later, so it is still released
+        /// after all of that. Every later repeat in <paramref name="owned"/> is set to null.
+        /// Decided at teardown, so resolving pays nothing for it; a short list (the common case)
+        /// is scanned in place and a long one through a per-thread set that is reused: neither
+        /// allocates in steady state.
+        /// </summary>
+        internal static void DropRepeatOwnership<T>(IList<T> owned, bool newestFirst) where T : class
+        {
+            int n = owned.Count;
+            if (n < 2) return;
+            if (n <= 32)
+            {
+                for (int k = 0; k < n; k++)
+                {
+                    var item = owned[newestFirst ? n - 1 - k : k];
+                    if (item == null) continue;
+                    for (int m = k + 1; m < n; m++)
+                    {
+                        int j = newestFirst ? n - 1 - m : m;
+                        if (ReferenceEquals(owned[j], item)) owned[j] = null;
+                    }
+                }
+                return;
+            }
+            var seen = t_seenOwned ??= new HashSet<object>(Pooling.ReferenceEqualityComparer<object>.Instance);
+            try
+            {
+                for (int k = 0; k < n; k++)
+                {
+                    int i = newestFirst ? n - 1 - k : k;
+                    if (owned[i] != null && !seen.Add(owned[i])) owned[i] = null;
+                }
+            }
+            finally { seen.Clear(); }
+        }
+
         // Marks a registration as under construction on this thread, through the same
         // thread-static list the user-factory guard uses; throws if it already is. The caller
         // removes the last entry when the construction ends.
-        private static List<object> EnterConstruction(object key, Type constructedType)
+        internal static List<object> EnterConstruction(object key, Type constructedType)
         {
             var active = t_activeFactories;
             if (active == null)
@@ -891,7 +963,7 @@ namespace Strada.Core.DI
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void ThrowConstructionCycle(Type implementationType) =>
+        internal static void ThrowConstructionCycle(Type implementationType) =>
             throw new InvalidOperationException(
                 $"Circular dependency detected: '{implementationType.Name}' is resolved again while it is still being " +
                 "constructed, through a constructor parameter or an [Inject] member.");
@@ -1074,7 +1146,7 @@ namespace Strada.Core.DI
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> TrackDisposalCache =
             new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
 
-        private static bool TracksTransientDisposal(Type type)
+        internal static bool TracksTransientDisposal(Type type)
         {
             if (TrackDisposalCache.TryGetValue(type, out var tracks)) return tracks;
             tracks = type.IsDefined(typeof(Strada.Core.DI.Attributes.TrackTransientDisposalAttribute), inherit: true);

@@ -86,8 +86,8 @@ namespace Strada.ComparativeBench.Ecs
 
     /// <summary>
     /// How a structural operation is driven. PerEntity: one entity per call on every ECS.
-    /// Fastest: each ECS's fastest path (Unity Entities: its batch/query APIs; Strada: batch
-    /// entity creation, per-entity everything else). The scenario label says which.
+    /// Fastest: each ECS's fastest path (Unity Entities: its batch/query APIs; Strada: its batch
+    /// APIs, by handle array or by component). The scenario label says which.
     /// </summary>
     public enum EcsPath { PerEntity, Fastest }
 
@@ -154,23 +154,24 @@ namespace Strada.ComparativeBench.Ecs
         private NativeArray<Strada.Core.ECS.Entity> _entities;
         private int N => _entities.IsCreated ? _entities.Length : 0;
         public int Count => _em.EntityCount;
-        // Fastest create uses EntityManager.CreateEntities(NativeArray<Entity>) for the entities;
-        // components are still added one entity at a time (no batch component API). Tag add/remove
-        // and destroy have no batch API yet (DestroyEntities is a per-entity loop), so Fastest runs
-        // the per-entity loop there. When a batch API lands, branch on `path == EcsPath.Fastest`
-        // in AddTagAll/RemoveTagAll/DestroyAll and call it; the tests need only a label change.
+        // Fastest is Strada's batch API throughout, shaped like Unity's fastest path: create is
+        // CreateEntities plus one AddComponents per component from a value array generated inside
+        // the timed body (Unity bulk-copies through its query); tag add/remove and destroy go by
+        // component, as Unity's go by query (AddComponentToAllWith<SPos, STag> for Unity's
+        // AddComponent<ETag>(posQuery), RemoveComponentFromAll<STag> for RemoveComponent<ETag>(tagQuery),
+        // DestroyAllWith<SPos> for DestroyEntity(posQuery)). PerEntity stays one call per entity.
         public void Create(int count, EcsPath path)
         {
             _entities = new NativeArray<Strada.Core.ECS.Entity>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             if (path == EcsPath.Fastest)
             {
                 _em.CreateEntities(_entities);
-                for (int i = 0; i < count; i++)
-                {
-                    var e = _entities[i];
-                    _em.AddComponent(e, new SPos { X = i, Y = i, Z = i });
-                    _em.AddComponent(e, new SVel { X = 1, Y = 2, Z = 3 });
-                }
+                var pos = new NativeArray<SPos>(count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
+                var vel = new NativeArray<SVel>(count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
+                for (int i = 0; i < count; i++) { pos[i] = new SPos { X = i, Y = i, Z = i }; vel[i] = new SVel { X = 1, Y = 2, Z = 3 }; }
+                _em.AddComponents(_entities, pos);
+                _em.AddComponents(_entities, vel);
+                pos.Dispose(); vel.Dispose();
                 return;
             }
             for (int i = 0; i < count; i++)
@@ -192,14 +193,22 @@ namespace Strada.ComparativeBench.Ecs
             for (int f = 0; f < frames; f++) _em.ScheduleParallel<StradaMoveJob, SPos, SVel>(job).Complete();
         }
         public void ResetPositions() { int n = N; for (int i = 0; i < n; i++) _em.SetComponent(_entities[i], new SPos { X = i, Y = i, Z = i }); }
-        public void AddTagAll(EcsPath path) { int n = N; for (int i = 0; i < n; i++) _em.AddComponent<STag>(_entities[i]); }
-        public void RemoveTagAll(EcsPath path) { int n = N; for (int i = 0; i < n; i++) _em.RemoveComponent<STag>(_entities[i]); }
+        public void AddTagAll(EcsPath path)
+        {
+            if (path == EcsPath.Fastest) { _em.AddComponentToAllWith<SPos, STag>(); return; }
+            int n = N; for (int i = 0; i < n; i++) _em.AddComponent<STag>(_entities[i]);
+        }
+        public void RemoveTagAll(EcsPath path)
+        {
+            if (path == EcsPath.Fastest) { _em.RemoveComponentFromAll<STag>(); return; }
+            int n = N; for (int i = 0; i < n; i++) _em.RemoveComponent<STag>(_entities[i]);
+        }
         public int TaggedCount() { int c = 0, n = N; for (int i = 0; i < n; i++) if (_em.HasComponent<STag>(_entities[i])) c++; return c; }
         public int PositionCount() { int c = 0, n = N; for (int i = 0; i < n; i++) if (_em.HasComponent<SPos>(_entities[i])) c++; return c; }
         public void DestroyAll(EcsPath path)
         {
-            int n = N;
-            for (int i = 0; i < n; i++) _em.DestroyEntity(_entities[i]);
+            if (path == EcsPath.Fastest) _em.DestroyAllWith<SPos>();
+            else { int n = N; for (int i = 0; i < n; i++) _em.DestroyEntity(_entities[i]); }
             if (_entities.IsCreated) _entities.Dispose();
         }
         public long State()

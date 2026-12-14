@@ -82,9 +82,16 @@ namespace Strada.ComparativeBench.Di
             Swap(b.Build());
         }
         public object ResolveA() => _container.Resolve<ServiceA>();
+        /// <summary>
+        /// The builder's ValidateOnBuild for <see cref="BuildHundred"/>. On (the default in the
+        /// Editor and in Development builds) the build walks the graph for missing dependencies,
+        /// cycles and captive scoped dependencies; off is what a release player does unless the
+        /// project defines STRADA_VALIDATE.
+        /// </summary>
+        public bool ValidateOnBuild = true;
         public void BuildHundred()
         {
-            var b = new Strada.Core.DI.ContainerBuilder();
+            var b = new Strada.Core.DI.ContainerBuilder { ValidateOnBuild = ValidateOnBuild };
             b.Register<ServiceD>(Strada.Core.DI.Lifetime.Transient);
             foreach (var t in ManyTypes.Hundred()) b.Register(t, t, Strada.Core.DI.Lifetime.Transient);
             Install(b.Build());
@@ -110,11 +117,19 @@ namespace Strada.ComparativeBench.Di
         {
             using (var scope = _container.CreateScope()) return ReferenceEquals(scope.Resolve<ScopedDep>(), scope.Resolve<ScopedDep>());
         }
-        // Strada has no API that adds registrations to a scope: n/a in B2.
-        public bool SupportsScopeRegistration => false;
-        public void PrepareEmptyParent() => throw new NotSupportedException();
-        public ScopedDep ScopeOwnRegistration() => throw new NotSupportedException();
-        public bool ScopeOwnSameWithin() => throw new NotSupportedException();
+        // CreateScope(Action<IScopeBuilder>): ScopedDep is registered as Scoped inside the scope,
+        // as VContainer and Reflex register it.
+        public bool SupportsScopeRegistration => true;
+        public void PrepareEmptyParent() => Swap(new Strada.Core.DI.ContainerBuilder().Build());
+        public ScopedDep ScopeOwnRegistration()
+        {
+            using (var scope = _container.CreateScope(s => s.Register<ScopedDep>(Strada.Core.DI.Lifetime.Scoped))) return scope.Resolve<ScopedDep>();
+        }
+        public bool ScopeOwnSameWithin()
+        {
+            using (var scope = _container.CreateScope(s => s.Register<ScopedDep>(Strada.Core.DI.Lifetime.Scoped)))
+                return ReferenceEquals(scope.Resolve<ScopedDep>(), scope.Resolve<ScopedDep>());
+        }
         private void Swap(IContainer c) { _container?.Dispose(); _container = c; }
         private void Install(IContainer c) { if (_container != null) throw new InvalidOperationException("ReleaseContainer() was not called before the build"); _container = c; }
         public void Dispose() { _container?.Dispose(); _container = null; }

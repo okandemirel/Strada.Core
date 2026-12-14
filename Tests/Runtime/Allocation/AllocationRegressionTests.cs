@@ -808,6 +808,32 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
             Assert.IsTrue(owned.Disposed);
         }
 
+        [Strada.Core.DI.Attributes.TrackTransientDisposal]
+        sealed class TrackedTransient : IDisposable { public bool Disposed; public void Dispose() => Disposed = true; }
+
+        [Test]
+        public void ContainerScope_Dispose_WithManyAcquisitions_DoesNotAllocate()
+        {
+            // Review round 2, B2: past 32 acquisitions the duplicate-ownership check switched to a
+            // HashSet allocated on every Dispose. 48 distinct tracked transients, one scope.
+            const int Acquired = 48;
+            var builder = new ContainerBuilder();
+            builder.Register<TrackedTransient>(Lifetime.Transient);
+            using var container = builder.Build();
+            for (int w = 0; w < 20; w++)
+            {
+                var warm = container.CreateScope();
+                for (int i = 0; i < Acquired; i++) warm.Resolve<TrackedTransient>();
+                warm.Dispose();
+            }
+            var scope = container.CreateScope();
+            var last = default(TrackedTransient);
+            for (int i = 0; i < Acquired; i++) last = scope.Resolve<TrackedTransient>();
+
+            Assert.That(() => scope.Dispose(), UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.IsTrue(last.Disposed, "the scope owns its tracked transients");
+        }
+
         [Test]
         public void ContainerScope_CreateAndDispose_AllocatesOnlyTheScope_WhateverTheRegistrationCount()
         {
@@ -904,6 +930,79 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
 
             Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
             Assert.That(seen, NUnit.Framework.Is.GreaterThan(before), "no ComponentChanged was published");
+        }
+
+        // --- Faz 3: batch structural changes and scope registrations ----------------------
+
+        struct BatchPos : IComponent { public int X; }
+        struct BatchTag : IComponent { }
+
+        [Test]
+        public void EntityManager_BatchAddRemoveDestroy_DoNotAllocateInSteadyState()
+        {
+            using var em = new EntityManager();
+            var entities = new NativeArray<Entity>(256, Allocator.Persistent);
+            var values = new NativeArray<BatchPos>(256, Allocator.Persistent);
+            try
+            {
+                em.CreateEntities(entities);
+                int tagged = 0, alive = 0;
+                void Body()
+                {
+                    em.AddComponents(entities, values);
+                    em.AddComponents<BatchTag>(entities);
+                    em.RemoveComponents<BatchTag>(entities);
+                    em.AddComponentToAllWith<BatchPos, BatchTag>();
+                    tagged = em.Store.TryGetStorage<BatchTag>().Count;
+                    em.RemoveComponentFromAll<BatchTag>();
+                    em.DestroyEntities(entities);
+                    em.CreateEntities(entities);
+                    em.AddComponents<BatchTag>(entities);
+                    em.DestroyAllWith<BatchTag>();
+                    em.CreateEntities(entities);
+                    alive = em.EntityCount;
+                }
+                BenchmarkSink.Prime(Body);
+
+                Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+                Assert.That(tagged, NUnit.Framework.Is.EqualTo(256), "the batch add by component reached every entity");
+                Assert.That(alive, NUnit.Framework.Is.EqualTo(256), "destroyed and recreated");
+            }
+            finally
+            {
+                entities.Dispose();
+                values.Dispose();
+            }
+        }
+
+        [Test]
+        public void ContainerScope_ScopeRegistration_ResolveAfterTheFirst_DoesNotAllocate()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Dependency>(Lifetime.Scoped);
+            using var container = builder.Build();
+            using var scope = container.CreateScope(s => s.Register<Consumer>().Register<Scoped>());
+            var consumer = scope.Resolve<Consumer>();
+            scope.Resolve<Scoped>();
+            void Body() { BenchmarkSink.Consume(scope.Resolve<Consumer>()); BenchmarkSink.Consume(scope.Resolve<Scoped>()); }
+            BenchmarkSink.Prime(Body);
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.AreSame(consumer, scope.Resolve<Consumer>());
+        }
+
+        [Test]
+        public void ContainerScope_WithARegistration_CreateResolveDispose_AllocatesABoundedSet()
+        {
+            // The builder, its entry array, the scope and its lock, the slot array and the
+            // instance itself: six. A per-registration or per-resolve allocation beyond these
+            // (a wrapper delegate, a boxed entry, a list) fails here.
+            using var container = new ContainerBuilder().Build();
+            void Body() { using var scope = container.CreateScope(s => s.Register<Scoped>()); BenchmarkSink.Consume(scope.Resolve<Scoped>()); }
+            BenchmarkSink.Prime(Body);
+
+            int count = CountGcAllocations(Body);
+            Assert.LessOrEqual(count, 6, $"create + register + resolve + dispose made {count} GC allocations");
         }
     }
 }

@@ -29,6 +29,19 @@ namespace Strada.Core.ECS.Storage
     }
 
     /// <summary>
+    /// Batch removal for the store's destroy path, without widening the public
+    /// <see cref="IComponentStorage"/>.
+    /// </summary>
+    internal unsafe interface IBatchRemovableStorage
+    {
+        /// <summary>Removes every member among <paramref name="indices"/>; see <see cref="ComponentStorage{T}.RemoveBatch"/>.</summary>
+        int RemoveBatch(int* indices, int count);
+
+        /// <summary>Completes this storage's pending jobs if any of <paramref name="indices"/> is a member.</summary>
+        void CompleteJobsIfAnyMember(int* indices, int count);
+    }
+
+    /// <summary>
     /// Allocates the dense per-component-type ids used to index a store's storage array.
     /// </summary>
     internal static class ComponentTypeIds
@@ -83,7 +96,7 @@ namespace Strada.Core.ECS.Storage
         void CompletePendingJobs();
     }
 
-    public class ComponentStorage<T> : IComponentStorage, IBoxedComponentAccess where T : unmanaged, IComponent
+    public class ComponentStorage<T> : IComponentStorage, IBoxedComponentAccess, IBatchRemovableStorage where T : unmanaged, IComponent
     {
         private SparseSet<T> _sparseSet;
         private JobHandle _pendingJobs;
@@ -206,6 +219,38 @@ namespace Strada.Core.ECS.Storage
         public bool Contains(int entityIndex)
         {
             return _sparseSet.Contains(entityIndex);
+        }
+
+        /// <summary>
+        /// Adds or overwrites one component per index (negative indices skipped), in one job sync
+        /// and one structural change; see <see cref="SparseSet{T}.AddBatch"/>. Waits for pending
+        /// jobs first, as <see cref="Add"/> does.
+        /// </summary>
+        internal unsafe void AddBatch(int* indices, int count, T* values, T single)
+        {
+            CompletePendingJobs();
+            _sparseSet.AddBatch(indices, count, values, single);
+        }
+
+        /// <summary>
+        /// Removes every member among <paramref name="indices"/>, in one job sync and one
+        /// structural change; see <see cref="SparseSet{T}.RemoveBatch"/>. Membership is checked
+        /// first, so a batch none of whose entities is here does not wait for this storage's
+        /// jobs, the rule <see cref="Remove"/> keeps (M02-05).
+        /// </summary>
+        internal unsafe int RemoveBatch(int* indices, int count)
+        {
+            int first = _sparseSet.FirstMember(indices, count);
+            if (first < 0) return 0;
+            CompletePendingJobs();
+            return _sparseSet.RemoveBatch(indices + first, count - first);
+        }
+
+        unsafe int IBatchRemovableStorage.RemoveBatch(int* indices, int count) => RemoveBatch(indices, count);
+
+        unsafe void IBatchRemovableStorage.CompleteJobsIfAnyMember(int* indices, int count)
+        {
+            if (_hasPendingJobs && _sparseSet.FirstMember(indices, count) >= 0) CompletePendingJobs();
         }
 
         // Synchronous access is the boundary between the main thread and the jobs that hold
@@ -448,6 +493,48 @@ namespace Strada.Core.ECS.Storage
             foreach (var storage in _storages.Values)
             {
                 storage.Remove(entityIndex);
+            }
+        }
+
+        /// <summary>
+        /// <see cref="RemoveEntity"/> for many entities: each storage is walked once, waits for its
+        /// jobs only when one of the entities is in it, and changes structurally once. A caller
+        /// that must not change anything when a completion fails runs <see cref="CompleteJobsOf"/> first.
+        /// </summary>
+        internal unsafe void RemoveEntities(int* indices, int count)
+        {
+            foreach (var storage in _storages.Values)
+            {
+                if (storage.Count == 0) continue;
+                if (storage is IBatchRemovableStorage batch)
+                {
+                    batch.RemoveBatch(indices, count);
+                    continue;
+                }
+                for (int i = 0; i < count; i++) storage.Remove(indices[i]);
+            }
+        }
+
+        /// <summary>
+        /// Completes the pending jobs of every storage that holds one of <paramref name="indices"/>,
+        /// and of no other, the rule a single <see cref="RemoveEntity"/> keeps (M02-05).
+        /// </summary>
+        internal unsafe void CompleteJobsOf(int* indices, int count)
+        {
+            foreach (var storage in _storages.Values)
+            {
+                if (storage.Count == 0) continue;
+                if (storage is IBatchRemovableStorage batch)
+                {
+                    batch.CompleteJobsIfAnyMember(indices, count);
+                    continue;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    if (indices[i] < 0 || !storage.Contains(indices[i])) continue;
+                    storage.CompletePendingJobs();
+                    break;
+                }
             }
         }
 
