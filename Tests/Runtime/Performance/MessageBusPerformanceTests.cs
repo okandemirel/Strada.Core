@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.Communication;
 
@@ -38,22 +37,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100k_CommandDispatches", () =>
             {
-                _bus.Send(new BenchmarkSignal { Value = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Send(new BenchmarkSignal { Value = 1 });
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Command Dispatch ({Iterations} dispatches):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per dispatch");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} dispatches/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} dispatches/sec");
 
             Assert.AreEqual(Iterations, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 20, "Command dispatch too slow (Target: <20ms for 100k)");
+            Assert.Less(r.MedianMs, 20, "Command dispatch too slow (Target: <20ms for 100k)");
         }
 
         [Test]
@@ -69,23 +69,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 _bus.Query<BenchmarkQuery, int>(new BenchmarkQuery { Input = i });
             }
 
-            var sw = Stopwatch.StartNew();
             int sum = 0;
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100k_QueryDispatches", () =>
             {
-                sum += _bus.Query<BenchmarkQuery, int>(new BenchmarkQuery { Input = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    sum += _bus.Query<BenchmarkQuery, int>(new BenchmarkQuery { Input = 1 });
+                }
+            }, reset: () => { sum = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Query Dispatch ({Iterations} queries):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per query");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} queries/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} queries/sec");
 
             Assert.AreEqual(Iterations * 2, sum);
-            Assert.Less(sw.ElapsedMilliseconds, 20, "Query dispatch too slow (Target: <20ms for 100k)");
+            Assert.Less(r.MedianMs, 20, "Query dispatch too slow (Target: <20ms for 100k)");
         }
 
         [Test]
@@ -103,22 +104,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100k_EventPublishes_SingleSubscriber", () =>
             {
-                _bus.Publish(new BenchmarkEvent { Value = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Publish(new BenchmarkEvent { Value = 1 });
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Event Publish - Single Subscriber ({Iterations} publishes):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per publish");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} publishes/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} publishes/sec");
 
             Assert.AreEqual(Iterations, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 20, "Event publish too slow (Target: <20ms for 100k)");
+            Assert.Less(r.MedianMs, 20, "Event publish too slow (Target: <20ms for 100k)");
         }
 
         [Test]
@@ -140,22 +142,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100k_EventPublishes_10Subscribers", () =>
             {
-                _bus.Publish(new BenchmarkEvent { Value = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Publish(new BenchmarkEvent { Value = 1 });
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Event Publish - {Subscribers} Subscribers ({Iterations} publishes):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per publish (dispatching to {Subscribers})");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} publishes/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} publishes/sec");
 
             Assert.AreEqual(Iterations * Subscribers, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 50, "Event publish with 10 subscribers too slow (Target: <50ms for 100k)");
+            Assert.Less(r.MedianMs, 50, "Event publish with 10 subscribers too slow (Target: <50ms for 100k)");
         }
 
         [Test]
@@ -170,26 +173,27 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             _bus.RegisterQueryHandler<BenchmarkQuery, int>(q => q.Input * 2);
             _bus.Subscribe<BenchmarkEvent>(e => evtCount++);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_MixedOperations", () =>
             {
-                _bus.Send(new BenchmarkSignal { Value = i });
-                querySum += _bus.Query<BenchmarkQuery, int>(new BenchmarkQuery { Input = 1 });
-                _bus.Publish(new BenchmarkEvent { Value = i });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Send(new BenchmarkSignal { Value = i });
+                    querySum += _bus.Query<BenchmarkQuery, int>(new BenchmarkQuery { Input = 1 });
+                    _bus.Publish(new BenchmarkEvent { Value = i });
+                }
+            }, reset: () => { cmdCount = 0; querySum = 0; evtCount = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.MedianMs * 1000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Mixed Operations ({Iterations} iterations, 3 ops each):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per iteration (cmd+query+event)");
             UnityEngine.Debug.Log($"  Commands: {cmdCount}, Queries: {querySum / 2}, Events: {evtCount}");
 
             Assert.AreEqual(Iterations, cmdCount);
             Assert.AreEqual(Iterations * 2, querySum);
             Assert.AreEqual(Iterations, evtCount);
-            Assert.Less(sw.ElapsedMilliseconds, 50, "Mixed operations too slow (Target: <50ms for 10k)");
+            Assert.Less(r.MedianMs, 50, "Mixed operations too slow (Target: <50ms for 10k)");
         }
 
         [Test]
@@ -208,23 +212,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100k_SignalDispatch_ByRef", () =>
             {
-                var signal = new BenchmarkSignal { Value = 1 };
-                _bus.Send(ref signal);
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var signal = new BenchmarkSignal { Value = 1 };
+                    _bus.Send(ref signal);
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Signal Dispatch By-Ref ({Iterations} dispatches):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per dispatch");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} dispatches/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} dispatches/sec");
 
             Assert.AreEqual(Iterations, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 20, "By-ref signal dispatch too slow");
+            Assert.Less(r.MedianMs, 20, "By-ref signal dispatch too slow");
         }
 
         [Test]
@@ -243,22 +248,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100k_LargeStructSignal_ByRef", () =>
             {
-                var signal = new LargeSignal { A = 1, B = 2, C = 3, D = 4, E = 5, F = 6, G = 7, H = 8 };
-                _bus.Send(ref signal);
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var signal = new LargeSignal { A = 1, B = 2, C = 3, D = 4, E = 5, F = 6, G = 7, H = 8 };
+                    _bus.Send(ref signal);
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Large Struct Signal (64 bytes) By-Ref ({Iterations} dispatches):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per dispatch");
 
             Assert.AreEqual(Iterations, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 30, "Large struct signal too slow");
+            Assert.Less(r.MedianMs, 30, "Large struct signal too slow");
         }
 
         [Test]
@@ -282,28 +288,29 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter1 = counter2 = counter3 = counter4 = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_MultiType_SignalLookup", () =>
             {
-                _bus.Send(new SignalType1());
-                _bus.Send(new SignalType2());
-                _bus.Send(new SignalType3());
-                _bus.Send(new SignalType4());
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Send(new SignalType1());
+                    _bus.Send(new SignalType2());
+                    _bus.Send(new SignalType3());
+                    _bus.Send(new SignalType4());
+                }
+            }, reset: () => { counter1 = counter2 = counter3 = counter4 = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / (Iterations * 4);
+            double avgNanoseconds = r.MedianMs * 1000000 / (Iterations * 4);
 
             UnityEngine.Debug.Log($"[MessageBus] Multi-Type Signal Lookup ({Iterations * 4} dispatches, 4 types):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per dispatch");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations * 4 / sw.Elapsed.TotalSeconds:F0} dispatches/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations * 4 / (r.MedianMs / 1000.0):F0} dispatches/sec");
 
             Assert.AreEqual(Iterations, counter1);
             Assert.AreEqual(Iterations, counter2);
             Assert.AreEqual(Iterations, counter3);
             Assert.AreEqual(Iterations, counter4);
-            Assert.Less(sw.ElapsedMilliseconds, 80, "Multi-type lookup too slow");
+            Assert.Less(r.MedianMs, 80, "Multi-type lookup too slow");
         }
 
         [Test]
@@ -318,22 +325,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 _bus.Subscribe<BenchmarkEvent>(evt => counter++);
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_100Subscribers_EventPublish", () =>
             {
-                _bus.Publish(new BenchmarkEvent { Value = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Publish(new BenchmarkEvent { Value = 1 });
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.MedianMs * 1000 / Iterations;
 
             UnityEngine.Debug.Log($"[MessageBus] Event Publish to {Subscribers} Subscribers ({Iterations} publishes):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per publish");
             UnityEngine.Debug.Log($"  Total callbacks: {counter}");
 
             Assert.AreEqual(Iterations * Subscribers, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 200, "100 subscriber broadcast too slow");
+            Assert.Less(r.MedianMs, 200, "100 subscriber broadcast too slow");
         }
 
         [Test]
@@ -358,22 +366,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_SignalSequence_5Signals", () =>
             {
-                sequence.Execute();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    sequence.Execute();
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.MedianMs * 1000 / Iterations;
 
             UnityEngine.Debug.Log($"[SignalSequence] Execute 5-Signal Sequence ({Iterations} executions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per execution");
             UnityEngine.Debug.Log($"  Signal callbacks: {counter}");
 
             Assert.AreEqual(Iterations * 5, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 50, "Sequence execution too slow");
+            Assert.Less(r.MedianMs, 50, "Sequence execution too slow");
 
             sequence.Dispose();
         }
@@ -401,21 +410,22 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 .Include(inner2)
                 .Then(new BenchmarkSignal { Value = 7 });
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_SignalSequence_NestedSequences", () =>
             {
-                outer.Execute();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    outer.Execute();
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.MedianMs * 1000 / Iterations;
 
             UnityEngine.Debug.Log($"[SignalSequence] Nested Sequences (7 signals, 2 nested) ({Iterations} executions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per execution");
 
             Assert.AreEqual(Iterations * 7, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 100, "Nested sequence too slow");
+            Assert.Less(r.MedianMs, 100, "Nested sequence too slow");
 
             outer.Dispose();
             inner1.Dispose();
@@ -438,22 +448,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 .Then(new BenchmarkSignal { Value = 2 })
                 .Then(() => actionCounter++);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_SignalSequence_WithActions", () =>
             {
-                sequence.Execute();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    sequence.Execute();
+                }
+            }, reset: () => { signalCounter = 0; actionCounter = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.MedianMs * 1000 / Iterations;
 
             UnityEngine.Debug.Log($"[SignalSequence] Mixed Signals+Actions ({Iterations} executions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per execution");
 
             Assert.AreEqual(Iterations * 2, signalCounter);
             Assert.AreEqual(Iterations * 3, actionCounter);
-            Assert.Less(sw.ElapsedMilliseconds, 50, "Mixed sequence too slow");
+            Assert.Less(r.MedianMs, 50, "Mixed sequence too slow");
 
             sequence.Dispose();
         }
@@ -472,21 +483,22 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 .Then(new BenchmarkSignal { Value = 2 })
                 .Then(new BenchmarkSignal { Value = 3 }));
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_SignalSequenceRegistry", () =>
             {
-                registry.Execute("spawn");
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    registry.Execute("spawn");
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.MedianMs * 1000 / Iterations;
 
             UnityEngine.Debug.Log($"[SignalSequenceRegistry] Named Sequence Execute ({Iterations} executions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per execution");
 
             Assert.AreEqual(Iterations * 3, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 50, "Registry execution too slow");
+            Assert.Less(r.MedianMs, 50, "Registry execution too slow");
 
             registry.Dispose();
         }
@@ -499,17 +511,18 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             Action<int> handler = v => counter += v;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_DirectMethodCall_Baseline", () =>
             {
-                handler(1);
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    handler(1);
+                }
+            }, reset: () => { counter = 0; });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
             UnityEngine.Debug.Log($"[Baseline] Direct Delegate Call ({Iterations} calls):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per call");
 
             Assert.AreEqual(Iterations, counter);

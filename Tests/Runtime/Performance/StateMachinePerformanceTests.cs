@@ -1,6 +1,5 @@
 using NUnit.Framework;
 using Strada.Core.StateMachine;
-using Unity.PerformanceTesting;
 
 namespace Strada.Core.Tests.Tests.Runtime.Performance
 {
@@ -33,7 +32,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             public override void OnExit() => ExitCount++;
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_StateMachine_Update_10k()
         {
             var sm = new StateMachine<StateBase>();
@@ -41,21 +40,18 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             sm.AddState(state);
             sm.Start<TestState>();
 
-            Measure.Method(() =>
+            Bench.Measure("StateMachinePerformanceTests.Benchmark_StateMachine_Update_10k", () =>
             {
                 for (var i = 0; i < 10000; i++)
                 {
                     sm.Update(0.016f);
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             Assert.Greater(state.UpdateCount, 0, "Update should have reached the current state's OnUpdate");
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_StateMachine_TransitionCheck_10k()
         {
             var sm = new StateMachine<StateBase>();
@@ -73,22 +69,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             sm.Start<TestState>();
 
-            Measure.Method(() =>
+            Bench.Measure("StateMachinePerformanceTests.Benchmark_StateMachine_TransitionCheck_10k", () =>
             {
                 for (var i = 0; i < 10000; i++)
                 {
                     sm.Update(0.016f);
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             Assert.Greater(evaluations, 0, "Transition predicates should have been evaluated");
             Assert.AreEqual(0, stateB.EnterCount, "No transition condition returns true, so B is never entered");
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_StateTransitions_1k()
         {
             var sm = new StateMachine<StateBase>();
@@ -108,7 +101,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             sm.Start<TestState>();
             sm.OnStateChanged += (from, to) => transitions++;
 
-            Measure.Method(() =>
+            Bench.Measure("StateMachinePerformanceTests.Benchmark_StateTransitions_1k", () =>
             {
                 for (var i = 0; i < 1000; i++)
                 {
@@ -117,10 +110,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     toggle = false;
                     sm.Update(0.016f);
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             Assert.Greater(transitions, 0, "The benchmark must actually change state");
             Assert.Greater(stateB.EnterCount, 0);

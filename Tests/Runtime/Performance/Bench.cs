@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Threading.Tasks;
 
 namespace Strada.Core.Tests.Tests.Runtime.Performance
 {
@@ -58,6 +59,42 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                         throw new InvalidOperationException($"{label}: checksum {sum} != expected {expectedChecksum.Value}; the benchmark body is not doing the work it claims");
                 }
             }
+            return Summarize(label, ns);
+        }
+
+        /// <summary>
+        /// <see cref="Measure"/> for a body that must be awaited (an async test). Same warm-up,
+        /// sampling, reset and checksum rules; the summary and the log line come from the same
+        /// place, so an async benchmark reports exactly like a synchronous one.
+        /// </summary>
+        public static async Task<Result> MeasureAsync(string label, Func<Task> body, int warmup = 3, int samples = 7,
+            Func<long> checksum = null, long? expectedChecksum = null, Action reset = null)
+        {
+            if (samples < 1) throw new ArgumentOutOfRangeException(nameof(samples));
+            for (int i = 0; i < warmup; i++) { reset?.Invoke(); await body(); }
+
+            var ns = new double[samples];
+            for (int i = 0; i < samples; i++)
+            {
+                reset?.Invoke();
+                long start = Stopwatch.GetTimestamp();
+                await body();
+                ns[i] = TicksToNs(Stopwatch.GetTimestamp() - start);
+                if (checksum != null)
+                {
+                    long sum = checksum();
+                    BenchmarkSink.Consume(sum);
+                    if (expectedChecksum.HasValue && sum != expectedChecksum.Value)
+                        throw new InvalidOperationException($"{label}: checksum {sum} != expected {expectedChecksum.Value}; the benchmark body is not doing the work it claims");
+                }
+            }
+            return Summarize(label, ns);
+        }
+
+        /// <summary>The one place samples are sorted, the median taken and the result logged.</summary>
+        private static Result Summarize(string label, double[] ns)
+        {
+            int samples = ns.Length;
             Array.Sort(ns);
             double median = samples % 2 == 1 ? ns[samples / 2] : (ns[samples / 2 - 1] + ns[samples / 2]) / 2.0;
             var result = new Result(label, median, ns[0], ns[samples - 1], samples);

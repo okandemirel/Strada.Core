@@ -108,6 +108,8 @@ Auto-binding allows automatic service registration using attributes, eliminating
 ### Attributes
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.DI;
 using Strada.Core.DI.Attributes;
 
 // Base attribute with configurable lifetime
@@ -164,7 +166,7 @@ builder.RegisterAutoBindingsRuntime(
 builder.RegisterAutoBindings(
     includePatterns: new[] { "Game.*" },
     excludePatterns: new[] { "Unity.*" },
-    forceRuntimeScanning: false  // Use source generator if available
+    forceRuntime: false  // Use source generator if available
 );
 
 var container = builder.Build();
@@ -177,6 +179,15 @@ var container = builder.Build();
 Use `ModuleConfig` with `IModuleBuilder` for modular service registration:
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Modules;
+
+public interface IPlayerService { }
+public class PlayerService : IPlayerService { }
+public interface IEnemyService { }
+public class EnemyService : IEnemyService { }
+public class GameController { }
+
 [CreateAssetMenu(menuName = "Strada/Game Module Config")]
 public class GameModuleConfig : ModuleConfig
 {
@@ -192,17 +203,10 @@ public class GameModuleConfig : ModuleConfig
 
 See [Modules documentation](Modules.md) for the full modular architecture guide.
 
-**Legacy Approach: BootstrapConfig (Deprecated)**
-
-The legacy `BootstrapConfig` with auto-binding is still supported but deprecated:
-
-```csharp
-// In BootstrapConfig inspector:
-// - Enable Auto Binding: true
-// - Force Runtime Scanning: false (use source gen)
-// - Assembly Include Patterns: "Strada.*", "Game.*"
-// - Assembly Exclude Patterns: "Unity.*", "System.*"
-```
+**Auto-binding is opt-in:** the legacy `BootstrapConfig` and its auto-binding settings are no
+longer in the package, and neither `GameBootstrapper` nor `IModuleBuilder` runs auto-binding.
+To use it, call `RegisterAutoBindings` (or `RegisterAutoBindingsRuntime`) on a
+`ContainerBuilder` you build yourself, as shown above.
 
 ### Source Generator vs Runtime Scanning
 
@@ -454,29 +458,37 @@ Container uses expression tree compilation for near-native performance.
 
 The DI container is hardened for thread-safe operation:
 
-- **TypeRegistry** uses `ConcurrentDictionary` with a configurable `MaxTypeCount` limit (default 8,192)
+- **TypeRegistry** uses `ConcurrentDictionary` with a fixed limit of 8,192 type IDs (`MaxTypeCount`, a private constant)
 - **Container disposal** is guarded by a `volatile _disposed` flag
 - **ContainerScope disposal** uses lock-based synchronization
 - **InjectionProcessor** uses `ConcurrentDictionary` for reflection cache
 - **LifecycleProcessor** uses `ConcurrentDictionary` for its reflection cache and try-catch around lifecycle method invocations
-- **AutoBindingScanner** validates types with `IsAssignableFrom` before registration and uses exception-safe logging
+- **RuntimeAutoBindingScanner** validates types with `IsAssignableFrom` before registration and uses exception-safe logging
 
 ### Type ID System
 
 Container uses a static type ID system for O(1) lookup:
 
 ```csharp
-// Internal implementation
+// Internal implementation (TypeRegistry and these members are not public API)
 private static class TypeId<T>
 {
     public static readonly int Id = TypeRegistry.GetId<T>();
 }
 
-// Resolution is array index lookup
-public T Resolve<T>()
+// Resolution is an array index lookup
+public T Resolve<T>() where T : class
 {
-    var index = _typeIdToIndex[TypeId<T>.Id];
-    return (T)_factories[index](this);
+    if (_disposed) ThrowDisposed();
+    var typeId = TypeId<T>.Id;
+    if (typeId <= _maxTypeId)
+    {
+        var index = _typeIdToIndex[typeId];
+        if (index >= 0)
+            return (T)_factories[index](this);
+    }
+    ThrowNotRegistered<T>();
+    return default;
 }
 ```
 
@@ -556,11 +568,21 @@ public PlayerService(IInputService input)
 ### ContainerBuilder
 
 ```csharp
+bool ValidateOnBuild { get; set; }
 ContainerBuilder Register<TInterface, TImplementation>(Lifetime lifetime = Lifetime.Singleton)
-ContainerBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton)
-ContainerBuilder RegisterFactory<T>(Func<IContainer, T> factory, Lifetime lifetime = Lifetime.Transient)
-ContainerBuilder RegisterInstance<T>(T instance)
+    where TInterface : class where TImplementation : class, TInterface
+ContainerBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton) where T : class
+ContainerBuilder Register(Type serviceType, Type implementationType, Lifetime lifetime = Lifetime.Singleton)
+ContainerBuilder RegisterAlias<TAlias, TTarget>() where TAlias : class where TTarget : class, TAlias
+ContainerBuilder RegisterFactory<T>(Func<IContainer, T> factory, Lifetime lifetime = Lifetime.Transient) where T : class
+ContainerBuilder RegisterInstance<T>(T instance) where T : class
+ContainerBuilder RegisterInstance(Type serviceType, object instance)
 IContainer Build()
+
+// Extensions (ContainerBuilderExtensions, on IContainerBuilder)
+IContainerBuilder RegisterAutoBindings()
+IContainerBuilder RegisterAutoBindings(IReadOnlyList<string> includePatterns, IReadOnlyList<string> excludePatterns, bool forceRuntime = false)
+IContainerBuilder RegisterAutoBindingsRuntime(IReadOnlyList<string> includePatterns = null, IReadOnlyList<string> excludePatterns = null)
 ```
 
 ### IContainer
@@ -577,12 +599,10 @@ void Dispose()
 
 ### IContainerScope
 
+`IContainerScope : IContainer` adds one member to the `IContainer` API above:
+
 ```csharp
-T Resolve<T>() where T : class
-object Resolve(Type type)
-bool TryResolve<T>(out T instance) where T : class
-IContainerScope CreateScope()
-void Dispose()
+IContainer Parent { get; }
 ```
 
 ### Lifetime Enum
@@ -590,9 +610,9 @@ void Dispose()
 ```csharp
 public enum Lifetime
 {
-    Singleton,  // One instance for entire application
-    Transient,  // New instance every resolve
-    Scoped      // One instance per scope
+    Transient = 0,  // New instance every resolve
+    Singleton = 1,  // One instance for entire application
+    Scoped = 2      // One instance per scope
 }
 ```
 
@@ -602,5 +622,5 @@ public enum Lifetime
 
 - [Modules](Modules.md) - ModuleConfig, IModuleBuilder, service registration
 - [ECS System](ECS.md) - Entity Component System
-- [Messaging](Messaging.md) - MessageBus communication
+- [Messaging](Messaging.md) - EventBus communication
 - [Benchmarks](Benchmarks.md) - Full performance data

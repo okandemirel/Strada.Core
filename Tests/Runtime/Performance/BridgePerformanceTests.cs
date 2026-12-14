@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.Sync;
 using Strada.Core.DI;
@@ -53,43 +52,59 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 entities[i] = _entityManager.CreateEntity();
             }
 
-            var swRegister = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
+            // Each leg starts from the state the base measured it in (reset, untimed): Register
+            // from a new, empty registry, so every sample pays its dictionaries' growth;
+            // Unregister from a new registry holding every view.
+            void FreshRegistry()
             {
-                _registry.Register(views[i], entities[i]);
+                _registry.Dispose();
+                _registry = new ViewRegistry(_entityManager, _container);
             }
-            swRegister.Stop();
 
-            var swLookup = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
+            var register = Bench.Measure("BridgePerformanceTests.Benchmark_ViewRegistry_1k_Registrations/Register", () =>
             {
-                var view = _registry.GetView(entities[i]);
-            }
-            swLookup.Stop();
+                for (int i = 0; i < Count; i++)
+                {
+                    _registry.Register(views[i], entities[i]);
+                }
+            }, reset: FreshRegistry);
 
-            var swUnregister = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
+            var lookup = Bench.Measure("BridgePerformanceTests.Benchmark_ViewRegistry_1k_Registrations/Lookup", () =>
             {
-                _registry.Unregister(views[i]);
-            }
-            swUnregister.Stop();
+                for (int i = 0; i < Count; i++)
+                {
+                    var view = _registry.GetView(entities[i]);
+                }
+            });
 
-            double registerAvgNs = swRegister.Elapsed.TotalMilliseconds * 1000000 / Count;
-            double lookupAvgNs = swLookup.Elapsed.TotalMilliseconds * 1000000 / Count;
-            double unregisterAvgNs = swUnregister.Elapsed.TotalMilliseconds * 1000000 / Count;
+            var unregister = Bench.Measure("BridgePerformanceTests.Benchmark_ViewRegistry_1k_Registrations/Unregister", () =>
+            {
+                for (int i = 0; i < Count; i++)
+                {
+                    _registry.Unregister(views[i]);
+                }
+            }, reset: () =>
+            {
+                FreshRegistry();
+                for (int i = 0; i < Count; i++) _registry.Register(views[i], entities[i]);
+            });
+
+            double registerAvgNs = register.PerOpNs(Count);
+            double lookupAvgNs = lookup.PerOpNs(Count);
+            double unregisterAvgNs = unregister.PerOpNs(Count);
 
             UnityEngine.Debug.Log($"[Bridge BENCHMARK] ViewRegistry ({Count} views):");
-            UnityEngine.Debug.Log($"  Register: {swRegister.ElapsedMilliseconds}ms total, {registerAvgNs:F0}ns avg");
-            UnityEngine.Debug.Log($"  Lookup: {swLookup.ElapsedMilliseconds}ms total, {lookupAvgNs:F0}ns avg");
-            UnityEngine.Debug.Log($"  Unregister: {swUnregister.ElapsedMilliseconds}ms total, {unregisterAvgNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Register: {register.MedianMs:F3}ms total, {registerAvgNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Lookup: {lookup.MedianMs:F3}ms total, {lookupAvgNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Unregister: {unregister.MedianMs:F3}ms total, {unregisterAvgNs:F0}ns avg");
 
             for (int i = 0; i < Count; i++)
             {
                 Object.DestroyImmediate(views[i].gameObject);
             }
 
-            Assert.Less(swRegister.ElapsedMilliseconds, 50, "Register too slow");
-            Assert.Less(swLookup.ElapsedMilliseconds, 10, "Lookup too slow");
+            Assert.Less(register.MedianMs, 50, "Register too slow");
+            Assert.Less(lookup.MedianMs, 10, "Lookup too slow");
         }
 
         [Test]
@@ -110,18 +125,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 _registry.Register(views[i], entities[i]);
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int iter = 0; iter < Iterations; iter++)
+            var r = Bench.Measure("BridgePerformanceTests.Benchmark_ViewRegistry_SyncAll", () =>
             {
-                _registry.SyncAll();
-            }
-            sw.Stop();
+                for (int iter = 0; iter < Iterations; iter++)
+                {
+                    _registry.SyncAll();
+                }
+            });
 
-            double avgMs = sw.Elapsed.TotalMilliseconds / Iterations;
-            double avgPerViewNs = sw.Elapsed.TotalMilliseconds * 1000000 / (Iterations * Count);
+            double avgMs = r.MedianMs / Iterations;
+            double avgPerViewNs = r.PerOpNs((long)Iterations * Count);
 
             UnityEngine.Debug.Log($"[Bridge BENCHMARK] ViewRegistry.SyncAll ({Count} views, {Iterations} syncs):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg per sync: {avgMs:F2}ms");
             UnityEngine.Debug.Log($"  Avg per view: {avgPerViewNs:F0}ns");
 
@@ -151,36 +167,61 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 entities[i] = _entityManager.CreateEntity();
             }
 
-            var swSpawn = Stopwatch.StartNew();
+            // Each leg starts from the state the base measured it in (reset, untimed). First Spawn
+            // hits a fresh pool (100 prewarmed, the rest instantiated). Despawn runs on a fresh
+            // pool right after its first spawn, so every sample pays the free stack's growth past
+            // the prewarmed 100. Respawn takes every view back out of the pool.
+            void FreshPool()
+            {
+                pool.Dispose();
+                pool = new ViewPool<BenchmarkView>(
+                    _prefab, _container, _entityManager, _registry,
+                    poolRoot, activeRoot, initialSize: 100);
+            }
+
             var views = new BenchmarkView[Cycles];
-            for (int i = 0; i < Cycles; i++)
+            var spawn = Bench.Measure("BridgePerformanceTests.Benchmark_ViewPool_SpawnDespawn/FirstSpawn", () =>
             {
-                views[i] = pool.Spawn(entities[i]);
-            }
-            swSpawn.Stop();
-
-            var swDespawn = Stopwatch.StartNew();
-            for (int i = 0; i < Cycles; i++)
+                for (int i = 0; i < Cycles; i++)
+                {
+                    views[i] = pool.Spawn(entities[i]);
+                }
+            }, reset: () =>
             {
-                pool.Despawn(views[i]);
-            }
-            swDespawn.Stop();
+                if (pool.ActiveCount > 0) FreshPool();
+            });
 
-            var swRespawn = Stopwatch.StartNew();
-            for (int i = 0; i < Cycles; i++)
+            var despawn = Bench.Measure("BridgePerformanceTests.Benchmark_ViewPool_SpawnDespawn/Despawn", () =>
             {
-                views[i] = pool.Spawn(entities[i]);
-            }
-            swRespawn.Stop();
+                for (int i = 0; i < Cycles; i++)
+                {
+                    pool.Despawn(views[i]);
+                }
+            }, reset: () =>
+            {
+                FreshPool();
+                for (int i = 0; i < Cycles; i++) views[i] = pool.Spawn(entities[i]);
+            });
 
-            double spawnAvgUs = swSpawn.Elapsed.TotalMilliseconds * 1000 / Cycles;
-            double despawnAvgUs = swDespawn.Elapsed.TotalMilliseconds * 1000 / Cycles;
-            double respawnAvgUs = swRespawn.Elapsed.TotalMilliseconds * 1000 / Cycles;
+            var respawn = Bench.Measure("BridgePerformanceTests.Benchmark_ViewPool_SpawnDespawn/Respawn", () =>
+            {
+                for (int i = 0; i < Cycles; i++)
+                {
+                    views[i] = pool.Spawn(entities[i]);
+                }
+            }, reset: () =>
+            {
+                if (pool.ActiveCount > 0) for (int i = 0; i < Cycles; i++) pool.Despawn(views[i]);
+            });
+
+            double spawnAvgUs = spawn.PerOpNs(Cycles) / 1000.0;
+            double despawnAvgUs = despawn.PerOpNs(Cycles) / 1000.0;
+            double respawnAvgUs = respawn.PerOpNs(Cycles) / 1000.0;
 
             UnityEngine.Debug.Log($"[Bridge BENCHMARK] ViewPool Spawn/Despawn ({Cycles} cycles):");
-            UnityEngine.Debug.Log($"  First Spawn: {swSpawn.ElapsedMilliseconds}ms total, {spawnAvgUs:F2}μs avg");
-            UnityEngine.Debug.Log($"  Despawn: {swDespawn.ElapsedMilliseconds}ms total, {despawnAvgUs:F2}μs avg");
-            UnityEngine.Debug.Log($"  Respawn (pooled): {swRespawn.ElapsedMilliseconds}ms total, {respawnAvgUs:F2}μs avg");
+            UnityEngine.Debug.Log($"  First Spawn: {spawn.MedianMs:F3}ms total, {spawnAvgUs:F2}μs avg");
+            UnityEngine.Debug.Log($"  Despawn: {despawn.MedianMs:F3}ms total, {despawnAvgUs:F2}μs avg");
+            UnityEngine.Debug.Log($"  Respawn (pooled): {respawn.MedianMs:F3}ms total, {respawnAvgUs:F2}μs avg");
             UnityEngine.Debug.Log($"  Speedup from pooling: {spawnAvgUs / respawnAvgUs:F1}x");
 
             pool.Dispose();
@@ -200,29 +241,31 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             var binding = new ComponentBinding<TestSyncComponent>(_entityManager, entity);
 
-            var swSet = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var set = Bench.Measure("BridgePerformanceTests.Benchmark_EntityBinding_ComponentSync/Set", () =>
             {
-                binding.Value = new TestSyncComponent { Value = i };
-            }
-            swSet.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    binding.Value = new TestSyncComponent { Value = i };
+                }
+            });
 
-            var swSync = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var sync = Bench.Measure("BridgePerformanceTests.Benchmark_EntityBinding_ComponentSync/Sync", () =>
             {
-                _entityManager.SetComponent(entity, new TestSyncComponent { Value = i });
-                binding.Sync();
-            }
-            swSync.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _entityManager.SetComponent(entity, new TestSyncComponent { Value = i });
+                    binding.Sync();
+                }
+            });
 
-            double setAvgNs = swSet.Elapsed.TotalMilliseconds * 1000000 / Iterations;
-            double syncAvgNs = swSync.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double setAvgNs = set.PerOpNs(Iterations);
+            double syncAvgNs = sync.PerOpNs(Iterations);
 
             UnityEngine.Debug.Log($"[Bridge BENCHMARK] ComponentBinding ({Iterations} operations):");
-            UnityEngine.Debug.Log($"  Set: {swSet.ElapsedMilliseconds}ms total, {setAvgNs:F0}ns avg");
-            UnityEngine.Debug.Log($"  Sync: {swSync.ElapsedMilliseconds}ms total, {syncAvgNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Set: {set.MedianMs:F3}ms total, {setAvgNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Sync: {sync.MedianMs:F3}ms total, {syncAvgNs:F0}ns avg");
 
-            Assert.Less(swSet.ElapsedMilliseconds, 50, "Component binding set too slow");
+            Assert.Less(set.MedianMs, 50, "Component binding set too slow");
         }
 
         [Test]
@@ -237,21 +280,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             int readCount = 0;
             computed.Subscribe(_ => readCount++);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            // Every sample starts from source1 == 0 and a zero count (reset, untimed).
+            var r = Bench.Measure("BridgePerformanceTests.Benchmark_ComputedProperty", () =>
             {
-                source1.Value = i;
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    source1.Value = i;
+                }
+            }, reset: () => { source1.Value = 0; readCount = 0; });
 
-            double avgNs = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNs = r.PerOpNs(Iterations);
 
             UnityEngine.Debug.Log($"[Bridge BENCHMARK] ComputedProperty ({Iterations} source updates):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNs:F0}ns per update");
             UnityEngine.Debug.Log($"  Notifications fired: {readCount}");
 
-            Assert.Less(sw.ElapsedMilliseconds, 100, "ComputedProperty too slow");
+            Assert.Less(r.MedianMs, 100, "ComputedProperty too slow");
         }
 
         private struct TestSyncComponent : IComponent

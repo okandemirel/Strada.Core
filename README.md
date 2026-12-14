@@ -96,10 +96,13 @@ Or copy the `Packages/com.strada.core` folder directly into your project.
 package is actually compiled and tested in is listed here. Older package versions are not
 tested and are not claimed to work.
 
-| Role | Unity | com.unity.entities | com.unity.burst | com.unity.collections | Where |
-|------|-------|--------------------|-----------------|-----------------------|-------|
-| Minimum (package.json) | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | Developer machine, full test suite |
-| CI host | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
+| Role | Unity | com.unity.burst | com.unity.collections | Where |
+|------|-------|-----------------|-----------------------|-------|
+| Minimum (package.json) | 6000.3.22f1 | 1.8.24 | 2.5.1 | Developer machine, full test suite |
+| CI host | 6000.5.7f1 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
+
+Unity Entities and Unity Mathematics are not dependencies (Strada's ECS is its own); only the
+comparative benchmark project (`Tools/comparative-bench~`) installs Entities, to measure against it.
 
 ---
 
@@ -243,7 +246,7 @@ Measured against the frameworks Strada competes with, on one machine, in one int
 | Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
 | Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-Editor/Mono numbers. The in-package suites (`Tests/Runtime/Performance`, `Tests/Benchmarks`) have fixed per-test bounds but no baseline comparison yet, so they catch only large regressions. The functional run asserts zero steady-state allocation for the paths `Tests/Runtime/Allocation` covers (entity create/destroy, publish/send/query, reactive propagation, scoped resolve, storage access); `ForEach`, pools, timers, command buffers and bindings are not covered yet.
+Editor/Mono numbers. The in-package suites (`Tests/Runtime/Performance`, `Tests/Benchmarks`) measure through one harness (`Bench.Measure`: warm-up, several samples, the median) and have fixed per-test bounds, which catch only large regressions. There is no regression gate in CI: wall-clock numbers on shared runners vary too much. For a local check, record a baseline per machine with `Tools/ci/bench-compare.sh --record <unity-log> <baseline.tsv>`, then compare later runs on the same machine with `Tools/ci/bench-compare.sh <unity-log> <baseline.tsv>` (25 % tolerance by default). No baseline ships with the package; without one the script exits 2 and says it cannot read the baseline. The functional run asserts zero steady-state allocation for the paths `Tests/Runtime/Allocation` covers (entity create/destroy, publish/send/query, reactive propagation, scoped resolve, storage access); `ForEach`, pools, timers, command buffers and bindings are not covered yet.
 
 ---
 

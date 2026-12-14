@@ -42,6 +42,64 @@ namespace Strada.Core.Play.Tests
             public bool Act() => false;
         }
 
+        /// <summary>Its Act throws; the session still ends in a win after a few frames.</summary>
+        public sealed class ThrowingGame : IPlaythroughDriver
+        {
+            public int Acts;
+            public string Phase => "playing";
+            public bool IsSessionActive => false;
+            public PlaythroughOutcome Outcome => Acts >= 3 ? PlaythroughOutcome.Won : PlaythroughOutcome.None;
+            public bool StartSession(int index) => true;
+            public bool Act() { Acts++; throw new InvalidOperationException("Act failed on purpose"); }
+        }
+
+        /// <summary>Thirteen levels; each is won as soon as it starts.</summary>
+        public sealed class ManyLevelsGame : IPlaythroughDriver, ISessionCatalog
+        {
+            public string Phase => "playing";
+            public bool IsSessionActive => false;
+            public PlaythroughOutcome Outcome => PlaythroughOutcome.Won;
+            public bool StartSession(int index) => true;
+            public bool Act() => false;
+            public int SessionCount => 13;
+        }
+
+        /// <summary>Starts session 3 by itself and says so; StartSession is never needed.</summary>
+        public sealed class AutoStartingGame : IPlaythroughDriver, IActiveSession
+        {
+            public string Phase => "playing";
+            public bool IsSessionActive => true;
+            public PlaythroughOutcome Outcome => PlaythroughOutcome.None;
+            public bool StartSession(int index) => true;
+            public bool Act() => false;
+            public int ActiveSession => 3;
+        }
+
+        public class AutoStartingGameModule : ModuleConfig
+        {
+            protected override void Configure(IModuleBuilder builder)
+            {
+                var game = new AutoStartingGame();
+                builder.RegisterInstance<IPlaythroughDriver>(game);
+                builder.RegisterInstance<IActiveSession>(game);
+            }
+        }
+
+        public class ThrowingGameModule : ModuleConfig
+        {
+            protected override void Configure(IModuleBuilder builder) => builder.RegisterInstance<IPlaythroughDriver>(new ThrowingGame());
+        }
+
+        public class ManyLevelsGameModule : ModuleConfig
+        {
+            protected override void Configure(IModuleBuilder builder)
+            {
+                var game = new ManyLevelsGame();
+                builder.RegisterInstance<IPlaythroughDriver>(game);
+                builder.RegisterInstance<ISessionCatalog>(game);
+            }
+        }
+
         public class ClampingGameModule : ModuleConfig
         {
             protected override void Configure(IModuleBuilder builder)
@@ -103,17 +161,20 @@ namespace Strada.Core.Play.Tests
             _go.SetActive(true);
         }
 
-        private IEnumerator RunSession(int requested, out Func<int?> exitCode)
+        /// <summary><paramref name="requested"/> 0 leaves -stradaPlaythroughSession off the command line.</summary>
+        private IEnumerator RunSession(int requested, out Func<int?> exitCode, params string[] extraArgs)
         {
             int? code = null;
             exitCode = () => code;
-            PlayerPlaythroughRunner.CommandLine = () => new[]
+            var args = new List<string>
             {
                 "-stradaPlaythrough", _json,
-                "-stradaPlaythroughSession", requested.ToString(),
                 "-stradaPlaythroughDeadline", "1",
                 "-stradaPlaythroughBootDeadline", "5",
             };
+            if (requested > 0) args.AddRange(new[] { "-stradaPlaythroughSession", requested.ToString() });
+            args.AddRange(extraArgs);
+            PlayerPlaythroughRunner.CommandLine = () => args.ToArray();
             PlayerPlaythroughRunner.Quit = c => code = c;
             _runner = PlayerPlaythroughRunner.Launch(_json);
             return WaitForQuit(() => code);
@@ -132,6 +193,9 @@ namespace Strada.Core.Play.Tests
             yield return RunSession(2, out var exitCode);
 
             Assert.That(exitCode(), Is.Not.Null, "the runner must quit on its own");
+            // M10-19: the wrong session was played, so the run is not a success.
+            Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.NoOutcome));
+            Assert.That(_runner.Current.exitReason, Is.EqualTo("identity-mismatch"));
             var record = _runner.Current;
             Assert.That(record.sessions, Has.Count.EqualTo(1));
             var s = record.sessions[0];
@@ -157,6 +221,73 @@ namespace Strada.Core.Play.Tests
             Assert.That(s.identityVerified, Is.True);
             Assert.That(s.identitySource, Is.EqualTo(PlaythroughIdentity.SourceStartAcceptance));
             Assert.That(s.index, Is.EqualTo(2));
+        }
+
+        // M10-19: Playthrough.md promises 30 for an exception in play; an Act that threw every
+        // frame exited 0 as long as the session still ended.
+        [UnityTest]
+        public IEnumerator AnExceptionInPlay_FailsTheRun_EvenWhenTheSessionIsWon()
+        {
+            Bootstrap<ThrowingGameModule>();
+            yield return RunSession(1, out var exitCode);
+
+            Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.NoOutcome));
+            var record = _runner.Current;
+            Assert.That(record.exitReason, Is.EqualTo("play-exception"));
+            Assert.That(record.sessions[0].reachedOutcome, Is.True, "the session was won");
+            Assert.That(record.sessions[0].playErrors, Is.GreaterThan(0));
+        }
+
+        // M04-09 / M10-18: `all` over thirteen levels played twelve and exited 0.
+        [UnityTest]
+        public IEnumerator SessionsBeyondTheLimit_AreRecordedAndFailTheRun()
+        {
+            Bootstrap<ManyLevelsGameModule>();
+            yield return RunSession(1, out var exitCode, "-stradaPlaythroughSessions", "all", "-stradaPlaythroughOutcomeRequired", "1");
+
+            Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.SessionLimit));
+            var record = _runner.Current;
+            Assert.That(record.exitReason, Is.EqualTo("session-limit"));
+            Assert.That(record.sessions, Has.Count.EqualTo(PlaythroughVerdict.MaxSessionsPerRun));
+            Assert.That(record.requestedSessions, Is.EqualTo(13));
+            Assert.That(record.sessionsBeyondLimit, Is.EqualTo(1));
+        }
+
+        // M04-08: `-stradaCaptureDir ""` threw in CreateDirectory and aborted the run.
+        [UnityTest]
+        public IEnumerator AnEmptyCaptureDirectory_MeansNoCaptures_NotAnAbortedRun()
+        {
+            Bootstrap<SilentGameModule>();
+            yield return RunSession(1, out var exitCode, "-stradaCaptureDir", "");
+
+            Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.Success));
+            Assert.That(_runner.Current.exitReason, Is.EqualTo("ok"));
+            Assert.That(_runner.Current.framesCaptured, Is.EqualTo(0));
+        }
+
+        // An auto-started session is adopted; with no session named on the command line, the
+        // default index is not a request, so a game that started session 3 is not a mismatch.
+        [UnityTest]
+        public IEnumerator AnAdoptedSession_WithNoSessionNamed_IsNotAMismatch()
+        {
+            Bootstrap<AutoStartingGameModule>();
+            yield return RunSession(0, out var exitCode);
+
+            Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.Success));
+            var s = _runner.Current.sessions[0];
+            Assert.That(s.index, Is.EqualTo(3), "the record carries what the game said is running");
+            Assert.That(s.identityVerified, Is.False, "nothing confirmed the default index");
+        }
+
+        // The same adopted session, when session 1 was named explicitly, is the wrong level.
+        [UnityTest]
+        public IEnumerator AnAdoptedSession_OtherThanTheOneNamed_IsAMismatch()
+        {
+            Bootstrap<AutoStartingGameModule>();
+            yield return RunSession(1, out var exitCode);
+
+            Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.NoOutcome));
+            Assert.That(_runner.Current.exitReason, Is.EqualTo("identity-mismatch"));
         }
     }
 }

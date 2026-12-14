@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
@@ -39,24 +38,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         [Test]
         public void Simulation_MixedReadWrite()
         {
-            var stopwatch = new Stopwatch();
-            stopwatch.Start();
-
-            _manager.ForEach((int e, ref Position p, ref Velocity v) =>
+            var r = Bench.Measure("RealisticSimulationTests.Simulation_MixedReadWrite", () =>
             {
-                v.Y -= 9.81f * 0.016f; // dt
+                _manager.ForEach((int e, ref Position p, ref Velocity v) =>
+                {
+                    v.Y -= 9.81f * 0.016f; // dt
+                });
+
+                _manager.ForEach((int e, ref Position p, ref Velocity v) =>
+                {
+                    p.X += v.X * 0.016f;
+                    p.Y += v.Y * 0.016f;
+                });
             });
 
-            _manager.ForEach((int e, ref Position p, ref Velocity v) =>
-            {
-                p.X += v.X * 0.016f;
-                p.Y += v.Y * 0.016f;
-            });
-
-            stopwatch.Stop();
-            UnityEngine.Debug.Log($"Mixed Read/Write ({EntityCount} entities): {stopwatch.Elapsed.TotalMilliseconds} ms");
+            UnityEngine.Debug.Log($"Mixed Read/Write ({EntityCount} entities): {r.MedianMs} ms");
             
-            Assert.Less(stopwatch.Elapsed.TotalMilliseconds, 50.0);
+            Assert.Less(r.MedianMs, 50.0);
         }
 
         [Test]
@@ -79,35 +77,33 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             int touched = 0;
             float checksum = 0;
 
-            var stopwatch = new Stopwatch();
-            stopwatch.Start();
-
-            for (int i = 0; i < EntityCount; i++)
+            var r = Bench.Measure("RealisticSimulationTests.Simulation_CacheThrashing", () =>
             {
-                int index = randomIndices[i];
-                var entity = _manager.GetEntity(index);
-                if (_manager.Exists(entity))
+                for (int i = 0; i < EntityCount; i++)
                 {
-                    if (_manager.HasComponent<Position>(entity))
+                    int index = randomIndices[i];
+                    var entity = _manager.GetEntity(index);
+                    if (_manager.Exists(entity))
                     {
-                        ref var p = ref _manager.GetComponentRef<Position>(entity);
-                        p.X += 1;
-                        touched++;
-                        checksum += p.X;
+                        if (_manager.HasComponent<Position>(entity))
+                        {
+                            ref var p = ref _manager.GetComponentRef<Position>(entity);
+                            p.X += 1;
+                            touched++;
+                            checksum += p.X;
+                        }
                     }
                 }
-            }
+            }, reset: () => { touched = 0; checksum = 0; });
 
-            stopwatch.Stop();
-
-            UnityEngine.Debug.Log($"Random Access ({EntityCount} ops): {stopwatch.Elapsed.TotalMilliseconds} ms");
+            UnityEngine.Debug.Log($"Random Access ({EntityCount} ops): {r.MedianMs} ms");
 
             // Every index in [1, EntityCount) belongs to a live entity that Setup gave a
             // Position, so every probe must hit. Without this the loop's writes are unobserved
             // and a build that skipped them entirely would still report a passing benchmark.
             Assert.AreEqual(EntityCount, touched, "Every random probe should hit a live entity with a Position");
             Assert.Greater(checksum, 0f);
-            Assert.Less(stopwatch.Elapsed.TotalMilliseconds, 500.0);
+            Assert.Less(r.MedianMs, 500.0);
             }
             finally
             {

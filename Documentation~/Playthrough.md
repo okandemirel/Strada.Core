@@ -41,21 +41,29 @@ Even when compiled in, the runner arms only when the player is started with
 ```
 Game -stradaPlaythrough /tmp/out/playthrough.json
      [-stradaPlaythroughSession 1]           # first session to play
-     [-stradaPlaythroughSessions all|1-3]    # several
+     [-stradaPlaythroughSessions all|1-3]    # several; at most 12 per run (see below)
      [-stradaPlaythroughMaxActions 60]
      [-stradaPlaythroughDeadline 45]         # seconds per session: identity wait + play
      [-stradaPlaythroughBootDeadline 30]
      [-stradaPlaythroughOutcomeRequired 1]   # a session that never ends is a failure
-     [-stradaCaptureDir /tmp/out]            # a PNG every 15 frames, 12 per session
+     [-stradaCaptureDir /tmp/out]            # a PNG every 15 frames, 12 per session; empty = none
 ```
 
 ### Exit codes (`PlaythroughVerdict`)
 
-| Code | Meaning |
-|------|---------|
-| 0 | Every requested session started and, when required, reached an outcome. |
-| 31 | The driver refused to start a requested session. |
-| 30 | Anything else: no bootstrap, no driver, a session that did not end when one was required, an exception in play. |
+| Code | `exitReason` | Meaning |
+|------|--------------|---------|
+| 0 | `ok` | Every requested session started, was the session asked for, played without a driver exception and, when required, reached an outcome. |
+| 31 | `start-rejected` | The driver refused (or threw from) `StartSession` for a requested session. |
+| 30 | `identity-mismatch` | The game's `IActiveSession` reported a different session than the one asked for, or none within the session's deadline. |
+| 30 | `play-exception` | The driver's `Act` threw while a session played (`sessions[].playErrors`), even if the session then ended. |
+| 30 | `no-outcome` | A session did not end when `-stradaPlaythroughOutcomeRequired 1` asked for one. |
+| 30 | `no-session`, `no-bootstrap`, `no-driver`, `aborted` | Nothing was played, or the runner stopped unexpectedly. |
+| 32 | `session-limit` | More sessions were requested than one run plays (12). The first 12 ran; `requestedSessions` and `sessionsBeyondLimit` in the record say how many did not. Play the rest in another run with a range, e.g. `-stradaPlaythroughSessions 13-24`. |
+| 33 | (as decided) | Every check passed but the record file could not be written. A failing run keeps its own code. |
+
+The checks run in the order of the table; the first that fails decides the code. The record
+path may be a bare file name (written to the working directory); its directory is created.
 
 ### Which session was played? (`PlaythroughIdentity`)
 
@@ -76,9 +84,9 @@ count) so two "different" sessions that show the same content can be told apart.
 ### The record
 
 `medium`, `scene`, `bootSeconds`, `playSeconds`, `playFrames`, `worstFrameMs`,
-`sessionCount`, `sessions[]` (`index`, `requestedIndex`, `startAccepted`, `phasesSeen`,
-`actions`, `outcome`, `reachedOutcome`, `identityVerified`, `identitySource`,
-`observedIndex`, `contentFingerprint`), `framesCaptured`, `errors[]`, `runtime` (renderers,
+`sessionCount`, `requestedSessions`, `sessionsBeyondLimit`, `sessions[]` (`index`,
+`requestedIndex`, `startAccepted`, `phasesSeen`, `actions`, `playErrors`, `outcome`,
+`reachedOutcome`, `identityVerified`, `identitySource`, `observedIndex`, `contentFingerprint`), `framesCaptured`, `errors[]`, `runtime` (renderers,
 canvases, particle systems, audio), `exitReason`, `exitCode`.
 
 ## Headless build (`StradaPlayerBuilder`, editor)
@@ -103,6 +111,7 @@ The result JSON: `built`, `exitCode`, `playthrough`, `target`, `outputPath`, `si
 
 ## Tests
 
-- `Tools/dotnet-tests~/Play/`: `PlaythroughVerdict` and `PlaythroughIdentity`, no Unity.
+- `Tools/dotnet-tests~/Play/`: `PlaythroughVerdict`, `PlaythroughIdentity`, `PlaythroughSessions`
+  and `PlaythroughRecordFile`, no Unity.
 - `Tests/Playthrough/`: the runner driven in play mode against a fake game (needs the define).
 - `Tests/Editor/Headless/`: the builder's refusals and result file.

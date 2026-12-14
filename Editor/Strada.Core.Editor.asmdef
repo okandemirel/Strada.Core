@@ -3,8 +3,6 @@
     "rootNamespace": "Strada.Core.Editor",
     "references": [
         "Strada.Core",
-        "Unity.Entities.Editor",
-        "Unity.Entities",
         "Unity.Collections"
     ],
     "includePlatforms": [

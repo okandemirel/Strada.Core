@@ -1,5 +1,3 @@
-using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.DI;
 using Strada.Core.ECS;
@@ -45,7 +43,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 bindings[i * 3 + 1] = new ComponentBinding<Hp, float>(em, e, c => c.Max, _ => { });
                 bindings[i * 3 + 2] = new ComponentBinding<Hp, float>(em, e, c => c.Shield, _ => { });
             }
-            var r = Bench.Measure("ComponentBinding<Hp,float>.Sync x1500 (unchanged)", () =>
+            var r = Bench.Measure("HotPathPerformanceTests.HotPath_MediatorBindings_Sync_Unchanged/ComponentBinding", () =>
             {
                 for (int i = 0; i < bindings.Length; i++) bindings[i].Sync();
             }, warmup: 5, samples: 15);
@@ -53,7 +51,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             var autos = new AutoSyncBinding<Hp>[Mediators];
             for (int i = 0; i < Mediators; i++) autos[i] = new AutoSyncBinding<Hp>(em, ents[i], _ => { });
-            var r2 = Bench.Measure("AutoSyncBinding<Hp>.Sync x500 (unchanged)", () =>
+            var r2 = Bench.Measure("HotPathPerformanceTests.HotPath_MediatorBindings_Sync_Unchanged/AutoSyncBinding", () =>
             {
                 for (int i = 0; i < autos.Length; i++) autos[i].Sync();
             }, warmup: 5, samples: 15);
@@ -80,7 +78,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     registry.Register(views[i], entities[i]);
                 }
                 int k = 0;
-                var r = Bench.Measure("ViewRegistry: 1 unregister+register then ForceSyncAll, 2000 views, x100 frames", () =>
+                var r = Bench.Measure("HotPathPerformanceTests.HotPath_ViewRegistry_OneSpawnPerFrame_ForceSyncAll", () =>
                 {
                     for (int f = 0; f < 100; f++)
                     {
@@ -112,7 +110,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             float dt = 0.016f;
             // The documented form: captures dt, so each call allocates a closure and a delegate.
-            var capture = Bench.Measure("ForEach<Pos,Vel> capturing lambda, 10k entities x20", () =>
+            var capture = Bench.Measure("HotPathPerformanceTests.HotPath_ForEach_CapturingLambda_vs_StateOverload/Capturing", () =>
             {
                 for (int f = 0; f < 20; f++)
                     em.ForEach((int e, ref Pos p, ref Vel v) => { p.X += v.X * dt; p.Y += v.Y * dt; });
@@ -141,11 +139,17 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var moving = em.Store.GetOrCreateStorage<Pos>();
             var data = new NativeArray<float>(200_000, Allocator.Persistent);
             var victims = new Entity[Destroys];
-            var samples = new double[11];
+            Bench.Result r;
             try
             {
-                for (int s = -3; s < samples.Length; s++)
+                // Each sample starts with the previous sample's job completed, fresh victims and
+                // a new job running on the unrelated storage (untimed); only the destroys are timed.
+                r = Bench.Measure("HotPathPerformanceTests.HotPath_DestroyEntity_WhileAnUnrelatedJobRuns", () =>
                 {
+                    for (int i = 0; i < Destroys; i++) em.DestroyEntity(victims[i]);
+                }, warmup: 3, samples: 11, reset: () =>
+                {
+                    moving.CompletePendingJobs();
                     for (int i = 0; i < Destroys; i++)
                     {
                         victims[i] = em.CreateEntity();
@@ -153,22 +157,14 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     }
                     var handle = new SpinJob { Data = data }.Schedule();
                     moving.AddDependency(handle);
-                    long start = Stopwatch.GetTimestamp();
-                    for (int i = 0; i < Destroys; i++) em.DestroyEntity(victims[i]);
-                    double ns = Bench.TicksToNs(Stopwatch.GetTimestamp() - start);
-                    moving.CompletePendingJobs();
-                    if (s >= 0) samples[s] = ns;
-                }
+                });
             }
             finally
             {
                 moving.CompletePendingJobs();
                 data.Dispose();
             }
-            Array.Sort(samples);
-            double median = samples[samples.Length / 2];
-            UnityEngine.Debug.Log($"[Bench] DestroyEntity x{Destroys} while a job runs on another storage: median {median / 1e6:F3} ms (min {samples[0] / 1e6:F3}, max {samples[samples.Length - 1] / 1e6:F3}, n={samples.Length})");
-            UnityEngine.Debug.Log($"[Faz2] destroy with unrelated job: {median / Destroys:F0} ns/destroy");
+            UnityEngine.Debug.Log($"[Faz2] destroy with unrelated job: {r.MedianNs / Destroys:F0} ns/destroy");
         }
 
         private sealed class S1 { }
@@ -184,7 +180,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             builder.Register<S3>(Lifetime.Scoped);
             using var container = builder.Build();
             const int Cycles = 1000;
-            var r = Bench.Measure("Scope create + 3 scoped resolves + dispose, 203 registrations, x1000", () =>
+            var r = Bench.Measure("HotPathPerformanceTests.HotPath_Scope_CreateResolveDispose_200Registrations/Wide", () =>
             {
                 for (int i = 0; i < Cycles; i++)
                 {
@@ -199,7 +195,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var narrowBuilder = new ContainerBuilder();
             narrowBuilder.Register<S1>(Lifetime.Scoped);
             using var narrow = narrowBuilder.Build();
-            var r2 = Bench.Measure("Scope create + 1 scoped resolve + dispose, 1 registration, x1000", () =>
+            var r2 = Bench.Measure("HotPathPerformanceTests.HotPath_Scope_CreateResolveDispose_200Registrations/Narrow", () =>
             {
                 for (int i = 0; i < Cycles; i++)
                 {
@@ -227,7 +223,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 em.AddComponent(e, new Vel { X = 1, Y = 1 });
             }
             var step = new Step { Dt = 0.016f };
-            var r = Bench.Measure("ForEach<Pos,Vel> state-carrying static lambda, 10k entities x20", () =>
+            var r = Bench.Measure("HotPathPerformanceTests.HotPath_ForEach_CapturingLambda_vs_StateOverload/State", () =>
             {
                 for (int f = 0; f < 20; f++)
                     em.ForEach(ref step, static (ref Step s, int e, ref Pos p, ref Vel v) => { p.X += v.X * s.Dt; p.Y += v.Y * s.Dt; });

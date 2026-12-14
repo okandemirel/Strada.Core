@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -44,22 +43,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             counter = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = await Bench.MeasureAsync("AsyncPerformanceTests.Benchmark_100k_AsyncSignalDispatches_Synchronous", async () =>
             {
-                await _bus.SendAsync(new AsyncSignal { Value = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    await _bus.SendAsync(new AsyncSignal { Value = 1 });
+                }
+            }, reset: () => counter = 0);
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.PerOpNs(Iterations);
 
             UnityEngine.Debug.Log($"[AsyncEventBus] SendAsync - Sync Handler ({Iterations} dispatches):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per dispatch");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} dispatches/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} dispatches/sec");
 
             Assert.AreEqual(Iterations, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 50, "Async signal dispatch (sync handler) too slow");
+            Assert.Less(r.MedianMs, 50, "Async signal dispatch (sync handler) too slow");
         }
 
         [Test]
@@ -77,23 +77,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 await _bus.QueryAsync<AsyncQuery, int>(new AsyncQuery { Input = i });
             }
 
-            var sw = Stopwatch.StartNew();
             int sum = 0;
-            for (int i = 0; i < Iterations; i++)
+            var r = await Bench.MeasureAsync("AsyncPerformanceTests.Benchmark_10k_AsyncQueryDispatches_Synchronous", async () =>
             {
-                sum += await _bus.QueryAsync<AsyncQuery, int>(new AsyncQuery { Input = 1 });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    sum += await _bus.QueryAsync<AsyncQuery, int>(new AsyncQuery { Input = 1 });
+                }
+            }, reset: () => sum = 0);
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000.0;
 
             UnityEngine.Debug.Log($"[AsyncEventBus] QueryAsync - Sync Handler ({Iterations} queries):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per query");
-            UnityEngine.Debug.Log($"  Throughput: {Iterations / sw.Elapsed.TotalSeconds:F0} queries/sec");
+            UnityEngine.Debug.Log($"  Throughput: {Iterations / (r.MedianMs / 1000.0):F0} queries/sec");
 
             Assert.AreEqual(Iterations * 2, sum);
-            Assert.Less(sw.ElapsedMilliseconds, 100, "Async query dispatch too slow");
+            Assert.Less(r.MedianMs, 100, "Async query dispatch too slow");
         }
 
         [Test]
@@ -115,21 +116,22 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 .Then(new AsyncSignal { Value = 4 })
                 .Then(new AsyncSignal { Value = 5 });
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = await Bench.MeasureAsync("AsyncPerformanceTests.Benchmark_SignalSequence_AsyncExecution", async () =>
             {
-                await sequence.ExecuteAsync();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    await sequence.ExecuteAsync();
+                }
+            }, reset: () => counter = 0);
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000.0;
 
             UnityEngine.Debug.Log($"[SignalSequence] ExecuteAsync 5-Signal ({Iterations} executions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per execution");
 
             Assert.AreEqual(Iterations * 5, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 200, "Async sequence too slow");
+            Assert.Less(r.MedianMs, 200, "Async sequence too slow");
 
             sequence.Dispose();
         }
@@ -157,31 +159,32 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 return default;
             });
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = await Bench.MeasureAsync("AsyncPerformanceTests.Benchmark_BatchedAsyncSignals_SyncHandler", async () =>
             {
-                var tasks = new ValueTask[BatchSize];
-                for (int j = 0; j < BatchSize; j++)
+                for (int i = 0; i < Iterations; i++)
                 {
-                    tasks[j] = _bus.SendAsync(new AsyncSignal { Value = 1 });
+                    var tasks = new ValueTask[BatchSize];
+                    for (int j = 0; j < BatchSize; j++)
+                    {
+                        tasks[j] = _bus.SendAsync(new AsyncSignal { Value = 1 });
+                    }
+                    for (int j = 0; j < BatchSize; j++)
+                    {
+                        await tasks[j];
+                    }
                 }
-                for (int j = 0; j < BatchSize; j++)
-                {
-                    await tasks[j];
-                }
-            }
-            sw.Stop();
+            }, reset: () => counter = 0);
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000.0;
 
             UnityEngine.Debug.Log($"[AsyncEventBus] Batched SendAsync, sync handler ({Iterations} batches of {BatchSize}):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per batch");
             UnityEngine.Debug.Log($"  Total dispatches: {counter}");
             UnityEngine.Debug.Log("  (All dispatches complete synchronously on this thread - this is not a parallelism measurement.)");
 
             Assert.AreEqual(Iterations * BatchSize, counter);
-            Assert.Less(sw.ElapsedMilliseconds, 200, "Batched async too slow");
+            Assert.Less(r.MedianMs, 200, "Batched async too slow");
         }
 
         [Test]
@@ -198,23 +201,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 return default;
             });
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = await Bench.MeasureAsync("AsyncPerformanceTests.Benchmark_MixedSyncAsync_Operations", async () =>
             {
-                _bus.Send(new SyncSignal { Value = i });
-                await _bus.SendAsync(new AsyncSignal { Value = i });
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    _bus.Send(new SyncSignal { Value = i });
+                    await _bus.SendAsync(new AsyncSignal { Value = i });
+                }
+            }, reset: () => { syncCounter = 0; asyncCounter = 0; });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000.0;
 
             UnityEngine.Debug.Log($"[EventBus] Mixed Sync+Async ({Iterations} pairs):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per pair");
 
             Assert.AreEqual(Iterations, syncCounter);
             Assert.AreEqual(Iterations, asyncCounter);
-            Assert.Less(sw.ElapsedMilliseconds, 100, "Mixed operations too slow");
+            Assert.Less(r.MedianMs, 100, "Mixed operations too slow");
         }
 
         private struct AsyncSignal

@@ -339,6 +339,8 @@ Systems can be configured entirely through the Inspector.
 ### Marking Systems for Discovery
 
 ```csharp
+using Strada.Core.ECS.Systems;
+using Strada.Core.ECS.World; // UpdatePhase
 using Strada.Core.Modules;
 
 [StradaSystem(
@@ -414,13 +416,14 @@ IModuleBuilder Register<TInterface, TImplementation>(Lifetime lifetime = Lifetim
 IModuleBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton)
 
 // Runtime types
-IModuleBuilder Register(Type interfaceType, Type implementationType, Lifetime lifetime)
+IModuleBuilder Register(Type interfaceType, Type implementationType, Lifetime lifetime = Lifetime.Singleton)
 
 // Pre-created instance
 IModuleBuilder RegisterInstance<T>(T instance)
+IModuleBuilder RegisterInstance(Type serviceType, object instance)
 
 // Factory function
-IModuleBuilder RegisterFactory<T>(Func<IServiceLocator, T> factory, Lifetime lifetime)
+IModuleBuilder RegisterFactory<T>(Func<IServiceLocator, T> factory, Lifetime lifetime = Lifetime.Singleton)
 ```
 
 ### Convenience Methods
@@ -485,6 +488,9 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### RuntimeSystemDiscovery API
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Modules;
+
 // Discover all systems
 var systems = RuntimeSystemDiscovery.DiscoverSystems();
 
@@ -505,7 +511,7 @@ RuntimeSystemDiscovery.Refresh();
 ```csharp
 public class GameModuleInstaller : IModuleInstaller
 {
-    public void Install(ContainerBuilder builder)
+    public void Install(IContainerBuilder builder)
     {
         builder.Register<IGameService, GameService>();
     }
@@ -536,7 +542,7 @@ public class GameModuleConfig : ModuleConfig
 
 ### From BootstrapConfig
 
-**Before:** Use `BootstrapConfig` with assembly patterns and `IModuleInstaller` classes.
+**Before:** Use `BootstrapConfig` (no longer in the package) with assembly patterns and `IModuleInstaller` classes (now `[Obsolete]`).
 
 **After:** Use `GameBootstrapperConfig` with `ModuleConfig` ScriptableObjects.
 
@@ -545,7 +551,7 @@ public class GameModuleConfig : ModuleConfig
 | Legacy | New |
 |--------|-----|
 | `IModuleInstaller` classes | `ModuleConfig` ScriptableObjects |
-| `ContainerBuilder` directly | `IModuleBuilder` wrapper |
+| `IContainerBuilder` directly | `IModuleBuilder` wrapper |
 | `IContainer` for resolution | `IServiceLocator` (read-only) |
 | Code-only system registration | Inspector + code systems |
 | Assembly pattern scanning | Explicit module references |
@@ -630,4 +636,4 @@ Implicit implementations (`public void Initialize()`) need no change.
 
 - [DI Container](DI.md) - Dependency injection details
 - [ECS System](ECS.md) - Entity Component System
-- [Messaging](Messaging.md) - MessageBus communication
+- [Messaging](Messaging.md) - EventBus communication

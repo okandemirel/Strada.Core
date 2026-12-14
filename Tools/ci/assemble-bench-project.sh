@@ -23,10 +23,8 @@ cat > "$PROJ/Packages/manifest.json" <<JSON
 {
   "dependencies": {
     "com.strada.core": "file:$PKG_ROOT",
-    "com.unity.entities": "1.3.8",
     "com.unity.burst": "1.8.24",
     "com.unity.collections": "2.5.1",
-    "com.unity.mathematics": "1.3.2",
     "com.unity.test-framework": "1.4.5",
     "com.unity.test-framework.performance": "3.1.0",
     "com.unity.modules.jsonserialize": "1.0.0",
@@ -98,6 +96,47 @@ public static class CiBuild
     // ("Scripts have compiler errors.") when it did not.
     public static void CompileOnly()
     {
+        EditorApplication.Exit(0);
+    }
+
+    // M09-04: the editor compiles every assembly with UNITY_EDITOR defined, so a test that
+    // calls an editor-only member still builds there and fails only when a player is built
+    // with its tests (the IL2CPP job). This builds a player with its test assemblies, which
+    // compiles every runtime and test assembly as the player sees them, and does not run it.
+    // The target is -stradaPlayerTarget <BuildTarget> (default: the editor's active target,
+    // whose Mono player support ships with the editor). PlayerBuildInterface.CompilePlayerScripts
+    // would be faster but has no public option that includes the test assemblies.
+    // Compiler errors land in the log as "error CS...", which compile.sh turns into exit 1.
+    public static void CompilePlayerTests()
+    {
+        var target = EditorUserBuildSettings.activeBuildTarget;
+        var args = System.Environment.GetCommandLineArgs();
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == "-stradaPlayerTarget") target = (BuildTarget)System.Enum.Parse(typeof(BuildTarget), args[i + 1]);
+
+        // A player needs a scene; an empty one is enough.
+        const string scenePath = "Assets/CiEmpty.unity";
+        var scene = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+            UnityEditor.SceneManagement.NewSceneSetup.EmptyScene, UnityEditor.SceneManagement.NewSceneMode.Single);
+        UnityEditor.SceneManagement.EditorSceneManager.SaveScene(scene, scenePath);
+
+        var output = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "strada-player-tests-" + target, "Player");
+        var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+        {
+            scenes = new[] { scenePath },
+            target = target,
+            targetGroup = BuildPipeline.GetBuildTargetGroup(target),
+            locationPathName = output,
+            options = BuildOptions.IncludeTestAssemblies | BuildOptions.Development,
+        });
+        UnityEngine.Debug.Log("[CiBuild] player build with tests for " + target + ": " + report.summary.result
+            + ", " + report.summary.totalErrors + " error(s)");
+        if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded)
+        {
+            UnityEngine.Debug.LogError("[CiBuild] Compilation failed: the player build with tests did not succeed for " + target);
+            EditorApplication.Exit(1);
+            return;
+        }
         EditorApplication.Exit(0);
     }
 }
