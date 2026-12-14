@@ -1,7 +1,8 @@
 # Migration: legacy module system → ModuleConfig
 
 The legacy module system — `IModuleInstaller`, `ModuleRegistry` and `ModuleBootstrapper` —
-is marked `[Obsolete]` and is removed in v2.0. This guide maps each legacy piece onto the
+is marked `[Obsolete]` and will be removed before the v2.0 release (the package is at
+`2.0.0-alpha.1`; the types are still present). This guide maps each legacy piece onto the
 current one: `ModuleConfig` ScriptableObjects listed in a `GameBootstrapperConfig` and run
 by `GameBootstrapper`.
 
@@ -86,13 +87,16 @@ this class, the asset and the registration in one step.
   container and could resolve anything at any time. `Initialize` now receives an
   `IServiceLocator` (`Get<T>` / `TryGet<T>`), which cannot register.
 - **Lifecycle is owned by the bootstrapper.** Controllers and services registered with
-  `RegisterController` / `RegisterService` are created and member-injected by the container,
+  `RegisterController` / `RegisterService` are recorded by the `ModuleBuilder` and enrolled in
+  the bootstrapper's `PatternManager` once the container is built, in module order. Only
+  implementations that are an `IController` (or an `IService`) are enrolled; a plain class
+  registered this way is just a container registration. They are created and member-injected by the container,
   then initialized, ticked and disposed by the single `PatternManager` (before the container,
   so their cleanup can still use what it serves); do not `new` them or call `Initialize` yourself.
 - **Config assets register under their concrete type.** Two assets of the same
   `ModuleConfig` class in one bootstrapper is an error (each module is one asset).
-- **State is observable.** `GameBootstrapper.State` reports Initializing / Ready / Degraded /
-  Failed / ShutDown; a module that throws in `Initialize` fails the bootstrap and still
+- **State is observable.** `GameBootstrapper.State` reports NotStarted / Initializing / Ready /
+  Degraded / Failed / ShutDown; a module that throws in `Initialize` fails the bootstrap and still
   receives `Shutdown`.
 - **Systems come from the asset.** ECS systems are listed on the ModuleConfig
   (`SystemEntry`), not added in code; the bootstrapper's `SystemRunner` runs them in phase
@@ -101,5 +105,5 @@ this class, the asset and the registration in one step.
 ## Removal timeline
 
 `IModuleInstaller`, `ModuleRegistry`, `ModuleInfo` and `ModuleBootstrapper` are obsolete
-now and are deleted in v2.0. Their tests (`ModulePropertyTests`) stay until then to keep
+now and are deleted before the v2.0 release. Their tests (`ModulePropertyTests`) stay until then to keep
 the sort correct for projects mid-migration.

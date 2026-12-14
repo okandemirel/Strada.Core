@@ -54,7 +54,11 @@ namespace Strada.Core.Play
             public int playFrames;
             public float worstFrameMs;
             public int sessionCount = -1;
-            /// <summary>Why the process exited as it did: "ok", "no-session", "start-rejected", "no-outcome", or "no-driver"/"no-bootstrap" when play never began.</summary>
+            /// <summary>How many sessions -stradaPlaythroughSessions asked for.</summary>
+            public int requestedSessions;
+            /// <summary>Requested sessions this run did not play because of the per-run limit (exit 32).</summary>
+            public int sessionsBeyondLimit;
+            /// <summary>Why the process exited as it did: "ok", "no-session", "start-rejected", "identity-mismatch", "play-exception", "no-outcome", "session-limit", or "no-driver"/"no-bootstrap"/"aborted" when play never finished.</summary>
             public string exitReason = "";
             public int exitCode = -1;
             public List<SessionRecord> sessions = new List<SessionRecord>();
@@ -187,6 +191,8 @@ namespace Strada.Core.Play
             public bool reachedOutcome;
             public float seconds;
             public string lastPhase = "";
+            /// <summary>Exceptions the driver's Act threw during this session; any fails the run (exit 30).</summary>
+            public int playErrors;
             /// <summary>The index this run ASKED for (the first session is 1).</summary>
             public int requestedIndex;
             /// <summary>
@@ -241,7 +247,7 @@ namespace Strada.Core.Play
         // screenshot is a small PNG.
         const int MaxFrames = MaxSessionsPerRun * MaxFramesPerSession + 8;
         const int FramesBetweenCaptures = 15;
-        const int MaxSessionsPerRun = 12;
+        const int MaxSessionsPerRun = PlaythroughVerdict.MaxSessionsPerRun;
         /// <summary>
         /// Frames reserved for EACH session.
         ///
@@ -311,37 +317,6 @@ namespace Strada.Core.Play
             StartCoroutine(Run());
         }
 
-        static List<int> SessionIndices(string spec, int defaultIndex, int catalogCount)
-        {
-            var result = new List<int>();
-            if (string.IsNullOrEmpty(spec))
-            { result.Add(defaultIndex); return result; }
-            spec = spec.Trim().ToLowerInvariant();
-            if (spec == "all")
-            {
-                if (catalogCount <= 0)
-                { result.Add(defaultIndex); return result; }
-                for (var i = 1; i <= Math.Min(catalogCount, MaxSessionsPerRun); i++)
-                    result.Add(i);
-                return result;
-            }
-            foreach (var part in spec.Split(','))
-            {
-                var range = part.Trim().Split('-');
-                int a, b;
-                if (range.Length == 2 && int.TryParse(range[0], out a) && int.TryParse(range[1], out b))
-                {
-                    for (var i = a; i <= b && result.Count < MaxSessionsPerRun; i++)
-                        result.Add(i);
-                }
-                else if (int.TryParse(part.Trim(), out a) && result.Count < MaxSessionsPerRun)
-                    result.Add(a);
-            }
-            if (result.Count == 0)
-                result.Add(defaultIndex);
-            return result;
-        }
-
         static string Phase(IPlaythroughDriver driver)
         {
             try
@@ -364,7 +339,8 @@ namespace Strada.Core.Play
         // clears it again, so this stays false for one.
         static bool BootstrapFinished()
         {
-            if (GameBootstrapper.Services == null) return false;
+            if (GameBootstrapper.Services == null)
+                return false;
             var bootstrapper = UnityEngine.Object.FindFirstObjectByType<GameBootstrapper>();
             return bootstrapper != null && bootstrapper.IsInitialized;
         }
@@ -373,6 +349,9 @@ namespace Strada.Core.Play
         {
             var started = Time.realtimeSinceStartup;
             var captureDir = Arg("-stradaCaptureDir");
+            // An empty value means no captures; CreateDirectory("") threw and aborted the run (M04-08).
+            if (string.IsNullOrEmpty(captureDir))
+                captureDir = null;
             var maxActions = ArgInt("-stradaPlaythroughMaxActions", 60);
             // DOES THE DOCUMENT REQUIRE A SESSION TO END? An endless or
             // sandbox session that stays interactive is behaving as designed,
@@ -453,7 +432,10 @@ namespace Strada.Core.Play
                     Directory.CreateDirectory(captureDir);
                 Capture(captureDir);
 
-                var indices = SessionIndices(Arg("-stradaPlaythroughSessions"), _record.session, _record.sessionCount);
+                // Past the per-run limit the rest are counted, recorded and fail the run (exit 32);
+                // they used to be dropped without a trace (M04-09).
+                var indices = PlaythroughSessions.Parse(Arg("-stradaPlaythroughSessions"), _record.session, _record.sessionCount, MaxSessionsPerRun, out _record.requestedSessions);
+                _record.sessionsBeyondLimit = _record.requestedSessions - indices.Count;
                 var frame = 0;
                 var wallPlaySeconds = 0f;
                 for (var si = 0; si < indices.Count; si++)
@@ -611,7 +593,12 @@ namespace Strada.Core.Play
                         {
                             try
                             { if (driver.Act()) s.actions++; }
-                            catch (Exception e) { if (_record.errors.Count < 20) _record.errors.Add("[Act] " + e.GetType().Name + ": " + e.Message); }
+                            catch (Exception e)
+                            {
+                                s.playErrors++;
+                                if (_record.errors.Count < 20)
+                                    _record.errors.Add("[Act] " + e.GetType().Name + ": " + e.Message);
+                            }
                         }
                         // THE CAPTURE HAPPENS BEFORE THE YIELD whose delta it
                         // distorts. Capturing after the yield stalled the frame
@@ -656,10 +643,21 @@ namespace Strada.Core.Play
                 // the code took an unplayable build for a played one. Starting
                 // and ending are separate questions; PlaythroughVerdict asks
                 // them in order.
+                // A session the game started on its own was asked for only if the command line
+                // named one; otherwise the default index is a guess, not a request.
+                var sessionNamed = Arg("-stradaPlaythroughSession") != null || Arg("-stradaPlaythroughSessions") != null;
                 var results = new SessionResult[_record.sessions.Count];
                 for (var i = 0; i < results.Length; i++)
-                    results[i] = new SessionResult(_record.sessions[i].index, _record.sessions[i].startAccepted, _record.sessions[i].reachedOutcome);
-                exitCode = PlaythroughVerdict.Decide(results, outcomeRequired, out _record.exitReason);
+                {
+                    var r = _record.sessions[i];
+                    // The game answered (observedIndex is not -1) and did not confirm the session
+                    // asked for: a different one ran, or none within the allowance (M10-19).
+                    var adopted = i == 0 && _record.autoStarted;
+                    var identityMismatch = r.startAccepted && r.observedIndex != -1 && !r.identityVerified
+                        && (!adopted || sessionNamed);
+                    results[i] = new SessionResult(r.index, r.startAccepted, r.reachedOutcome, identityMismatch, r.playErrors);
+                }
+                exitCode = PlaythroughVerdict.Decide(results, outcomeRequired, _record.sessionsBeyondLimit, out _record.exitReason);
             }
             finally
             {
@@ -670,12 +668,13 @@ namespace Strada.Core.Play
                 _record.exitCode = exitCode;
                 _record.elapsedSeconds = Time.realtimeSinceStartup - started;
                 Application.logMessageReceived -= watch;
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(_jsonPath));
-                    File.WriteAllText(_jsonPath, JsonUtility.ToJson(_record, true));
-                }
-                catch (Exception e) { Debug.LogWarning("player play-through record not written: " + e.Message); }
+                // The record is the run's only output: a bare file name goes to the working
+                // directory, and a record that cannot be written turns success into 33 (M04-08).
+                string writeError;
+                var written = PlaythroughRecordFile.TryWrite(_jsonPath, JsonUtility.ToJson(_record, true), out writeError);
+                if (!written)
+                    Debug.LogWarning("player play-through record not written: " + writeError);
+                exitCode = PlaythroughVerdict.AfterRecordWrite(exitCode, written);
                 // QUIT ON EVERY EXIT. `yield break` above — no bootstrap
                 // services, no registered driver — runs this block and then
                 // ends the iterator, so the player never quit and the tool

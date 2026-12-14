@@ -1,6 +1,5 @@
 using NUnit.Framework;
 using Strada.Core.Services;
-using Unity.PerformanceTesting;
 
 namespace Strada.Core.Tests.Tests.Runtime.Performance
 {
@@ -8,7 +7,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
     [Category("Performance")]
     public sealed class TimerServicePerformanceTests
     {
-        [Test, Performance]
+        [Test]
         public void Benchmark_1k_ActiveTimers_Update()
         {
             var timerService = new TimerService();
@@ -18,37 +17,31 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 timerService.After(100f + i * 0.1f, () => { });
             }
 
-            Measure.Method(() =>
+            Bench.Measure("TimerServicePerformanceTests.Benchmark_1k_ActiveTimers_Update", () =>
             {
                 timerService.Update(0.016f);
-            })
-            .WarmupCount(10)
-            .MeasurementCount(50)
-            .Run();
+            }, warmup: 10, samples: 50);
 
             timerService.Dispose();
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_TimerCreation_10k()
         {
             var timerService = new TimerService();
 
-            Measure.Method(() =>
+            Bench.Measure("TimerServicePerformanceTests.Benchmark_TimerCreation_10k", () =>
             {
                 for (var i = 0; i < 10000; i++)
                 {
                     timerService.After(100f, () => { });
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             timerService.Dispose();
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_TimerExpiration_1k()
         {
             var timerService = new TimerService();
@@ -59,13 +52,10 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 timerService.After(0.001f * i, () => count++);
             }
 
-            Measure.Method(() =>
+            Bench.Measure("TimerServicePerformanceTests.Benchmark_TimerExpiration_1k", () =>
             {
                 timerService.Update(2f);
-            })
-            .WarmupCount(1)
-            .MeasurementCount(5)
-            .SetUp(() =>
+            }, warmup: 1, samples: 5, reset: () =>
             {
                 timerService.Dispose();
                 timerService = new TimerService();
@@ -74,8 +64,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 {
                     timerService.After(0.001f * i, () => count++);
                 }
-            })
-            .Run();
+            });
 
             timerService.Dispose();
         }

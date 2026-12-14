@@ -1,7 +1,7 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.Sync;
+using Strada.Core.Tests.Tests.Runtime.Performance;
 
 namespace Strada.Core.Tests.Benchmarks
 {
@@ -47,18 +47,23 @@ namespace Strada.Core.Tests.Benchmarks
             }
             subscribeCallCount = 0;
 
-            // Benchmark dependency changes
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < iterations; i++)
+            // Benchmark dependency changes. Every sample writes values offset by the sample
+            // round, so a repeated sample is still a real change rather than an equal-value
+            // write; the notification count is per sample (reset, untimed).
+            int round = 0;
+            var r = Bench.Measure($"ComputedPropertyBenchmarks.ComputedProperty_FromMany_Dependencies({dependencyCount})", () =>
             {
-                dependencies[i % dependencyCount].Value = i;
-            }
-            sw.Stop();
+                int offset = round * iterations;
+                for (int i = 0; i < iterations; i++)
+                {
+                    dependencies[i % dependencyCount].Value = offset + i;
+                }
+            }, reset: () => { round++; subscribeCallCount = 0; });
 
-            double avgNs = sw.Elapsed.TotalMilliseconds * 1000000 / iterations;
+            double avgNs = r.PerOpNs(iterations);
 
             UnityEngine.Debug.Log($"[ComputedProperty] FromMany with {dependencyCount} dependencies ({iterations} updates):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNs:F0}ns per update");
             UnityEngine.Debug.Log($"  Notifications triggered: {subscribeCallCount}");
 
@@ -95,18 +100,19 @@ namespace Strada.Core.Tests.Benchmarks
             }
 
             // Benchmark value access (should be cached)
-            var sw = Stopwatch.StartNew();
             int sum = 0;
-            for (int i = 0; i < iterations; i++)
+            var r = Bench.Measure("ComputedPropertyBenchmarks.ComputedProperty_ValueAccess_Performance", () =>
             {
-                sum += computed.Value;
-            }
-            sw.Stop();
+                for (int i = 0; i < iterations; i++)
+                {
+                    sum += computed.Value;
+                }
+            }, reset: () => sum = 0);
 
-            double avgNs = sw.Elapsed.TotalMilliseconds * 1000000 / iterations;
+            double avgNs = r.PerOpNs(iterations);
 
             UnityEngine.Debug.Log($"[ComputedProperty] Value Access (cached) ({iterations} reads):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNs:F1}ns per read");
 
             // `sum` was written 10,000 times and never read — a provably dead store, and the
@@ -146,18 +152,22 @@ namespace Strada.Core.Tests.Benchmarks
                 source.Value = i;
             }
 
-            // Benchmark
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < iterations; i++)
+            // Benchmark. Every sample writes values offset by the sample round, so a repeated
+            // sample still propagates real changes down the chain.
+            int round = 0;
+            var r = Bench.Measure("ComputedPropertyBenchmarks.ComputedProperty_ChainedDependencies_Performance", () =>
             {
-                source.Value = i;
-            }
-            sw.Stop();
+                int offset = round * iterations;
+                for (int i = 0; i < iterations; i++)
+                {
+                    source.Value = offset + i;
+                }
+            }, reset: () => round++);
 
-            double avgNs = sw.Elapsed.TotalMilliseconds * 1000000 / iterations;
+            double avgNs = r.PerOpNs(iterations);
 
             UnityEngine.Debug.Log($"[ComputedProperty] Chain ({chainLength} deep, {iterations} updates):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNs:F0}ns per update");
             UnityEngine.Debug.Log($"  Final computed value: {finalValue}");
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Recompiles the package through the synthesised host project and reports only real errors.
 #
-#   usage: compile.sh <project> [log path]
+#   usage: compile.sh <project> [log path] [extra editor args...]
 #
 # Exit code: Unity's own exit code when it is non-zero; otherwise 1 when the editor log
 # holds any C# compiler error or Unity's own "compilation failed" line, 1 when no log was
@@ -21,8 +21,11 @@ if [ -e "$LOG" ]; then
     exit 2
 fi
 
+shift 2 2>/dev/null || shift $#
+# STRADA_COMPILE_METHOD=CiBuild.CompilePlayerTests also compiles the player scripts with
+# their tests (see assemble-bench-project.sh). Extra arguments go to the editor.
 "$UNITY_EDITOR" -batchmode -quit -nographics -silent-crashes \
-  -projectPath "$PROJ" -executeMethod CiBuild.CompileOnly -logFile "$LOG" >/dev/null 2>&1
+  -projectPath "$PROJ" -executeMethod "${STRADA_COMPILE_METHOD:-CiBuild.CompileOnly}" -logFile "$LOG" "$@" >/dev/null 2>&1
 UNITY_EXIT=$?
 echo "unity exit: $UNITY_EXIT"
 

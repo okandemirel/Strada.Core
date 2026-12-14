@@ -94,10 +94,10 @@ Unity 프로젝트의 `Packages/manifest.json`에 다음을 추가하세요:
 
 **검증된 환경.** `package.json`은 최소 버전을 명시하며, 실제로 컴파일하고 테스트한 조합은 아래와 같습니다. 이보다 오래된 패키지 버전은 테스트되지 않았으며 동작을 보장하지 않습니다.
 
-| 역할 | Unity | com.unity.entities | com.unity.burst | com.unity.collections | 위치 |
-|------|-------|--------------------|-----------------|-----------------------|-------|
-| 최소 (package.json) | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | 개발 머신, 전체 테스트 스위트 |
-| CI 호스트 | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
+| 역할 | Unity | com.unity.burst | com.unity.collections | 위치 |
+|------|-------|-----------------|-----------------------|-------|
+| 최소 (package.json) | 6000.3.22f1 | 1.8.24 | 2.5.1 | 개발 머신, 전체 테스트 스위트 |
+| CI 호스트 | 6000.5.7f1 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
 
 ---
 

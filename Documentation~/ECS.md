@@ -237,11 +237,24 @@ query.ForEach((int entity, ref Position pos, ref Velocity vel) =>
 
 ### Filtered Queries
 
+`Query().Filter<...>()` (1 to 3 components) returns a builder that narrows the match with
+`Also<T>()` (the entity must also have `T`) and `None<T>()` (it must not have `T`):
+
 ```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Strada.Core.ECS.Query;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Dead : IComponent { }
+
+var entityManager = new EntityManager();
+
 // Filter by component presence
 var query = entityManager.Query()
-    .Select<Position>()
-    .Without<Dead>(); // Exclude entities with Dead component
+    .Filter<Position>()
+    .None<Dead>(); // Exclude entities with Dead component
 
 query.ForEach((int e, ref Position p) =>
 {
@@ -258,7 +271,12 @@ Systems encapsulate update logic with automatic query iteration.
 ### Basic System
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
 using Strada.Core.ECS.Systems;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Velocity : IComponent { public float X, Y, Z; }
 
 public class MovementSystem : SystemBase
 {
@@ -390,6 +408,8 @@ public class SpawnSystem : SystemBase
 Mark systems for automatic discovery:
 
 ```csharp
+using Strada.Core.ECS.Systems;
+using Strada.Core.ECS.World; // UpdatePhase
 using Strada.Core.Modules;
 
 [StradaSystem(
@@ -600,19 +620,24 @@ bool HasComponent<T>(Entity entity) where T : unmanaged, IComponent
 T GetComponent<T>(Entity entity) where T : unmanaged, IComponent
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent
 
-// Queries
-QueryBuilder Query()
 void Clear()
 void Dispose()
+
+// Queries: extension methods in Strada.Core.ECS.Query (EntityManagerQueryExtensions)
+QueryBuilder Query()
+void ForEach<T1, ...>(QueryDelegate<T1, ...> action)                                // 1 to 8 components
+void ForEach<TState, T1, ...>(ref TState state, QueryDelegateWithState<TState, T1, ...> action)
 ```
 
 ### Entity
 
 ```csharp
-public readonly struct Entity
+public readonly struct Entity : IEquatable<Entity>
 {
-    public int Index { get; }
-    public int Version { get; }
+    public readonly int Index;
+    public readonly int Version;
+    public static readonly Entity Null;
+    public bool IsNull { get; }
 }
 ```
 

@@ -94,10 +94,10 @@ Unityプロジェクトの `Packages/manifest.json` に以下を追加します�
 
 **検証済み環境。** `package.json` は最小バージョンを示し、実際にコンパイル・テストしている組み合わせを以下に列挙します。これより古いパッケージバージョンはテストしておらず、動作を保証しません。
 
-| 役割 | Unity | com.unity.entities | com.unity.burst | com.unity.collections | 場所 |
-|------|-------|--------------------|-----------------|-----------------------|-------|
-| 最小（package.json） | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | 開発マシン、全テストスイート |
-| CIホスト | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`、GitHub Actions（dispatch） |
+| 役割 | Unity | com.unity.burst | com.unity.collections | 場所 |
+|------|-------|-----------------|-----------------------|-------|
+| 最小（package.json） | 6000.3.22f1 | 1.8.24 | 2.5.1 | 開発マシン、全テストスイート |
+| CIホスト | 6000.5.7f1 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`、GitHub Actions（dispatch） |
 
 ---
 

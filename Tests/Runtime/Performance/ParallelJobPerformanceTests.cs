@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.ECS.Core;
 using Strada.Core.ECS.Jobs;
@@ -86,19 +85,20 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var warmup = _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job);
             warmup.Complete();
 
-            var sw = Stopwatch.StartNew();
-            for (int frame = 0; frame < 10; frame++)
+            var r = Bench.Measure("ParallelJobPerformanceTests.Benchmark_ParallelJob_100k_TwoComponents", () =>
             {
-                var handle = _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job);
-                handle.Complete();
-            }
-            sw.Stop();
+                for (int frame = 0; frame < 10; frame++)
+                {
+                    var handle = _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job);
+                    handle.Complete();
+                }
+            });
 
             UnityEngine.Debug.Log($"[STRADA PARALLEL] 10 frames of {Count} entities (2 components):");
-            UnityEngine.Debug.Log($"  Total: {sw.ElapsedMilliseconds}ms");
-            UnityEngine.Debug.Log($"  Per frame: {sw.ElapsedMilliseconds / 10.0:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F3}ms");
+            UnityEngine.Debug.Log($"  Per frame: {r.MedianMs / 10.0:F2}ms");
 
-            Assert.Less(sw.ElapsedMilliseconds, 100, "Parallel job too slow");
+            Assert.Less(r.MedianMs, 100, "Parallel job too slow");
         }
 
         [Test]
@@ -119,19 +119,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var warmup = _entityManager.ScheduleParallel<ComplexJob, Position, Velocity, Health>(job);
             warmup.Complete();
 
-            var sw = Stopwatch.StartNew();
-            for (int frame = 0; frame < 10; frame++)
+            var r = Bench.Measure("ParallelJobPerformanceTests.Benchmark_ParallelJob_100k_ThreeComponents", () =>
             {
-                var handle = _entityManager.ScheduleParallel<ComplexJob, Position, Velocity, Health>(job);
-                handle.Complete();
-            }
-            sw.Stop();
+                for (int frame = 0; frame < 10; frame++)
+                {
+                    var handle = _entityManager.ScheduleParallel<ComplexJob, Position, Velocity, Health>(job);
+                    handle.Complete();
+                }
+            },
+                // ComplexJob stops decrementing at zero, and warm-up plus samples run 100 frames
+                // on 100 HP. Each sample starts at 99, as the single run after the explicit
+                // warm-up job did, so every frame takes the decrement path (untimed).
+                reset: () => _entityManager.ForEach<Health>((int e, ref Health h) => h.Current = 99));
 
             UnityEngine.Debug.Log($"[STRADA PARALLEL] 10 frames of {Count} entities (3 components):");
-            UnityEngine.Debug.Log($"  Total: {sw.ElapsedMilliseconds}ms");
-            UnityEngine.Debug.Log($"  Per frame: {sw.ElapsedMilliseconds / 10.0:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F3}ms");
+            UnityEngine.Debug.Log($"  Per frame: {r.MedianMs / 10.0:F2}ms");
 
-            Assert.Less(sw.ElapsedMilliseconds, 150, "Complex parallel job too slow");
+            Assert.Less(r.MedianMs, 150, "Complex parallel job too slow");
         }
 
         [Test]
@@ -149,7 +154,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             var job = new MoveJob { DeltaTime = 0.016f };
 
-            // Warm up all three legs before any Stopwatch starts. The managed leg used to run
+            // Warm up all three legs before any timed sample starts. The managed leg used to run
             // cold while the job leg was warmed explicitly, so first-call JIT of the closed
             // generic ForEach<Position, Velocity> and of its delegate was charged to the
             // comparison's denominator only — bias entirely in the direction of a bigger speedup.
@@ -162,42 +167,45 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job, Count).Complete();
             _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job).Complete();
 
-            var swManaged = Stopwatch.StartNew();
-            for (int frame = 0; frame < Frames; frame++)
+            var managed = Bench.Measure("ParallelJobPerformanceTests.Benchmark_ParallelVsSequential_100k/Managed", () =>
             {
-                _entityManager.ForEach<Position, Velocity>((int e, ref Position t, ref Velocity v) =>
+                for (int frame = 0; frame < Frames; frame++)
                 {
-                    t.X += v.X * 0.016f;
-                    t.Y += v.Y * 0.016f;
-                    t.Z += v.Z * 0.016f;
-                });
-            }
-            swManaged.Stop();
+                    _entityManager.ForEach<Position, Velocity>((int e, ref Position t, ref Velocity v) =>
+                    {
+                        t.X += v.X * 0.016f;
+                        t.Y += v.Y * 0.016f;
+                        t.Z += v.Z * 0.016f;
+                    });
+                }
+            });
 
             // A batch size equal to the entity count gives IJobParallelFor exactly one batch, so
             // this leg is the same Burst-compiled job on a single worker. Without it the reported
             // ratio folds Burst codegen and the elimination of one managed delegate call per
             // entity into a number labelled "parallel speedup".
-            var swSingleThreaded = Stopwatch.StartNew();
-            for (int frame = 0; frame < Frames; frame++)
+            var singleThreaded = Bench.Measure("ParallelJobPerformanceTests.Benchmark_ParallelVsSequential_100k/SingleThreaded", () =>
             {
-                _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job, Count).Complete();
-            }
-            swSingleThreaded.Stop();
+                for (int frame = 0; frame < Frames; frame++)
+                {
+                    _entityManager.ScheduleParallel<MoveJob, Position, Velocity>(job, Count).Complete();
+                }
+            });
 
-            var swParallel = Stopwatch.StartNew();
-            for (int frame = 0; frame < Frames; frame++)
+            var parallel = Bench.Measure("ParallelJobPerformanceTests.Benchmark_ParallelVsSequential_100k/Parallel", () =>
             {
-                _entityManager.RunParallel<MoveJob, Position, Velocity>(job);
-            }
-            swParallel.Stop();
+                for (int frame = 0; frame < Frames; frame++)
+                {
+                    _entityManager.RunParallel<MoveJob, Position, Velocity>(job);
+                }
+            });
 
-            // TotalMilliseconds, not ElapsedMilliseconds: the latter is a whole-millisecond
-            // integer, so a sub-millisecond parallel run made the denominator 0 and the ratio
+            // Fractional median milliseconds, not a whole-millisecond integer: a truncated
+            // reading made a sub-millisecond parallel run's denominator 0 and the ratio
             // float.PositiveInfinity — which sails past Assert.Greater and gets published.
-            double managedMs = swManaged.Elapsed.TotalMilliseconds;
-            double singleThreadedMs = swSingleThreaded.Elapsed.TotalMilliseconds;
-            double parallelMs = swParallel.Elapsed.TotalMilliseconds;
+            double managedMs = managed.MedianMs;
+            double singleThreadedMs = singleThreaded.MedianMs;
+            double parallelMs = parallel.MedianMs;
 
             Assert.Greater(singleThreadedMs, 0.0, "Single-threaded leg produced no measurable time");
             Assert.Greater(parallelMs, 0.0, "Parallel leg produced no measurable time");
@@ -233,18 +241,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var warmup = _entityManager.ScheduleParallel<DamageJob, Health>(job);
             warmup.Complete();
 
-            var sw = Stopwatch.StartNew();
-            for (int frame = 0; frame < 100; frame++)
+            var r = Bench.Measure("ParallelJobPerformanceTests.Benchmark_SingleComponent_100k", () =>
             {
-                _entityManager.RunParallel<DamageJob, Health>(job);
-            }
-            sw.Stop();
+                for (int frame = 0; frame < 100; frame++)
+                {
+                    _entityManager.RunParallel<DamageJob, Health>(job);
+                }
+            },
+                // DamageJob clamps at zero, so warm-up would drain health and leave every timed
+                // frame on the zero path. Each sample starts at 99, as the single run after the
+                // explicit warm-up job did (untimed).
+                reset: () => _entityManager.ForEach<Health>((int e, ref Health h) => h.Current = 99));
 
             UnityEngine.Debug.Log($"[STRADA PARALLEL] 100 frames of {Count} entities (1 component):");
-            UnityEngine.Debug.Log($"  Total: {sw.ElapsedMilliseconds}ms");
-            UnityEngine.Debug.Log($"  Per frame: {sw.ElapsedMilliseconds / 100.0:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F3}ms");
+            UnityEngine.Debug.Log($"  Per frame: {r.MedianMs / 100.0:F2}ms");
 
-            Assert.Less(sw.ElapsedMilliseconds, 200, "Single component parallel job too slow");
+            Assert.Less(r.MedianMs, 200, "Single component parallel job too slow");
         }
     }
 }

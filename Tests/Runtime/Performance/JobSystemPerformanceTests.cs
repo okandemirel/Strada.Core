@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
@@ -76,7 +75,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             long expected = 0;
             _entityManager.ForEach<JBenchPosition>((int e, ref JBenchPosition p) => expected += e + Frames);
 
-            var sequential = Bench.Measure("100k sequential ForEach x10 frames", () =>
+            var sequential = Bench.Measure("JobSystemPerformanceTests.Benchmark_100k_ParallelVsSequential_TargetSpeedup/Sequential", () =>
             {
                 for (int frame = 0; frame < Frames; frame++)
                 {
@@ -89,7 +88,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 }
             }, checksum: Checksum, expectedChecksum: expected, reset: Reset);
 
-            var parallel = Bench.Measure("100k RunParallel x10 frames", () =>
+            var parallel = Bench.Measure("JobSystemPerformanceTests.Benchmark_100k_ParallelVsSequential_TargetSpeedup/Parallel", () =>
             {
                 for (int frame = 0; frame < Frames; frame++)
                     _entityManager.RunParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(job);
@@ -111,27 +110,31 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         {
             ComponentPlayback.EnsureHandler<JBenchPosition>();
 
-            var sw = Stopwatch.StartNew();
-            for (int iter = 0; iter < 10; iter++)
+            var r = Bench.Measure("JobSystemPerformanceTests.Benchmark_EntityCommandBuffer_10k_Commands", () =>
             {
-                var ecb = new EntityCommandBuffer(Allocator.TempJob, 64 * 1024);
-
-                for (int i = 0; i < 10_000; i++)
+                for (int iter = 0; iter < 10; iter++)
                 {
-                    int entityIdx = ecb.CreateEntity();
-                    ecb.AddComponent(entityIdx, new JBenchPosition { X = i, Y = i, Z = i });
+                    var ecb = new EntityCommandBuffer(Allocator.TempJob, 64 * 1024);
+
+                    for (int i = 0; i < 10_000; i++)
+                    {
+                        int entityIdx = ecb.CreateEntity();
+                        ecb.AddComponent(entityIdx, new JBenchPosition { X = i, Y = i, Z = i });
+                    }
+
+                    ecb.Playback(_entityManager);
+                    ecb.Dispose();
                 }
+            },
+                // Every sample plays back into a new, empty manager, as the single run did on the
+                // one SetUp made: Clear() would keep the storage the previous sample grew (untimed).
+                reset: () => { _entityManager.Dispose(); _entityManager = new EntityManager(); });
 
-                ecb.Playback(_entityManager);
-                ecb.Dispose();
-            }
-            sw.Stop();
-
-            double msPerIteration = sw.ElapsedMilliseconds / 10.0;
-            double nsPerCommand = sw.ElapsedTicks * 1_000_000_000.0 / Stopwatch.Frequency / 10 / 20_000;
+            double msPerIteration = r.MedianMs / 10.0;
+            double nsPerCommand = r.MedianNs / 10 / 20_000;
 
             UnityEngine.Debug.Log($"[ECB] 10k create+add commands x 10 iterations:");
-            UnityEngine.Debug.Log($"  Total: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Per iteration: {msPerIteration:F2}ms");
             UnityEngine.Debug.Log($"  Per command: {nsPerCommand:F0}ns");
 
@@ -143,19 +146,26 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         [Test]
         public void Benchmark_EntityCommandBuffer_Recording_Performance()
         {
-            var ecb = new EntityCommandBuffer(Allocator.TempJob, 256 * 1024);
+            // A fresh buffer per sample (untimed), so every sample pays the buffer growth the
+            // single run used to pay.
+            var ecb = default(EntityCommandBuffer);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < 100_000; i++)
+            var r = Bench.Measure("JobSystemPerformanceTests.Benchmark_EntityCommandBuffer_Recording_Performance", () =>
             {
-                ecb.CreateEntity();
-            }
-            sw.Stop();
+                for (int i = 0; i < 100_000; i++)
+                {
+                    ecb.CreateEntity();
+                }
+            }, reset: () =>
+            {
+                if (ecb.IsCreated) ecb.Dispose();
+                ecb = new EntityCommandBuffer(Allocator.TempJob, 256 * 1024);
+            });
 
-            double nsPerCreate = sw.ElapsedTicks * 1_000_000_000.0 / Stopwatch.Frequency / 100_000;
+            double nsPerCreate = r.PerOpNs(100_000);
 
             UnityEngine.Debug.Log($"[ECB Recording] 100k CreateEntity commands:");
-            UnityEngine.Debug.Log($"  Total: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Per command: {nsPerCreate:F0}ns");
 
             Assert.Less(nsPerCreate, 500, "ECB recording should be under 500ns/command");
@@ -179,19 +189,20 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob).Complete();
 
-            var sw = Stopwatch.StartNew();
-            for (int frame = 0; frame < 10; frame++)
+            var r = Bench.Measure("JobSystemPerformanceTests.Benchmark_JobChaining_100k", () =>
             {
-                var h1 = _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob);
-                var h2 = _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob, dependency: h1);
-                var h3 = _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob, dependency: h2);
-                h3.Complete();
-            }
-            sw.Stop();
+                for (int frame = 0; frame < 10; frame++)
+                {
+                    var h1 = _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob);
+                    var h2 = _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob, dependency: h1);
+                    var h3 = _entityManager.ScheduleParallel<JBenchMoveJob, JBenchPosition, JBenchVelocity>(moveJob, dependency: h2);
+                    h3.Complete();
+                }
+            });
 
-            double msPerFrame = sw.ElapsedMilliseconds / 10.0;
+            double msPerFrame = r.MedianMs / 10.0;
             UnityEngine.Debug.Log($"[JOB CHAINING] 3 chained jobs x 10 frames ({EntityCount} entities):");
-            UnityEngine.Debug.Log($"  Total: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Per frame: {msPerFrame:F2}ms");
 
             Assert.Less(msPerFrame, 20, "3 chained jobs should complete in under 20ms per frame");

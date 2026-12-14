@@ -29,6 +29,7 @@
     <!-- Package sources under test. Each must compile without UnityEngine. -->
     <Compile Include="../../Runtime/Play/PlaythroughVerdict.cs" Link="Runtime/Play/PlaythroughVerdict.cs" />
     <Compile Include="../../Runtime/Play/PlaythroughIdentity.cs" Link="Runtime/Play/PlaythroughIdentity.cs" />
+    <Compile Include="../../Runtime/Play/PlaythroughRun.cs" Link="Runtime/Play/PlaythroughRun.cs" />
     <Compile Include="../../Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" Link="Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" />
     <!-- The layout table the templates take their folders from, its selection model, and
          the pure migration of older config assets to the current numbering. -->

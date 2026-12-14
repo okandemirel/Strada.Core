@@ -3,10 +3,10 @@
     "rootNamespace": "Strada.Core.Tests.Benchmarks",
     "references": [
         "Strada.Core",
+        "Strada.Core.Tests",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner",
         "Unity.Collections",
-        "Unity.Mathematics",
         "Unity.Burst",
         "Unity.PerformanceTesting"
     ],

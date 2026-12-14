@@ -94,10 +94,10 @@ Strada 将企业级依赖注入与高性能 ECS 相结合，封装在简洁的�
 
 **已验证环境。** `package.json` 给出最低版本；实际编译并测试过的组合列于下表。更旧的包版本未经测试，不保证可用。
 
-| 角色 | Unity | com.unity.entities | com.unity.burst | com.unity.collections | 位置 |
-|------|-------|--------------------|-----------------|-----------------------|-------|
-| 最低（package.json） | 6000.3.22f1 | 1.3.8 | 1.8.24 | 2.5.1 | 开发机，完整测试套件 |
-| CI 主机 | 6000.5.7f1 | 1.3.8 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`，GitHub Actions（dispatch） |
+| 角色 | Unity | com.unity.burst | com.unity.collections | 位置 |
+|------|-------|-----------------|-----------------------|-------|
+| 最低（package.json） | 6000.3.22f1 | 1.8.24 | 2.5.1 | 开发机，完整测试套件 |
+| CI 主机 | 6000.5.7f1 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`，GitHub Actions（dispatch） |
 
 ---
 

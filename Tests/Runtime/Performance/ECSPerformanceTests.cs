@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
@@ -69,37 +68,25 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         }
 
         /// <summary>
-        /// Runs <paramref name="body"/> repeatedly and returns the median elapsed milliseconds,
-        /// discarding the first few passes.
+        /// Untimed reset for the repeatable measurements: collecting immediately before each
+        /// timed pass keeps a collection triggered by an earlier benchmark from landing inside
+        /// this one's window. The <see cref="DiscardedSamples"/> warm-up passes absorb first-call
+        /// JIT of the closed generic and its delegate plus cold caches.
         /// </summary>
-        /// <remarks>
-        /// The discarded passes absorb first-call JIT of the closed generic and its delegate plus
-        /// cold caches; collecting immediately before each timed pass keeps a collection triggered
-        /// by an earlier benchmark from landing inside this one's window. Only measurements whose
-        /// body is idempotent can use this — creation and destruction benchmarks consume the
-        /// state they measure and warm up explicitly instead.
-        /// </remarks>
-        private static double MedianMs(Action body, int samples = SampleCount, int discard = DiscardedSamples)
+        private static void CollectGarbage()
         {
-            var timings = new double[samples];
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
 
-            for (int i = 0; i < samples + discard; i++)
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-
-                var sw = Stopwatch.StartNew();
-                body();
-                sw.Stop();
-
-                if (i >= discard)
-                    timings[i - discard] = sw.Elapsed.TotalMilliseconds;
-            }
-
-            Array.Sort(timings);
-            return samples % 2 == 1
-                ? timings[samples / 2]
-                : (timings[samples / 2 - 1] + timings[samples / 2]) * 0.5;
+        /// <summary>
+        /// Untimed reset for creation benchmarks, which consume the state they measure: every
+        /// sample starts from a fresh, empty manager, as the single measured pass used to.
+        /// </summary>
+        private void FreshEntityManager()
+        {
+            _entityManager.Dispose();
+            _entityManager = new EntityManager();
         }
 
         [Test]
@@ -107,24 +94,32 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         {
             const int Count = 100_000;
 
-            for (int i = 0; i < WarmupIterations; i++)
+            // The manager the base measured on had run this warm-up, so every sample's fresh
+            // manager runs it too (untimed): its storages exist and its freed slot is recycled.
+            void Warm()
             {
-                var e = _entityManager.CreateEntity();
-                _entityManager.DestroyEntity(e);
+                for (int i = 0; i < WarmupIterations; i++)
+                {
+                    var e = _entityManager.CreateEntity();
+                    _entityManager.DestroyEntity(e);
+                }
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
-            {
-                _entityManager.CreateEntity();
-            }
-            sw.Stop();
+            Warm();
 
-            double usPerOp = (sw.Elapsed.TotalMilliseconds * 1000) / Count;
+            var r = Bench.Measure("ECSPerformanceTests.Benchmark_EntityCreation_Simple_100k", () =>
+            {
+                for (int i = 0; i < Count; i++)
+                {
+                    _entityManager.CreateEntity();
+                }
+            }, reset: () => { FreshEntityManager(); Warm(); });
+
+            double usPerOp = r.PerOpNs(Count) / 1000;
             double nsPerOp = usPerOp * 1000;
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Entity Creation ({Count:N0} entities) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-entity: {nsPerOp:F1}ns ({usPerOp:F3}μs)");
 
             Assert.AreEqual(Count, _entityManager.EntityCount);
@@ -138,25 +133,33 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             // Without this the first-call JIT of the closed generic AddComponent<Position> and
             // its storage lookup land inside the timed window.
-            for (int i = 0; i < WarmupIterations; i++)
+            // The manager the base measured on had run this warm-up, so every sample's fresh
+            // manager runs it too (untimed): its storages exist and its freed slot is recycled.
+            void Warm()
             {
-                var w = _entityManager.CreateEntity();
-                _entityManager.AddComponent(w, new Position { X = i });
-                _entityManager.DestroyEntity(w);
+                for (int i = 0; i < WarmupIterations; i++)
+                {
+                    var w = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(w, new Position { X = i });
+                    _entityManager.DestroyEntity(w);
+                }
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
-            {
-                var entity = _entityManager.CreateEntity();
-                _entityManager.AddComponent(entity, new Position { X = i, Y = i, Z = i });
-            }
-            sw.Stop();
+            Warm();
 
-            double usPerOp = (sw.Elapsed.TotalMilliseconds * 1000) / Count;
+            var r = Bench.Measure("ECSPerformanceTests.Benchmark_EntityCreation_WithComponent_100k", () =>
+            {
+                for (int i = 0; i < Count; i++)
+                {
+                    var entity = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(entity, new Position { X = i, Y = i, Z = i });
+                }
+            }, reset: () => { FreshEntityManager(); Warm(); });
+
+            double usPerOp = r.PerOpNs(Count) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Entity + 1 Component ({Count:N0} entities) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-entity: {usPerOp:F3}μs");
 
             Assert.Less(usPerOp, 2.0, "Entity + component should be under 2μs");
@@ -167,29 +170,37 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         {
             const int Count = 100_000;
 
-            for (int i = 0; i < WarmupIterations; i++)
+            // The manager the base measured on had run this warm-up, so every sample's fresh
+            // manager runs it too (untimed): its storages exist and its freed slot is recycled.
+            void Warm()
             {
-                var w = _entityManager.CreateEntity();
-                _entityManager.AddComponent(w, new Position { X = i });
-                _entityManager.AddComponent(w, new Velocity { X = 1 });
-                _entityManager.AddComponent(w, new Health { Current = 100, Max = 100 });
-                _entityManager.DestroyEntity(w);
+                for (int i = 0; i < WarmupIterations; i++)
+                {
+                    var w = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(w, new Position { X = i });
+                    _entityManager.AddComponent(w, new Velocity { X = 1 });
+                    _entityManager.AddComponent(w, new Health { Current = 100, Max = 100 });
+                    _entityManager.DestroyEntity(w);
+                }
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
-            {
-                var entity = _entityManager.CreateEntity();
-                _entityManager.AddComponent(entity, new Position { X = i, Y = i, Z = i });
-                _entityManager.AddComponent(entity, new Velocity { X = 1, Y = 0, Z = 0 });
-                _entityManager.AddComponent(entity, new Health { Current = 100, Max = 100 });
-            }
-            sw.Stop();
+            Warm();
 
-            double usPerOp = (sw.Elapsed.TotalMilliseconds * 1000) / Count;
+            var r = Bench.Measure("ECSPerformanceTests.Benchmark_EntityCreation_With3Components_100k", () =>
+            {
+                for (int i = 0; i < Count; i++)
+                {
+                    var entity = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(entity, new Position { X = i, Y = i, Z = i });
+                    _entityManager.AddComponent(entity, new Velocity { X = 1, Y = 0, Z = 0 });
+                    _entityManager.AddComponent(entity, new Health { Current = 100, Max = 100 });
+                }
+            }, reset: () => { FreshEntityManager(); Warm(); });
+
+            double usPerOp = r.PerOpNs(Count) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Entity + 3 Components ({Count:N0} entities) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-entity: {usPerOp:F3}μs");
 
             Assert.Less(usPerOp, 5.0, "Entity + 3 components should be under 5μs");
@@ -212,7 +223,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             int iterCount = 0;
             float sum = 0;
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_Query_SingleComponent_100k", () =>
             {
                 iterCount = 0;
                 sum = 0;
@@ -221,7 +232,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     iterCount++;
                     sum += p.X + p.Y + p.Z;
                 });
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double usPerEntity = (ms * 1000) / Count;
             double nsPerEntity = usPerEntity * 1000;
@@ -254,7 +265,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             int iterCount = 0;
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_Query_TwoComponents_100k", () =>
             {
                 iterCount = 0;
                 _entityManager.ForEach<Position, Velocity>((int idx, ref Position p, ref Velocity v) =>
@@ -264,7 +275,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     p.Y += v.Y;
                     p.Z += v.Z;
                 });
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double usPerEntity = (ms * 1000) / Count;
             double nsPerEntity = usPerEntity * 1000;
@@ -292,7 +303,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             int iterCount = 0;
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_Query_ThreeComponents_100k", () =>
             {
                 iterCount = 0;
                 _entityManager.ForEach<Position, Velocity, Health>((int idx, ref Position p, ref Velocity v, ref Health h) =>
@@ -301,7 +312,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     p.X += v.X;
                     h.Current -= 1;
                 });
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double usPerEntity = (ms * 1000) / Count;
             double nsPerEntity = usPerEntity * 1000;
@@ -334,7 +345,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 p.Z += v.Z;
             });
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_SimulationLoop_10Frames_100k", () =>
             {
                 for (int frame = 0; frame < FrameCount; frame++)
                 {
@@ -345,7 +356,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                         p.Z += v.Z;
                     });
                 }
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double msPerFrame = ms / FrameCount;
             double usPerEntity = (ms * 1000) / (FrameCount * EntityCount);
@@ -366,33 +377,45 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var entities = new Entity[Count];
 
             // Warm up destruction on a throwaway batch, so the JIT of DestroyEntity and the
-            // storage walk it performs are paid before the Stopwatch starts.
-            for (int i = 0; i < WarmupIterations; i++)
+            // storage walk it performs are paid before the timed window.
+            // The manager the base measured on had run this warm-up, so every sample's fresh
+            // manager runs it too (untimed): its storages exist and its freed slot is recycled.
+            void Warm()
             {
-                var w = _entityManager.CreateEntity();
-                _entityManager.AddComponent(w, new Position());
-                _entityManager.AddComponent(w, new Velocity());
-                _entityManager.DestroyEntity(w);
+                for (int i = 0; i < WarmupIterations; i++)
+                {
+                    var w = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(w, new Position());
+                    _entityManager.AddComponent(w, new Velocity());
+                    _entityManager.DestroyEntity(w);
+                }
             }
 
-            for (int i = 0; i < Count; i++)
-            {
-                entities[i] = _entityManager.CreateEntity();
-                _entityManager.AddComponent(entities[i], new Position());
-                _entityManager.AddComponent(entities[i], new Velocity());
-            }
+            Warm();
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
+            // Every sample destroys a freshly populated manager; the population is untimed.
+            var r = Bench.Measure("ECSPerformanceTests.Benchmark_EntityDestruction_100k", () =>
             {
-                _entityManager.DestroyEntity(entities[i]);
-            }
-            sw.Stop();
+                for (int i = 0; i < Count; i++)
+                {
+                    _entityManager.DestroyEntity(entities[i]);
+                }
+            }, reset: () =>
+            {
+                FreshEntityManager();
+                Warm();
+                for (int i = 0; i < Count; i++)
+                {
+                    entities[i] = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(entities[i], new Position());
+                    _entityManager.AddComponent(entities[i], new Velocity());
+                }
+            });
 
-            double usPerOp = (sw.Elapsed.TotalMilliseconds * 1000) / Count;
+            double usPerOp = r.PerOpNs(Count) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Entity Destruction ({Count:N0} entities) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-entity: {usPerOp:F3}μs");
 
             Assert.AreEqual(0, _entityManager.EntityCount);
@@ -406,26 +429,31 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Entity Recycling ({Count:N0} entities, 3 cycles) ===");
 
+            // Three consecutive cycles on the fresh manager SetUp made, as before the move to
+            // Bench: cycle 1 pays the first allocation, cycles 2 and 3 recycle the freed slots.
+            // Each leg of each cycle is one cold sample, so those timings stay separate.
             for (int cycle = 0; cycle < 3; cycle++)
             {
                 var entities = new Entity[Count];
 
-                var createSw = Stopwatch.StartNew();
-                for (int i = 0; i < Count; i++)
+                var create = Bench.Measure($"ECSPerformanceTests.Benchmark_EntityRecycling_3Cycles_100k/Cycle{cycle + 1}/Create", () =>
                 {
-                    entities[i] = _entityManager.CreateEntity();
-                    _entityManager.AddComponent(entities[i], new Position());
-                }
-                createSw.Stop();
+                    for (int i = 0; i < Count; i++)
+                    {
+                        entities[i] = _entityManager.CreateEntity();
+                        _entityManager.AddComponent(entities[i], new Position());
+                    }
+                }, warmup: 0, samples: 1);
 
-                var destroySw = Stopwatch.StartNew();
-                for (int i = 0; i < Count; i++)
+                var destroy = Bench.Measure($"ECSPerformanceTests.Benchmark_EntityRecycling_3Cycles_100k/Cycle{cycle + 1}/Destroy", () =>
                 {
-                    _entityManager.DestroyEntity(entities[i]);
-                }
-                destroySw.Stop();
+                    for (int i = 0; i < Count; i++)
+                    {
+                        _entityManager.DestroyEntity(entities[i]);
+                    }
+                }, warmup: 0, samples: 1);
 
-                UnityEngine.Debug.Log($"  Cycle {cycle + 1}: Create {createSw.ElapsedMilliseconds}ms, Destroy {destroySw.ElapsedMilliseconds}ms");
+                UnityEngine.Debug.Log($"  Cycle {cycle + 1}: Create {create.MedianMs:F3}ms, Destroy {destroy.MedianMs:F3}ms");
             }
 
             Assert.AreEqual(0, _entityManager.EntityCount);
@@ -437,42 +465,58 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             const int Count = 100_000;
 
             var entities = new Entity[Count];
-            for (int i = 0; i < Count; i++)
+
+            // The state the base measured from: a fresh manager holding Count entities with no
+            // Position, after the warm-up below. Rebuilt untimed before every sample, so every
+            // add sample pays the Position storage's growth, as the single measured pass did.
+            void Prepare()
             {
-                entities[i] = _entityManager.CreateEntity();
+                FreshEntityManager();
+                for (int i = 0; i < Count; i++)
+                {
+                    entities[i] = _entityManager.CreateEntity();
+                }
+
+                // Both timed windows below start cold otherwise: the first AddComponent<Position>
+                // and the first RemoveComponent<Position> each pay generic JIT and a storage
+                // lookup inside the measurement.
+                for (int i = 0; i < WarmupIterations; i++)
+                {
+                    var w = _entityManager.CreateEntity();
+                    _entityManager.AddComponent(w, new Position { X = i });
+                    _entityManager.RemoveComponent<Position>(w);
+                    _entityManager.DestroyEntity(w);
+                }
             }
 
-            // Both timed windows below start cold otherwise: the first AddComponent<Position>
-            // and the first RemoveComponent<Position> each pay generic JIT and a storage
-            // lookup inside the measurement.
-            for (int i = 0; i < WarmupIterations; i++)
+            var add = Bench.Measure("ECSPerformanceTests.Benchmark_ComponentAddRemove_100k/Add", () =>
             {
-                var w = _entityManager.CreateEntity();
-                _entityManager.AddComponent(w, new Position { X = i });
-                _entityManager.RemoveComponent<Position>(w);
-                _entityManager.DestroyEntity(w);
-            }
+                for (int i = 0; i < Count; i++)
+                {
+                    _entityManager.AddComponent(entities[i], new Position { X = i });
+                }
+            }, reset: Prepare);
 
-            var addSw = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
+            // The base removed right after the measured add, so each remove sample starts from
+            // that state: prepared, then every entity given a Position (untimed).
+            var remove = Bench.Measure("ECSPerformanceTests.Benchmark_ComponentAddRemove_100k/Remove", () =>
             {
-                _entityManager.AddComponent(entities[i], new Position { X = i });
-            }
-            addSw.Stop();
-
-            var removeSw = Stopwatch.StartNew();
-            for (int i = 0; i < Count; i++)
+                for (int i = 0; i < Count; i++)
+                {
+                    _entityManager.RemoveComponent<Position>(entities[i]);
+                }
+            }, reset: () =>
             {
-                _entityManager.RemoveComponent<Position>(entities[i]);
-            }
-            removeSw.Stop();
+                Prepare();
+                for (int i = 0; i < Count; i++) _entityManager.AddComponent(entities[i], new Position { X = i });
+            });
 
-            double addUs = (addSw.Elapsed.TotalMilliseconds * 1000) / Count;
-            double removeUs = (removeSw.Elapsed.TotalMilliseconds * 1000) / Count;
+            double addUs = add.PerOpNs(Count) / 1000;
+            double removeUs = remove.PerOpNs(Count) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Component Add/Remove ({Count:N0} operations) ===");
-            UnityEngine.Debug.Log($"  Add: {addSw.ElapsedMilliseconds}ms ({addUs:F3}μs/op)");
-            UnityEngine.Debug.Log($"  Remove: {removeSw.ElapsedMilliseconds}ms ({removeUs:F3}μs/op)");
+            UnityEngine.Debug.Log($"  Add: {add.MedianMs:F3}ms ({addUs:F3}μs/op)");
+            UnityEngine.Debug.Log($"  Remove: {remove.MedianMs:F3}ms ({removeUs:F3}μs/op)");
 
             Assert.Less(addUs, 1.0, "Component add should be under 1μs");
             Assert.Less(removeUs, 1.0, "Component remove should be under 1μs");
@@ -493,7 +537,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             int hasCount = 0;
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_HasComponent_100k", () =>
             {
                 hasCount = 0;
                 for (int i = 0; i < Count; i++)
@@ -501,7 +545,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     if (_entityManager.HasComponent<Position>(entities[i]))
                         hasCount++;
                 }
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double nsPerOp = ms * 1000 * 1000 / Count;
 
@@ -527,7 +571,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             float sum = 0;
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_GetComponent_100k", () =>
             {
                 sum = 0;
                 for (int i = 0; i < Count; i++)
@@ -535,7 +579,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     var pos = _entityManager.GetComponent<Position>(entities[i]);
                     sum += pos.X;
                 }
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double nsPerOp = ms * 1000 * 1000 / Count;
 
@@ -561,13 +605,13 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 _entityManager.AddComponent(entities[i], new Position { X = 0 });
             }
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_SetComponent_100k", () =>
             {
                 for (int i = 0; i < Count; i++)
                 {
                     _entityManager.SetComponent(entities[i], new Position { X = i, Y = i, Z = i });
                 }
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double nsPerOp = ms * 1000 * 1000 / Count;
 
@@ -643,7 +687,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             int posVelCount = 0;
             int posHealthCount = 0;
 
-            double ms = MedianMs(() =>
+            double ms = Bench.Measure("ECSPerformanceTests.Benchmark_MixedEntityTypes_100k", () =>
             {
                 posVelCount = 0;
                 posHealthCount = 0;
@@ -659,7 +703,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     posHealthCount++;
                     h.Current -= 1;
                 });
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             UnityEngine.Debug.Log($"=== STRADA ECS: Mixed Entity Types ({Count:N0} entities) ===");
             UnityEngine.Debug.Log($"  Position+Velocity matches: {posVelCount:N0}");
@@ -697,7 +741,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             }
             _entityManager.ForEach<Position, Velocity>((int idx, ref Position p, ref Velocity v) => p.X += v.X);
 
-            double manualMs = MedianMs(() =>
+            double manualMs = Bench.Measure("ECSPerformanceTests.Benchmark_Comparison_ManualVsECS/Manual", () =>
             {
                 for (int f = 0; f < Frames; f++)
                 {
@@ -708,9 +752,9 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                         manualPositions[i].Z += manualVelocities[i].Z;
                     }
                 }
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
-            double ecsMs = MedianMs(() =>
+            double ecsMs = Bench.Measure("ECSPerformanceTests.Benchmark_Comparison_ManualVsECS/ECS", () =>
             {
                 for (int f = 0; f < Frames; f++)
                 {
@@ -721,7 +765,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                         p.Z += v.Z;
                     });
                 }
-            });
+            }, warmup: DiscardedSamples, samples: SampleCount, reset: CollectGarbage).MedianMs;
 
             double overhead = ecsMs / manualMs;
 

@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.Sync;
 using Strada.Core.Communication;
@@ -50,26 +49,27 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             bool injected = true;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_InjectionProcessor_10k_Injections", () =>
             {
-                var service = new BenchmarkService();
-                InjectionProcessor.Inject(service, _container);
-                injected &= service.DependenciesInjected;
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var service = new BenchmarkService();
+                    InjectionProcessor.Inject(service, _container);
+                    injected &= service.DependenciesInjected;
+                }
+            });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000;
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] InjectionProcessor ({Iterations} injections):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}μs per injection");
 
             Assert.IsTrue(injected, "Every injection must fill all three [Inject] fields");
             // Raised from 100ms: BenchmarkService now carries three [Inject] fields, so each
             // iteration pays three container resolves plus three reflective field writes rather
             // than iterating three empty lists.
-            Assert.Less(sw.ElapsedMilliseconds, 300, "Injection too slow (Target: <300ms for 10k x 3 fields)");
+            Assert.Less(r.MedianMs, 300, "Injection too slow (Target: <300ms for 10k x 3 fields)");
         }
 
         [Test]
@@ -86,21 +86,22 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 property.Value = i;
 
             notifyCount = 0;
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_ReactiveProperty_100k_Updates", () =>
             {
-                property.Value = i;
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    property.Value = i;
+                }
+            }, reset: () => notifyCount = 0);
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.PerOpNs(Iterations);
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] ReactiveProperty Updates ({Iterations} updates):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Notifications: {notifyCount}");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per update");
 
-            Assert.Less(sw.ElapsedMilliseconds, 50, "ReactiveProperty updates too slow");
+            Assert.Less(r.MedianMs, 50, "ReactiveProperty updates too slow");
         }
 
         [Test]
@@ -118,20 +119,21 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 property.Subscribe(_ => counts[idx]++);
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_ReactiveProperty_MultipleSubscribers", () =>
             {
-                property.Value = i;
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    property.Value = i;
+                }
+            });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000;
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] ReactiveProperty with {Subscribers} subscribers ({Iterations} updates):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}μs per update (dispatching to {Subscribers} subscribers)");
 
-            Assert.Less(sw.ElapsedMilliseconds, 100, "ReactiveProperty multi-subscriber too slow");
+            Assert.Less(r.MedianMs, 100, "ReactiveProperty multi-subscriber too slow");
         }
 
         [Test]
@@ -147,22 +149,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             for (int i = 0; i < Warmup; i++)
                 scopedContainer.Resolve<LocalService>();
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_ContainerScope_10k_Resolutions", () =>
             {
-                var svc = scopedContainer.Resolve<LocalService>();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var svc = scopedContainer.Resolve<LocalService>();
+                }
+            });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.PerOpNs(Iterations);
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] Container Resolution ({Iterations} resolutions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per resolution");
 
             scopedContainer.Dispose();
 
-            Assert.Less(sw.ElapsedMilliseconds, 10, "Container resolution too slow");
+            Assert.Less(r.MedianMs, 10, "Container resolution too slow");
         }
 
         [Test]
@@ -181,23 +184,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 current = current.CreateScope();
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_ContainerScope_NestedScopes", () =>
             {
-                var svc = current.Resolve<LocalService>();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var svc = current.Resolve<LocalService>();
+                }
+            });
 
-            double avgNanoseconds = sw.Elapsed.TotalMilliseconds * 1000000 / Iterations;
+            double avgNanoseconds = r.PerOpNs(Iterations);
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] Nested Scope ({Depth} levels, {Iterations} resolutions):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per resolution");
 
             ((IDisposable)current).Dispose();
             rootContainer.Dispose();
 
-            Assert.Less(sw.ElapsedMilliseconds, 20, "Nested scope resolution too slow");
+            Assert.Less(r.MedianMs, 20, "Nested scope resolution too slow");
         }
 
         [Test]
@@ -206,25 +210,26 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             const int Iterations = 1000;
             bool injected = true;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_Controller_Lifecycle", () =>
             {
-                var controller = new BenchmarkController();
-                InjectionProcessor.Inject(controller, _container);
-                injected &= controller.DependenciesInjected;
-                controller.Initialize();
-                controller.Dispose();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var controller = new BenchmarkController();
+                    InjectionProcessor.Inject(controller, _container);
+                    injected &= controller.DependenciesInjected;
+                    controller.Initialize();
+                    controller.Dispose();
+                }
+            });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000;
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] Controller Full Lifecycle ({Iterations} cycles):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}μs per cycle (create+inject+init+dispose)");
 
             Assert.IsTrue(injected, "The inject step of the lifecycle must actually inject something");
-            Assert.Less(sw.ElapsedMilliseconds, 500, "Controller lifecycle too slow");
+            Assert.Less(r.MedianMs, 500, "Controller lifecycle too slow");
         }
 
         [Test]
@@ -233,22 +238,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             const int Properties = 100;
             const int Iterations = 1000;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_Model_PropertyCreation", () =>
             {
-                var model = new MultiPropertyModel(Properties);
-                model.Initialize();
-                model.Dispose();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var model = new MultiPropertyModel(Properties);
+                    model.Initialize();
+                    model.Dispose();
+                }
+            });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000;
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] Model with {Properties} Properties ({Iterations} cycles):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}μs per cycle");
 
-            Assert.Less(sw.ElapsedMilliseconds, 1000, "Model property creation too slow");
+            Assert.Less(r.MedianMs, 1000, "Model property creation too slow");
         }
 
         [Test]
@@ -257,46 +263,62 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             const int Items = 10000;
             const int Warmup = 100;
 
-            var collection = new ReactiveCollection<int>();
+            ReactiveCollection<int> collection = null;
             int addCount = 0;
             int removeCount = 0;
 
-            collection.OnAdd(_ => addCount++);
-            collection.OnRemove(_ => removeCount++);
-
-            for (int i = 0; i < Warmup; i++)
+            // The state the base measured add from: a new collection with both subscribers,
+            // warmed and cleared. Rebuilt untimed before every sample, so every add sample pays
+            // the backing list's growth, as the single measured pass did.
+            void Prepare()
             {
-                collection.Add(i);
-                collection.Remove(i);
-            }
-            collection.Clear();
-            addCount = 0;
-            removeCount = 0;
+                collection?.Dispose();
+                collection = new ReactiveCollection<int>();
+                collection.OnAdd(_ => addCount++);
+                collection.OnRemove(_ => removeCount++);
 
-            var swAdd = Stopwatch.StartNew();
-            for (int i = 0; i < Items; i++)
+                for (int i = 0; i < Warmup; i++)
+                {
+                    collection.Add(i);
+                    collection.Remove(i);
+                }
+                collection.Clear();
+                addCount = 0;
+                removeCount = 0;
+            }
+
+            var add = Bench.Measure("MVCSPerformanceTests.Benchmark_ReactiveCollection_Operations/Add", () =>
             {
-                collection.Add(i);
-            }
-            swAdd.Stop();
+                for (int i = 0; i < Items; i++)
+                {
+                    collection.Add(i);
+                }
+            }, reset: Prepare);
 
-            var swRemove = Stopwatch.StartNew();
-            for (int i = Items - 1; i >= 0; i--)
+            // The base removed right after the measured add: prepared, then filled (untimed).
+            var remove = Bench.Measure("MVCSPerformanceTests.Benchmark_ReactiveCollection_Operations/Remove", () =>
             {
-                collection.Remove(i);
-            }
-            swRemove.Stop();
+                for (int i = Items - 1; i >= 0; i--)
+                {
+                    collection.Remove(i);
+                }
+            }, reset: () =>
+            {
+                Prepare();
+                for (int i = 0; i < Items; i++) collection.Add(i);
+                addCount = Items;
+            });
 
-            double avgAddNs = swAdd.Elapsed.TotalMilliseconds * 1000000 / Items;
-            double avgRemoveNs = swRemove.Elapsed.TotalMilliseconds * 1000000 / Items;
+            double avgAddNs = add.PerOpNs(Items);
+            double avgRemoveNs = remove.PerOpNs(Items);
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] ReactiveCollection ({Items} items):");
-            UnityEngine.Debug.Log($"  Add: {swAdd.ElapsedMilliseconds}ms total, {avgAddNs:F0}ns avg");
-            UnityEngine.Debug.Log($"  Remove: {swRemove.ElapsedMilliseconds}ms total, {avgRemoveNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Add: {add.MedianMs:F3}ms total, {avgAddNs:F0}ns avg");
+            UnityEngine.Debug.Log($"  Remove: {remove.MedianMs:F3}ms total, {avgRemoveNs:F0}ns avg");
             UnityEngine.Debug.Log($"  Add notifications: {addCount}, Remove notifications: {removeCount}");
 
-            Assert.Less(swAdd.ElapsedMilliseconds, 50, "Collection add too slow");
-            Assert.Less(swRemove.ElapsedMilliseconds, 100, "Collection remove too slow");
+            Assert.Less(add.MedianMs, 50, "Collection add too slow");
+            Assert.Less(remove.MedianMs, 100, "Collection remove too slow");
         }
 
         [Test]
@@ -306,25 +328,26 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var builder = new ContainerBuilder();
             bool wired = true;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("MVCSPerformanceTests.Benchmark_ModuleInstaller_Lifecycle", () =>
             {
-                var installer = new BenchmarkModuleInstaller();
-                installer.Install(builder);
-                installer.Initialize(_container);
-                wired &= installer.Bus != null && installer.DependencyA != null && installer.DependencyB != null;
-                installer.Shutdown();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    var installer = new BenchmarkModuleInstaller();
+                    installer.Install(builder);
+                    installer.Initialize(_container);
+                    wired &= installer.Bus != null && installer.DependencyA != null && installer.DependencyB != null;
+                    installer.Shutdown();
+                }
+            }, reset: () => builder = new ContainerBuilder());
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double avgMicroseconds = r.PerOpNs(Iterations) / 1000;
 
             UnityEngine.Debug.Log($"[MVCS BENCHMARK] Module Full Lifecycle ({Iterations} cycles):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}μs per full lifecycle");
 
             Assert.IsTrue(wired, "Initialize must resolve the services Install registered");
-            Assert.Less(sw.ElapsedMilliseconds, 200, "Module lifecycle too slow");
+            Assert.Less(r.MedianMs, 200, "Module lifecycle too slow");
         }
 
         private class LocalService { }

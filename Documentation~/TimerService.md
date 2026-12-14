@@ -18,10 +18,12 @@ Strada's TimerService provides managed timers with pooling, pause/resume support
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Bootstrap;
 using Strada.Core.Services;
 
-// Get service from DI container
-var timerService = container.Resolve<TimerService>();
+// The bootstrapper's TimerService (or inject TimerService into a controller or service)
+var timerService = GameBootstrapper.Services.Get<TimerService>();
 
 // One-shot timer (fires once after delay)
 timerService.After(2.0f, () => Debug.Log("2 seconds passed!"));
@@ -42,39 +44,41 @@ timerService.Every(1.0f, () => Debug.Log("Tick!"));
 Execute callback once after a delay:
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Services;
+
+var timerService = new TimerService();   // in a game: the bootstrapper's instance
+
 // Simple delayed action
-timerService.After(3.0f, () =>
-{
-    SpawnEnemy();
-});
+timerService.After(3.0f, () => Debug.Log("spawn enemy"));
 
 // Store handle for later control
-TimerHandle handle = timerService.After(5.0f, OnTimerComplete);
+TimerHandle handle = timerService.After(5.0f, () => Debug.Log("complete"));
+
+// Infinite repeating (repeatCount = -1, the default)
+timerService.Every(0.5f, () => Debug.Log("score"));
+
+// Limited repeats: fires 5 times, then stops
+timerService.Every(1.0f, () => Debug.Log("wave"), repeatCount: 5);
 ```
 
 ### Repeating Timer (Every)
 
-Execute callback repeatedly at fixed intervals:
-
-```csharp
-// Infinite repeating (repeatCount = -1)
-timerService.Every(0.5f, () =>
-{
-    UpdateScore();
-});
-
-// Limited repeats
-timerService.Every(1.0f, () =>
-{
-    SpawnWave();
-}, repeatCount: 5); // Fires 5 times then stops
-```
+`Every(interval, callback, repeatCount = -1)` fires after `interval`, then every `interval`,
+`repeatCount` times (forever when -1); see the sample above.
 
 ### Custom Schedule
 
 Full control over timing behavior:
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Services;
+
+var timerService = new TimerService();
+Action OnTick = () => Debug.Log("tick");
+Action OnComplete = () => Debug.Log("done");
+
 // Schedule(delay, interval, repeatCount, callback)
 
 // Fire after 2s, then every 0.5s, 10 times total
@@ -107,10 +111,12 @@ bool running = handle.IsActive;
 
 ### Handle as Struct
 
-`TimerHandle` is a lightweight struct (12 bytes) containing:
-- Reference to TimerService
-- Timer ID for validation
-- Index for O(1) lookup
+`TimerHandle` is a small readonly struct holding:
+- a reference to its TimerService
+- the timer's ID, so a handle to a finished timer whose slot was reused stays inert
+- the slot index, for O(1) lookup
+
+A `default(TimerHandle)` is not valid; calling `Cancel`/`Pause`/`Resume` on it does nothing.
 
 ```csharp
 // Safe to store, copy, pass around
@@ -136,28 +142,27 @@ void CancelRespawn()
 Stop a timer before it completes:
 
 ```csharp
-TimerHandle handle = timerService.After(10.0f, OnTimeout);
+// doc-sample: compiles
+using Strada.Core.Services;
 
-// Cancel via handle
-handle.Cancel();
+var timerService = new TimerService();
+TimerHandle handle = timerService.After(10.0f, () => Debug.Log("timeout"));
 
-// Or cancel via service
-timerService.Cancel(handle);
+handle.Cancel();     // the handle forwards to TimerService.Cancel(id, index)
+bool stillActive = handle.IsActive;   // false
+
+TimerHandle ticking = timerService.Every(1.0f, () => Debug.Log("tick"));
+ticking.Pause();     // stops counting down
+ticking.Resume();    // continues from where it paused
+
+timerService.CancelAll();
+timerService.Dispose();
 ```
 
 ### Pause and Resume
 
-Temporarily stop timer progression:
-
-```csharp
-TimerHandle handle = timerService.Every(1.0f, OnTick);
-
-// Pause - timer stops counting down
-handle.Pause();
-
-// Resume - timer continues from where it paused
-handle.Resume();
-```
+`handle.Pause()` stops the timer counting down; `handle.Resume()` continues from where it
+paused (see the sample above).
 
 ### Check Status
 
@@ -277,22 +282,9 @@ void OnDestroy()
 
 ## Performance
 
-### Benchmarks
-
-| Operation | Time |
-|-----------|------|
-| Create Timer | ~50ns |
-| Cancel Timer | ~20ns |
-| Update (per timer) | ~15ns |
-| Pause/Resume | ~10ns |
-
-### Memory
-
-| Metric | Value |
-|--------|-------|
-| TimerHandle size | 12 bytes |
-| TimerEntry size | ~64 bytes |
-| Pool overhead | Minimal (reuses entries) |
+No timing figures are published for TimerService: none has been measured with the benchmark
+harness. What is tested is allocation: scheduling a timer and ticking live timers allocate
+nothing after warm-up (`TimerService_UpdateWithLiveTimers_DoesNotAllocate`, `NoAlloc` category).
 
 ### Pooling
 
@@ -415,7 +407,11 @@ public sealed class TimerService : IService, IDisposable
     // Create custom scheduled timer
     TimerHandle Schedule(float delay, float interval, int repeatCount, Action callback);
 
-    // Update all timers (call every frame)
+    // IService; does nothing
+    void Initialize();
+
+    // Advance all timers. Only for a TimerService you created: on the bootstrapper's
+    // instance this is ignored with a warning, because the bootstrapper ticks it.
     void Update(float deltaTime);
 
     // Cancel specific timer
