@@ -170,6 +170,66 @@ namespace Strada.Core.ECS.Systems
             EntityManager.ForEach(action);
         }
 
+        // State-carrying forms: pass what the callback needs (deltaTime, say) as ref state and
+        // keep the lambda free of captures, and the call allocates nothing. A lambda that
+        // captures a parameter, a local or this allocates a closure and a delegate per call.
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1>(ref TState state, QueryDelegateWithState<TState, T1> action)
+            where T1 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2>(ref TState state, QueryDelegateWithState<TState, T1, T2> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2, T3>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2, T3, T4>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2, T3, T4, T5>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2, T3, T4, T5, T6>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5, T6> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2, T3, T4, T5, T6, T7>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5, T6, T7> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent where T7 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        protected void ForEach<TState, T1, T2, T3, T4, T5, T6, T7, T8>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5, T6, T7, T8> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent where T7 : unmanaged, IComponent where T8 : unmanaged, IComponent
+        {
+            EntityManager.ForEach(ref state, action);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         protected Entity CreateEntity() => EntityManager.CreateEntity();
 

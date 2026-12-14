@@ -320,7 +320,7 @@ namespace Strada.Core.Sync
         /// change counts as a change, which is the desired semantic for view synchronisation.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static unsafe bool BitwiseEquals(T a, T b)
+        internal static unsafe bool BitwiseEquals(T a, T b)
         {
             return UnsafeUtility.MemCmp(&a, &b, UnsafeUtility.SizeOf<T>()) == 0;
         }

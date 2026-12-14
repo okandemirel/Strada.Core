@@ -10,6 +10,7 @@ namespace Strada.Core.DotnetTests.Templates
 {
     /// <summary>
     /// DOC-01: the messaging examples in README.md and Documentation~/Messaging.md compile
+    /// (and, since Faz 2, the allocation-free query samples in Documentation~/ECS.md)
     /// against the real Strada.Core.dll. They used to name a MessageBus, RegisterCommandHandler
     /// and pooled ICommand objects that do not exist. Each sample is a fenced csharp block
     /// that starts with a marker comment; top-level type declarations are hoisted and the
@@ -30,7 +31,7 @@ namespace Strada.Core.DotnetTests.Templates
 
         static IEnumerable<TestCaseData> Samples()
         {
-            foreach (var relative in new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md" })
+            foreach (var relative in new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md", "Documentation~/ECS.md" })
             {
                 var text = File.ReadAllText(Path.Combine(RepoRoot(), relative));
                 int n = 0;
@@ -48,7 +49,7 @@ namespace Strada.Core.DotnetTests.Templates
         public void EveryDocumentHasAtLeastOneMarkedSample()
         {
             var files = Samples().Select(c => (string)c.Arguments[0]).Distinct().ToList();
-            Assert.That(files, Is.SupersetOf(new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md" }));
+            Assert.That(files, Is.SupersetOf(new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md", "Documentation~/ECS.md" }));
         }
 
         [TestCaseSource(nameof(Samples))]

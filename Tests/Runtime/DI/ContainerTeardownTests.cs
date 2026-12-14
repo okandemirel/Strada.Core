@@ -376,5 +376,235 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
 
             Assert.That(instance.Disposed, Is.EqualTo(1), "an IAsyncDisposable-only instance must not be skipped by the synchronous path");
         }
+
+        // --- M01-12 (Faz 2): scope bookkeeping without WeakReference or an all-registrations array
+
+        public sealed class OrderedScoped : IDisposable
+        {
+            public static List<string> Order;
+            public string Name = "?";
+            public void Dispose() => Order?.Add(Name);
+        }
+
+        public sealed class OrderedSingleton : IDisposable
+        {
+            public void Dispose() => OrderedScoped.Order?.Add("singleton");
+        }
+
+        [Test]
+        public void RootDispose_ReleasesOutstandingScopes_OldestFirst_BeforeSingletons_AndSkipsDisposedOnes()
+        {
+            var order = new List<string>();
+            OrderedScoped.Order = order;
+            try
+            {
+                var builder = new ContainerBuilder();
+                builder.Register<OrderedScoped>(Lifetime.Scoped);
+                builder.Register<OrderedSingleton>(Lifetime.Singleton);
+                builder.Register<Tracked>(Lifetime.Scoped);
+                var container = builder.Build();
+                container.Resolve<OrderedSingleton>();
+
+                var first = container.CreateScope();
+                first.Resolve<OrderedScoped>().Name = "first";
+                var gone = container.CreateScope();
+                gone.Resolve<OrderedScoped>().Name = "gone";
+                var goneTracked = gone.Resolve<Tracked>();
+                var second = container.CreateScope();
+                second.Resolve<OrderedScoped>().Name = "second";
+                var child = second.CreateScope();
+                child.Resolve<OrderedScoped>().Name = "child";
+                var untouched = container.CreateScope();   // never resolved anything
+
+                gone.Dispose();
+                Assert.That(order, Is.EqualTo(new[] { "gone" }));
+                order.Clear();
+
+                container.Dispose();
+
+                Assert.That(order, Is.EqualTo(new[] { "first", "second", "child", "singleton" }));
+                Assert.That(goneTracked.Disposed, Is.EqualTo(1), "a scope disposed earlier is not disposed again");
+                Assert.Throws<ObjectDisposedException>(() => first.Resolve<OrderedScoped>());
+                Assert.Throws<ObjectDisposedException>(() => untouched.Resolve<Tracked>());
+            }
+            finally
+            {
+                OrderedScoped.Order = null;
+            }
+        }
+
+        [Test]
+        public void ManyScopes_CreatedAndDisposedInAnyOrder_EachOwnsOneInstancePerScopedService()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Tracked>(Lifetime.Scoped);
+            builder.Register<Dependency>(Lifetime.Singleton);
+            using var container = builder.Build();
+            var scopes = new IContainerScope[64];
+            var instances = new Tracked[scopes.Length];
+            for (int i = 0; i < scopes.Length; i++)
+            {
+                scopes[i] = container.CreateScope();
+                instances[i] = scopes[i].Resolve<Tracked>();
+                Assert.That(scopes[i].Resolve<Tracked>(), Is.SameAs(instances[i]));
+                if (i > 0) Assert.That(instances[i], Is.Not.SameAs(instances[i - 1]));
+            }
+            // Dispose from the middle, the ends, then the rest.
+            int[] order = { 31, 0, 63, 32, 1, 62 };
+            foreach (var i in order) scopes[i].Dispose();
+            for (int i = 0; i < scopes.Length; i++) scopes[i].Dispose();
+
+            for (int i = 0; i < scopes.Length; i++)
+                Assert.That(instances[i].Disposed, Is.EqualTo(1), $"scope {i}");
+        }
+
+        public sealed class Heavy : IDisposable
+        {
+            public readonly byte[] Payload = new byte[64 * 1024];
+            public void Dispose() { }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void CreateForgottenScopes(IContainer container, List<WeakReference> scopes, List<WeakReference> graphs, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var scope = container.CreateScope();
+                graphs.Add(new WeakReference(scope.Resolve<Heavy>()));
+                scopes.Add(new WeakReference(scope));
+            }
+        }
+
+        private static int Alive(List<WeakReference> refs)
+        {
+            int n = 0;
+            foreach (var r in refs) if (r.IsAlive) n++;
+            return n;
+        }
+
+        [Test]
+        public void ForgottenScopes_AreNotKeptAliveByTheContainer()
+        {
+            // Codex Faz 2 review #1: a scope the caller never disposes must stay collectable
+            // while the root lives, as it was with weak tracking — the root must not pin its
+            // instances (64 KiB each here). A conservative stack scan may keep a stray one.
+            var builder = new ContainerBuilder();
+            builder.Register<Heavy>(Lifetime.Scoped);
+            using var container = builder.Build();
+            var scopes = new List<WeakReference>();
+            var graphs = new List<WeakReference>();
+            CreateForgottenScopes(container, scopes, graphs, 64);
+
+            for (int i = 0; i < 3; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+
+            Assert.That(Alive(scopes), Is.LessThanOrEqualTo(4), "forgotten scopes kept alive by the root");
+            Assert.That(Alive(graphs), Is.LessThanOrEqualTo(4), "forgotten scopes' instances kept alive by the root");
+
+            // The root keeps working, and later scopes are tracked and torn down as before.
+            var live = container.CreateScope();
+            var heavy = live.Resolve<Heavy>();
+            CreateForgottenScopes(container, scopes, graphs, 64);
+            Assert.That(live.Resolve<Heavy>(), Is.SameAs(heavy));
+            container.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => live.Resolve<Heavy>());
+        }
+
+        // --- Codex Faz 2 round 2, B1: a late Dispose must not release a slot it no longer owns
+
+        private sealed class ScopeOwner
+        {
+            public static readonly List<IContainerScope> Resurrected = new List<IContainerScope>();
+            public IContainerScope Scope;
+            ~ScopeOwner() { lock (Resurrected) Resurrected.Add(Scope); }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void AbandonScopeToAFinalizer(IContainer container)
+        {
+            new ScopeOwner { Scope = container.CreateScope() };
+        }
+
+        private static int SlotOf(IContainerScope scope) =>
+            (int)typeof(ContainerScope).GetField("TrackingSlot", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(scope);
+
+        /// <summary>
+        /// A scope that only a finalizable object reaches: its weak tracking reference is cleared
+        /// by the collection, so the container reclaims its slot, and the finalizer then hands the
+        /// scope back. Returns it, or null when a conservative stack scan kept the owner alive.
+        /// </summary>
+        private static IContainerScope ResurrectedScope(IContainer container)
+        {
+            lock (ScopeOwner.Resurrected) ScopeOwner.Resurrected.Clear();
+            AbandonScopeToAFinalizer(container);
+            for (int i = 0; i < 3; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+            lock (ScopeOwner.Resurrected)
+                return ScopeOwner.Resurrected.Count == 1 ? ScopeOwner.Resurrected[0] : null;
+        }
+
+        [Test]
+        public void LateDispose_OfAScopeWhoseSlotWasReused_DoesNotUntrackTheNewOwner()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Tracked>(Lifetime.Scoped);
+            var container = builder.Build();
+            var keep = new List<IContainerScope>();
+            var late = ResurrectedScope(container);
+            if (late == null) Assert.Ignore("a conservative stack scan kept the finalizable owner alive");
+            int lateSlot = SlotOf(late);
+
+            // Fill every free slot, so the next CreateScope reclaims the collected one; keep
+            // creating until a scope lands on it.
+            IContainerScope replacement = null;
+            for (int i = 0; i < 64 && replacement == null; i++)
+            {
+                var s = container.CreateScope();
+                if (SlotOf(s) == lateSlot) replacement = s; else keep.Add(s);
+            }
+            Assert.IsNotNull(replacement, "the collected scope's slot was never reused");
+            var replacementService = replacement.Resolve<Tracked>();
+
+            late.Dispose();     // arrives after its slot was reclaimed and reused
+
+            container.Dispose();
+            Assert.That(replacementService.Disposed, Is.EqualTo(1), "root teardown must still reach the slot's new owner");
+            GC.KeepAlive(keep);
+        }
+
+        [Test]
+        public void LateDispose_OfAScopeWhoseSlotWasReclaimed_ButNotYetReused_LeavesTheFreeListIntact()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Tracked>(Lifetime.Scoped);
+            var container = builder.Build();
+            var late = ResurrectedScope(container);
+            if (late == null) Assert.Ignore("a conservative stack scan kept the finalizable owner alive");
+            int lateSlot = SlotOf(late);
+
+            // Create until the slot arrays grow: the sweep that runs first has reclaimed the
+            // collected slot onto the free list, behind the new slots, so it is not reused yet.
+            var scopes = new List<IContainerScope>();
+            for (int i = 0; i < 64; i++)
+            {
+                var s = container.CreateScope();
+                scopes.Add(s);
+                if (SlotOf(s) > lateSlot + 1 && SlotOf(s) >= 8) break;
+            }
+            Assert.IsFalse(scopes.Exists(x => SlotOf(x) == lateSlot), "precondition: the slot is reclaimed, not reused");
+
+            late.Dispose();
+
+            var services = new List<Tracked>();
+            for (int i = 0; i < 64; i++)
+            {
+                var s = container.CreateScope();
+                scopes.Add(s);
+                services.Add(s.Resolve<Tracked>());
+            }
+            var slots = new HashSet<int>();
+            foreach (var s in scopes) Assert.IsTrue(slots.Add(SlotOf(s)), "two live scopes share a tracking slot");
+
+            container.Dispose();
+            Assert.That(services.TrueForAll(t => t.Disposed == 1), "every tracked scope is torn down exactly once");
+        }
     }
 }

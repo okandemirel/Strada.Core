@@ -1,11 +1,20 @@
+using System;
 using NUnit.Framework;
 using Strada.Core.Communication;
 using Strada.Core.DI;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
+using Strada.Core.ECS.Jobs;
+using Strada.Core.ECS.Query;
 using Strada.Core.ECS.Reactive;
+using Strada.Core.ECS.Systems;
+using Strada.Core.Pooling;
+using Strada.Core.Services;
 using Strada.Core.Sync;
 using Strada.Core.Tests.Tests.Runtime.Performance;
+using Unity.Collections;
+using UnityEngine;
+using UnityEngine.Profiling;
 using UnityEngine.TestTools.Constraints;
 using UnityConstraints = UnityEngine.TestTools.Constraints;
 
@@ -19,6 +28,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
     /// allocation; each body is primed first so one-time growth is not counted.
     /// </summary>
     [TestFixture]
+    [Category("NoAlloc")]
     public class AllocationRegressionTests
     {
         struct Position : IComponent { public float X; }
@@ -142,6 +152,593 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
             BenchmarkSink.Prime(Body);
 
             Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+        }
+
+        // ---------------------------------------------------------------------------------
+        // Faz 2 (M09-05): the hot paths Benchmarks.md promises at 0 bytes, each gated here.
+        // ---------------------------------------------------------------------------------
+
+        struct Velocity : IComponent { public float X; }
+        enum Stance { Idle, Moving }
+        struct Health : IComponent { public float Current; public int Ticks; public Stance Stance; }
+        struct A1 : IComponent { public int V; }
+        struct A2 : IComponent { public int V; }
+        struct A3 : IComponent { public int V; }
+        struct A4 : IComponent { public int V; }
+        struct A5 : IComponent { public int V; }
+        struct A6 : IComponent { public int V; }
+        struct A7 : IComponent { public int V; }
+        struct A8 : IComponent { public int V; }
+        struct A9 : IComponent { public int V; }
+
+        /// <summary>
+        /// Number of GC allocations <paramref name="body"/> makes, read from the same
+        /// "GC.Alloc" recorder <c>Is.Not.AllocatingGCMemory()</c> uses. A count, not bytes:
+        /// for a path that must allocate its own object (a scope) this bounds HOW MANY
+        /// allocations it makes, which is what an O(registrations) array or a WeakReference
+        /// would add to.
+        /// </summary>
+        static int CountGcAllocations(Action body)
+        {
+            var recorder = Recorder.Get("GC.Alloc");
+            recorder.enabled = false;
+            recorder.FilterToCurrentThread();
+            recorder.enabled = true;
+            try { body(); }
+            finally
+            {
+                recorder.enabled = false;
+                recorder.CollectFromAllThreads();
+            }
+            return recorder.sampleBlockCount;
+        }
+
+        // --- 2.1 bindings ----------------------------------------------------------------
+
+        [Test]
+        public void ComponentBinding_Sync_ValueTypeProperty_DoesNotAllocate()
+        {
+            // M03-11: Equals(_lastValue, newValue) bound to object.Equals(object, object) and
+            // boxed both values on every Sync, changed or not.
+            using var em = new EntityManager();
+            var e = em.CreateEntity();
+            em.AddComponent(e, new Health { Current = 1, Ticks = 1 });
+            var asFloat = new ComponentBinding<Health, float>(em, e, c => c.Current, v => BenchmarkSink.Consume((long)v));
+            var asInt = new ComponentBinding<Health, int>(em, e, c => c.Ticks, v => BenchmarkSink.Consume(v));
+            var asEnum = new ComponentBinding<Health, Stance>(em, e, c => c.Stance, v => BenchmarkSink.Consume((long)v));
+            int n = 0;
+            void Unchanged() { asFloat.Sync(); asInt.Sync(); asEnum.Sync(); }
+            void Changed() { n++; em.SetComponent(e, new Health { Current = n, Ticks = n, Stance = (Stance)(n & 1) }); asFloat.Sync(); asInt.Sync(); asEnum.Sync(); }
+            BenchmarkSink.Prime(Unchanged);
+            BenchmarkSink.Prime(Changed);
+
+            Assert.That(Unchanged, UnityConstraints.Is.Not.AllocatingGCMemory(), "unchanged value");
+            Assert.That(Changed, UnityConstraints.Is.Not.AllocatingGCMemory(), "changed value");
+            Assert.IsTrue(asFloat.IsDirty && asInt.IsDirty && asEnum.IsDirty, "the changed body must actually observe a change");
+        }
+
+        struct Pair { public int X, Y; }
+        struct Paired : IComponent { public Pair Value; }
+        sealed class PairComparer : System.Collections.Generic.IEqualityComparer<Pair>
+        {
+            public bool Equals(Pair a, Pair b) => a.X == b.X && a.Y == b.Y;
+            public int GetHashCode(Pair p) => p.X * 31 + p.Y;
+        }
+
+        [Test]
+        public void ComponentBinding_PlainStructProperty_WithTypedComparer_DoesNotAllocate()
+        {
+            // Codex Faz 2 review #4: a struct property without IEquatable boxes inside the
+            // default comparer (pinned below); the comparer overload is the zero-GC path.
+            using var em = new EntityManager();
+            var e = em.CreateEntity();
+            em.AddComponent(e, new Paired { Value = new Pair { X = 1, Y = 2 } });
+            int changes = 0;
+            var typed = new ComponentBinding<Paired, Pair>(em, e, c => c.Value, null, _ => changes++, new PairComparer());
+            var byDefault = new ComponentBinding<Paired, Pair>(em, e, c => c.Value, _ => { });
+            int n = 0;
+            void Unchanged() => typed.Sync();
+            void Changed() { n++; em.SetComponent(e, new Paired { Value = new Pair { X = n, Y = 2 } }); typed.Sync(); }
+            void DefaultPath() => byDefault.Sync();
+            BenchmarkSink.Prime(Unchanged);
+            BenchmarkSink.Prime(Changed);
+            BenchmarkSink.Prime(DefaultPath);
+
+            Assert.That(Unchanged, UnityConstraints.Is.Not.AllocatingGCMemory(), "unchanged value");
+            int before = changes;
+            Assert.That(Changed, UnityConstraints.Is.Not.AllocatingGCMemory(), "changed value");
+            Assert.AreEqual(before + 1, changes, "the change must be observed");
+            Assert.That(DefaultPath, UnityConstraints.Is.AllocatingGCMemory(),
+                "documented residual: the default comparer boxes a struct without IEquatable");
+        }
+
+        [Test]
+        public void AutoSyncBinding_Sync_DoesNotAllocate()
+        {
+            // M03-11: _lastValue.Equals(current) on a struct without IEquatable is
+            // ValueType.Equals(object): it boxes the argument (and reflects over the fields).
+            using var em = new EntityManager();
+            var e = em.CreateEntity();
+            em.AddComponent(e, new Health { Current = 1, Ticks = 1 });
+            var binding = new AutoSyncBinding<Health>(em, e, h => BenchmarkSink.Consume(h.Ticks));
+            int n = 0;
+            void Unchanged() => binding.Sync();
+            void Changed() { n++; em.SetComponent(e, new Health { Current = n, Ticks = n }); binding.Sync(); }
+            BenchmarkSink.Prime(Unchanged);
+            BenchmarkSink.Prime(Changed);
+
+            Assert.That(Unchanged, UnityConstraints.Is.Not.AllocatingGCMemory(), "unchanged value");
+            Assert.That(Changed, UnityConstraints.Is.Not.AllocatingGCMemory(), "changed value");
+            Assert.IsTrue(binding.IsDirty, "the changed body must actually observe a change");
+        }
+
+        // --- 2.2 view registry -----------------------------------------------------------
+
+        sealed class PlainView : EntityView { protected override void OnBind() { } }
+
+        [Test]
+        public void ViewRegistry_MembershipChangeThenSync_DoesNotAllocate()
+        {
+            // M03-12: any Register/Unregister made the next AllViews read copy the whole set
+            // into a new List — with one spawn per frame, per-frame garbage from the sync loop.
+            using var em = new EntityManager();
+            var registry = new ViewRegistry(em, null);
+            var objects = new GameObject[8];
+            try
+            {
+                var views = new PlainView[objects.Length];
+                var entities = new Entity[objects.Length];
+                for (int i = 0; i < objects.Length; i++)
+                {
+                    objects[i] = new GameObject("AllocView" + i);
+                    views[i] = objects[i].AddComponent<PlainView>();
+                    entities[i] = em.CreateEntity();
+                    registry.Register(views[i], entities[i]); // binds once, here
+                }
+                // A bound view re-registers without binding again (Bind allocates: M03-40).
+                void Body()
+                {
+                    registry.Unregister(views[3]);
+                    registry.Register(views[3], entities[3]);
+                    registry.ForceSyncAll();
+                    registry.SyncAll();
+                }
+                BenchmarkSink.Prime(Body);
+
+                Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+                Assert.AreEqual(objects.Length, registry.AllViews.Count);
+            }
+            finally
+            {
+                registry.Dispose();
+                foreach (var go in objects) if (go != null) UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        /// <summary>A view whose binding runs a callback on every Sync.</summary>
+        sealed class HookView : EntityView
+        {
+            public Action OnSync;
+            protected override void OnBind() => AddBinding(new Hook(this));
+            sealed class Hook : IComponentBinding
+            {
+                readonly HookView _view;
+                public Hook(HookView view) => _view = view;
+                public void Sync() => _view.OnSync?.Invoke();
+                public void Push() { }
+                public bool IsDirty => true;
+                public System.Type ComponentType => typeof(Position);
+                public BindingSyncState SyncState => BindingSyncState.Synced;
+                public string LastError => null;
+                public void Dispose() { }
+            }
+        }
+
+        [Test]
+        public void ViewRegistry_MembershipChangeInsideHandler_ThenNestedSync_DoesNotAllocate()
+        {
+            // Codex Faz 2 review #3: a handler that changes membership and runs a nested pass
+            // made each pass allocate a fresh snapshot.
+            using var em = new EntityManager();
+            var registry = new ViewRegistry(em, null);
+            var objects = new GameObject[3];
+            try
+            {
+                var views = new HookView[objects.Length];
+                var entities = new Entity[objects.Length];
+                for (int i = 0; i < objects.Length; i++)
+                {
+                    objects[i] = new GameObject("HookAlloc" + i);
+                    views[i] = objects[i].AddComponent<HookView>();
+                    entities[i] = em.CreateEntity();
+                    registry.Register(views[i], entities[i]);
+                }
+                bool inner = false;
+                int outerCalls = 0, innerCalls = 0, outerOthers = 0, innerOthers = 0;
+                views[0].OnSync = () =>
+                {
+                    if (inner) { innerCalls++; return; }
+                    outerCalls++;
+                    inner = true;
+                    registry.Unregister(views[2]);
+                    registry.Register(views[2], entities[2]);
+                    registry.SyncAll();
+                    inner = false;
+                };
+                views[1].OnSync = () => { if (inner) innerOthers++; else outerOthers++; };
+                views[2].OnSync = views[1].OnSync;
+                void Body() => registry.SyncAll();
+                BenchmarkSink.Prime(Body);
+                int o0 = outerCalls, i0 = innerCalls, oo0 = outerOthers, io0 = innerOthers;
+
+                Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+
+                // The measured call ran one outer pass over all three views and, from inside
+                // it, one complete nested pass.
+                Assert.AreEqual(1, outerCalls - o0, "outer pass, view 0");
+                Assert.AreEqual(1, innerCalls - i0, "nested pass, view 0");
+                Assert.AreEqual(2, outerOthers - oo0, "outer pass, views 1 and 2");
+                Assert.AreEqual(2, innerOthers - io0, "nested pass, views 1 and 2");
+            }
+            finally
+            {
+                registry.Dispose();
+                foreach (var go in objects) if (go != null) UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Test]
+        public void ViewRegistry_MembershipChangeInsideHandler_ThenCopyViewsTo_DoesNotAllocate()
+        {
+            // Codex Faz 2 review #3, the "read" half: a handler that changes membership and
+            // reads the views through the caller-owned buffer API. (AllViews itself hands out
+            // a list that never changes afterwards, so reading it after a change allocates.)
+            using var em = new EntityManager();
+            var registry = new ViewRegistry(em, null);
+            var objects = new GameObject[4];
+            var buffer = new System.Collections.Generic.List<EntityView>(8);
+            try
+            {
+                var views = new HookView[objects.Length];
+                var entities = new Entity[objects.Length];
+                for (int i = 0; i < objects.Length; i++)
+                {
+                    objects[i] = new GameObject("HookCopy" + i);
+                    views[i] = objects[i].AddComponent<HookView>();
+                    entities[i] = em.CreateEntity();
+                    registry.Register(views[i], entities[i]);   // binds each view once, here
+                }
+                registry.Unregister(views[3]);
+                // Each pass swaps views[2] and views[3] (both pre-bound), then copies.
+                int current = 2;
+                views[0].OnSync = () =>
+                {
+                    registry.Unregister(views[current]);
+                    current = 5 - current;
+                    registry.Register(views[current], entities[current]);
+                    registry.CopyViewsTo(buffer);
+                };
+                void Body() => registry.SyncAll();
+                BenchmarkSink.Prime(Body, 101);
+                int before = current;
+
+                Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+
+                Assert.AreNotEqual(before, current, "the measured pass ran the handler");
+                Assert.AreEqual(3, buffer.Count);
+                Assert.IsTrue(buffer.Contains(views[0]) && buffer.Contains(views[1]) && buffer.Contains(views[current]),
+                    "the copy holds the views registered after the measured swap");
+                Assert.IsFalse(buffer.Contains(views[5 - current]), "the copy must not hold the view just removed");
+            }
+            finally
+            {
+                registry.Dispose();
+                foreach (var go in objects) if (go != null) UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        // --- 2.3 queries -----------------------------------------------------------------
+
+        struct AddOne : IJobComponent<Position> { public void Execute(int entity, ref Position p) => p.X += 1; }
+
+        sealed class NonCapturingSystem : SystemBase
+        {
+            protected override void OnUpdate(float deltaTime)
+            {
+                ForEach((int e, ref Position p) => p.X += 1);
+                ForEach((int e, ref Position p, ref Velocity v) => p.X += v.X);
+            }
+        }
+
+        static void AddAll(EntityManager em, Entity e)
+        {
+            em.AddComponent(e, new A1()); em.AddComponent(e, new A2()); em.AddComponent(e, new A3());
+            em.AddComponent(e, new A4()); em.AddComponent(e, new A5()); em.AddComponent(e, new A6());
+            em.AddComponent(e, new A7()); em.AddComponent(e, new A8()); em.AddComponent(e, new A9());
+        }
+
+        [Test]
+        public void ForEach_NonCapturingDelegate_AllArities_DoNotAllocate()
+        {
+            // Benchmarks.md: "Query Iteration | 0 bytes". Every hand-written delegate arity
+            // (1-8), the generated 9, the struct-job form and the SystemBase forwarders; the
+            // components are checked afterwards so an empty iteration cannot pass.
+            using var em = new EntityManager();
+            const int N = 32;
+            for (int i = 0; i < N; i++)
+            {
+                var e = em.CreateEntity();
+                em.AddComponent(e, new Position { X = 0 });
+                em.AddComponent(e, new Velocity { X = 1 });
+                AddAll(em, e);
+            }
+            var system = new NonCapturingSystem();
+            system.Inject(em);
+            system.Initialize();
+            var job = new AddOne();
+            void Body()
+            {
+                em.ForEach((int e, ref Position p) => p.X += 1);
+                em.ForEach((int e, ref Position p, ref Velocity v) => p.X += v.X);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c) => c.V += 1);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d) => d.V += 1);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f) => f.V += 1);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g) => g.V += 1);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g, ref A7 h) => h.V += 1);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g, ref A7 h, ref A8 k) => k.V += 1);
+                em.ForEach((int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g, ref A7 h, ref A8 k, ref A9 m) => m.V += 1);
+                em.Query().Select<Position>().ForEach(ref job);
+                system.Update(0.016f);
+            }
+            BenchmarkSink.Prime(Body);
+            long posBefore = SumX(em), aBefore = SumA(em);
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+
+            // One measured Body: Position +1 +1 +1 (job) +1 +1 (system) per entity, and each of
+            // A3..A9 +1 per entity.
+            Assert.AreEqual(posBefore + 5 * N, SumX(em), "Position");
+            Assert.AreEqual(aBefore + 7 * N, SumA(em), "A3..A9");
+            system.Dispose();
+        }
+
+        static long SumX(EntityManager em)
+        {
+            long sum = 0;
+            em.ForEach(ref sum, static (ref long s, int e, ref Position p) => s += (long)p.X);
+            return sum;
+        }
+
+        static long SumA(EntityManager em)
+        {
+            long sum = 0;
+            em.ForEach(ref sum, static (ref long s, int e, ref A3 c) => s += c.V);
+            em.ForEach(ref sum, static (ref long s, int e, ref A4 c) => s += c.V);
+            em.ForEach(ref sum, static (ref long s, int e, ref A5 c) => s += c.V);
+            em.ForEach(ref sum, static (ref long s, int e, ref A6 c) => s += c.V);
+            em.ForEach(ref sum, static (ref long s, int e, ref A7 c) => s += c.V);
+            em.ForEach(ref sum, static (ref long s, int e, ref A8 c) => s += c.V);
+            em.ForEach(ref sum, static (ref long s, int e, ref A9 c) => s += c.V);
+            return sum;
+        }
+
+        struct Step { public float Dt; public int Visited; }
+
+        sealed class StateSystem : SystemBase
+        {
+            public int Visited;
+            protected override void OnUpdate(float deltaTime)
+            {
+                // The documented system form: deltaTime in the state, the lambda static.
+                var step = new Step { Dt = deltaTime };
+                ForEach(ref step, static (ref Step s, int e, ref Position p) => { p.X += s.Dt; s.Visited++; });
+                ForEach(ref step, static (ref Step s, int e, ref Position p, ref Velocity v) => { p.X += v.X * s.Dt; s.Visited++; });
+                ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g, ref A7 h, ref A8 k) => { a.V += 1; s.Visited++; });
+                Visited = step.Visited;
+            }
+        }
+
+        [Test]
+        public void ForEach_StateCarrying_AllArities_DoNotAllocate_AndCarryTheState()
+        {
+            // M02-06: the documented form captured deltaTime and allocated a closure and a
+            // delegate per call. The state overloads take it by ref instead. New API, so this
+            // gate cannot run on the old code; its counterpart below pins the old form red.
+            using var em = new EntityManager();
+            const int N = 16;
+            for (int i = 0; i < N; i++)
+            {
+                var e = em.CreateEntity();
+                em.AddComponent(e, new Position { X = i });
+                em.AddComponent(e, new Velocity { X = 1 });
+                AddAll(em, e);
+            }
+            var system = new StateSystem();
+            system.Inject(em);
+            system.Initialize();
+            var step = new Step { Dt = 0.5f };
+            void Body()
+            {
+                step.Visited = 0;
+                em.ForEach(ref step, static (ref Step s, int e, ref Position p) => { p.X += s.Dt; s.Visited++; });
+                em.ForEach(ref step, static (ref Step s, int e, ref Position p, ref Velocity v) => { p.X += v.X; s.Visited++; });
+                em.ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c) => s.Visited++);
+                em.ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d) => s.Visited++);
+                em.ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f) => s.Visited++);
+                em.ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g) => s.Visited++);
+                em.ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g, ref A7 h) => s.Visited++);
+                em.ForEach(ref step, static (ref Step s, int e, ref A1 a, ref A2 b, ref A3 c, ref A4 d, ref A5 f, ref A6 g, ref A7 h, ref A8 k) => s.Visited++);
+                em.Query().Select<Position, Velocity>().ForEach(ref step, static (ref Step s, int e, ref Position p, ref Velocity v) => s.Visited++);
+                system.Update(0.25f);
+            }
+            BenchmarkSink.Prime(Body);
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.AreEqual(9 * N, step.Visited, "every overload visited every entity and its writes to the state came back");
+            Assert.AreEqual(3 * N, system.Visited);
+            system.Dispose();
+        }
+
+        [Test]
+        public void ForEach_CapturingDelegate_Allocates_TheCostTheStateOverloadsRemove()
+        {
+            // Pins the reason the state-carrying overloads exist: a lambda that captures a
+            // local allocates a closure and a delegate on every call (M02-06).
+            using var em = new EntityManager();
+            var e0 = em.CreateEntity();
+            em.AddComponent(e0, new Position());
+            float dt = 0.016f;
+            void Body() { em.ForEach((int e, ref Position p) => p.X += dt); }
+            BenchmarkSink.Prime(Body);
+
+            Assert.That(Body, UnityConstraints.Is.AllocatingGCMemory());
+        }
+
+        // --- ECB, pool, timer, publish ---------------------------------------------------
+
+        [Test]
+        public void EntityCommandBuffer_RecordAndPlayback_DoesNotAllocate()
+        {
+            using var em = new EntityManager();
+            var ecb = new EntityCommandBuffer(Allocator.Persistent);
+            try
+            {
+                void Body()
+                {
+                    var e = em.CreateEntity();
+                    ecb.Clear();
+                    ecb.AddComponent(e, new Position { X = 1 });
+                    ecb.SetComponent(e, new Position { X = 2 });
+                    ecb.AddComponent(e, new Velocity { X = 3 });
+                    ecb.RemoveComponent<Velocity>(e);
+                    ecb.DestroyEntity(e);
+                    ecb.Playback(em);
+                }
+                BenchmarkSink.Prime(Body, 200);
+
+                Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            }
+            finally { ecb.Dispose(); }
+        }
+
+        sealed class Pooled { public int Uses; }
+
+        [Test]
+        public void ObjectPool_SpawnDespawn_DoesNotAllocate()
+        {
+            using var pool = new ObjectPool<Pooled>(() => new Pooled(), p => p.Uses++, p => { }, initialSize: 8);
+            var held = new Pooled[4];
+            void Body()
+            {
+                for (int i = 0; i < held.Length; i++) held[i] = pool.Spawn();
+                for (int i = 0; i < held.Length; i++) pool.Despawn(held[i]);
+            }
+            BenchmarkSink.Prime(Body);
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+        }
+
+        [Test]
+        public void TimerService_UpdateWithLiveTimers_DoesNotAllocate()
+        {
+            using var timers = new TimerService();
+            int fired = 0;
+            Action tick = () => fired++;
+            for (int i = 0; i < 16; i++) timers.Every(0.01f, tick);
+            void Body()
+            {
+                timers.After(0.005f, tick);   // pooled entry, recycled index
+                timers.Update(0.02f);         // every timer fires; the one-shot retires
+            }
+            BenchmarkSink.Prime(Body);
+
+            int before = fired;
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.Greater(fired, before, "the measured update must actually fire timers");
+        }
+
+        [Test]
+        public void EventBus_PublishToSeveralHandlers_AndNested_DoesNotAllocate()
+        {
+            using var bus = new EventBus();
+            long sum = 0;
+            bus.Subscribe<Ping>(p => sum += p.Value);
+            bus.Subscribe<Ping>(p => sum += 2 * p.Value);
+            bus.Subscribe<Ping>(p => bus.Publish(new Sig { Value = p.Value }));
+            bus.Subscribe<Sig>(s => sum += s.Value);
+            void Body() => bus.Publish(new Ping { Value = 1 });
+            BenchmarkSink.Prime(Body);
+            long before = sum;
+
+            Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+            Assert.AreEqual(before + 4, sum, "1 + 2 from the Ping handlers, 1 from the nested Sig");
+        }
+
+        // --- 2.5 scopes ------------------------------------------------------------------
+
+        sealed class DisposableScoped : IDisposable { public bool Disposed; public void Dispose() => Disposed = true; }
+
+        // Distinct service types for a container that, like a real game's, holds far more
+        // registrations than scoped ones.
+        class M0 { } class M1 { } class M2 { } class M3 { } class M4 { } class M5 { } class M6 { } class M7 { }
+        class M8 { } class M9 { } class M10 { } class M11 { } class M12 { } class M13 { } class M14 { } class M15 { }
+        sealed class Pair<TA, TB> { }
+
+        internal static ContainerBuilder WideBuilder(int singletons)
+        {
+            var bases = new[] { typeof(M0), typeof(M1), typeof(M2), typeof(M3), typeof(M4), typeof(M5), typeof(M6), typeof(M7),
+                                typeof(M8), typeof(M9), typeof(M10), typeof(M11), typeof(M12), typeof(M13), typeof(M14), typeof(M15) };
+            var builder = new ContainerBuilder();
+            int n = 0;
+            for (int i = 0; i < bases.Length && n < singletons; i++)
+                for (int j = 0; j < bases.Length && n < singletons; j++, n++)
+                {
+                    var t = typeof(Pair<,>).MakeGenericType(bases[i], bases[j]);
+                    builder.Register(t, t, Lifetime.Singleton);
+                }
+            return builder;
+        }
+
+        [Test]
+        public void ContainerScope_Dispose_DoesNotAllocate()
+        {
+            // M01-12: Dispose allocated a List and a HashSet over the acquired instances every
+            // time, for a backstop its own comment said could not fire.
+            var builder = WideBuilder(200);
+            builder.Register<DisposableScoped>(Lifetime.Scoped);
+            builder.Register<Scoped>(Lifetime.Scoped);
+            using var container = builder.Build();
+            for (int i = 0; i < 50; i++)
+            {
+                var warm = container.CreateScope();
+                warm.Resolve<DisposableScoped>();
+                warm.Resolve<Scoped>();
+                warm.Dispose();
+            }
+            var scope = container.CreateScope();
+            var owned = scope.Resolve<DisposableScoped>();
+            scope.Resolve<Scoped>();
+            var empty = container.CreateScope();
+
+            Assert.That(() => scope.Dispose(), UnityConstraints.Is.Not.AllocatingGCMemory(), "dispose with instances");
+            Assert.That(() => empty.Dispose(), UnityConstraints.Is.Not.AllocatingGCMemory(), "dispose with nothing resolved");
+            Assert.IsTrue(owned.Disposed);
+        }
+
+        [Test]
+        public void ContainerScope_CreateAndDispose_AllocatesOnlyTheScope_WhateverTheRegistrationCount()
+        {
+            // M01-12: every scope allocated object[allRegistrations] plus a WeakReference. The
+            // recorder counts allocations, not bytes: the scope object and its lock are the
+            // two that remain; the slot array waits for the first scoped resolve.
+            var builder = WideBuilder(200);
+            builder.Register<Scoped>(Lifetime.Scoped);
+            using var container = builder.Build();
+            void Body() { container.CreateScope().Dispose(); }
+            BenchmarkSink.Prime(Body);
+
+            int count = CountGcAllocations(Body);
+            Assert.LessOrEqual(count, 2, $"create + dispose of an unused scope made {count} GC allocations");
         }
     }
 }
