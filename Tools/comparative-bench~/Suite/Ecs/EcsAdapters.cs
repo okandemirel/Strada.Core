@@ -155,8 +155,8 @@ namespace Strada.ComparativeBench.Ecs
         private int N => _entities.IsCreated ? _entities.Length : 0;
         public int Count => _em.EntityCount;
         // Fastest is Strada's batch API throughout, shaped like Unity's fastest path: create is
-        // CreateEntities plus one AddComponents per component from a value array generated inside
-        // the timed body (Unity bulk-copies through its query); tag add/remove and destroy go by
+        // CreateEntities with one value array per component, generated inside the timed body
+        // (Unity bulk-copies through its query); tag add/remove and destroy go by
         // component, as Unity's go by query (AddComponentToAllWith<SPos, STag> for Unity's
         // AddComponent<ETag>(posQuery), RemoveComponentFromAll<STag> for RemoveComponent<ETag>(tagQuery),
         // DestroyAllWith<SPos> for DestroyEntity(posQuery)). PerEntity stays one call per entity.
@@ -165,12 +165,10 @@ namespace Strada.ComparativeBench.Ecs
             _entities = new NativeArray<Strada.Core.ECS.Entity>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
             if (path == EcsPath.Fastest)
             {
-                _em.CreateEntities(_entities);
                 var pos = new NativeArray<SPos>(count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
                 var vel = new NativeArray<SVel>(count, Allocator.TempJob, NativeArrayOptions.UninitializedMemory);
                 for (int i = 0; i < count; i++) { pos[i] = new SPos { X = i, Y = i, Z = i }; vel[i] = new SVel { X = 1, Y = 2, Z = 3 }; }
-                _em.AddComponents(_entities, pos);
-                _em.AddComponents(_entities, vel);
+                _em.CreateEntities(_entities, pos, vel);
                 pos.Dispose(); vel.Dispose();
                 return;
             }

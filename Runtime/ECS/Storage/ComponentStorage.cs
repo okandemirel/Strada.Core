@@ -222,14 +222,99 @@ namespace Strada.Core.ECS.Storage
         }
 
         /// <summary>
-        /// Adds or overwrites one component per index (negative indices skipped), in one job sync
-        /// and one structural change; see <see cref="SparseSet{T}.AddBatch"/>. Waits for pending
-        /// jobs first, as <see cref="Add"/> does.
+        /// Adds or overwrites the component of every live handle (the others skipped), in one job
+        /// sync and one structural change; see <see cref="SparseSet{T}.AddBatch"/>. Waits for
+        /// pending jobs first, as <see cref="Add"/> does.
         /// </summary>
-        internal unsafe void AddBatch(int* indices, int count, T* values, T single)
+        internal unsafe void AddBatch(Entity* handles, int count, int* versions, byte* active, int entityLength, T* values, T single)
         {
             CompletePendingJobs();
-            _sparseSet.AddBatch(indices, count, values, single);
+            _sparseSet.AddBatch(handles, count, versions, active, entityLength, values, single);
+        }
+
+        /// <summary>
+        /// Gives each just-created entity in <paramref name="handles"/> its value from
+        /// <paramref name="values"/>; see <see cref="SparseSet{T}.AddBatchCreated"/>. Waits for
+        /// pending jobs first, as <see cref="Add"/> does.
+        /// </summary>
+        internal unsafe void AddBatchCreated(Entity* handles, int count, int entityLength, T* values)
+        {
+            CompletePendingJobs();
+            _sparseSet.AddBatchCreated(handles, count, entityLength, values);
+        }
+
+        /// <summary>
+        /// Adds or overwrites <paramref name="single"/> for every live index among
+        /// <paramref name="members"/>; see <see cref="SparseSet{T}.AddBatchToMembers"/>. Waits for
+        /// pending jobs first, as <see cref="Add"/> does.
+        /// </summary>
+        internal unsafe void AddBatchToMembers(int* members, int count, byte* active, int entityLength, T single)
+        {
+            CompletePendingJobs();
+            _sparseSet.AddBatchToMembers(members, count, active, entityLength, single);
+        }
+
+        // Memo for the by-component batches, the way the alignment memo above works: as of this
+        // set's structural version _liveVersion, every member was a
+        // live entity of _liveOwner and the sparse array was the exact inverse of the dense one.
+        // Only a membership change can break either, and every membership change moves the
+        // structural version: a member's entity cannot be retired without its components being
+        // removed (destroy) or every storage being cleared (EntityManager.Clear, which RestoreState
+        // starts with).
+        private object _liveOwner;
+        private int _liveVersion;
+
+        /// <summary>Whether <see cref="MarkExactAndAllLive"/> still holds for <paramref name="owner"/>: nothing changed the membership since.</summary>
+        internal bool IsKnownExactAndAllLive(object owner) =>
+            ReferenceEquals(_liveOwner, owner) && _liveVersion == _sparseSet.StructuralVersion;
+
+        /// <summary>Records that, right now, every member is live in <paramref name="owner"/> and the sparse array is exact.</summary>
+        internal void MarkExactAndAllLive(object owner)
+        {
+            _liveOwner = owner;
+            _liveVersion = _sparseSet.StructuralVersion;
+        }
+
+        /// <summary>
+        /// Whether every member is live in <paramref name="active"/> and the sparse array is exact;
+        /// by the memo when it holds, otherwise by reading the arrays once (and then remembered).
+        /// Reading membership while jobs run is safe: jobs write component data only.
+        /// </summary>
+        internal unsafe bool EnsureKnownExactAndAllLive(object owner, byte* active, int entityLength)
+        {
+            if (IsKnownExactAndAllLive(owner)) return true;
+            if (!_sparseSet.IsExactAndAllLive(active, entityLength)) return false;
+            MarkExactAndAllLive(owner);
+            return true;
+        }
+
+        /// <summary>
+        /// Gives this empty storage exactly <paramref name="source"/>'s members, in its dense order,
+        /// each holding <paramref name="value"/>, by block copies; see
+        /// <see cref="SparseSet{T}.CopyMembershipFrom"/> for what the caller must have established.
+        /// Waits for this storage's pending jobs first.
+        /// </summary>
+        internal void CopyMembershipFrom<TSource>(ComponentStorage<TSource> source, T value) where TSource : unmanaged, IComponent
+        {
+            CompletePendingJobs();
+            _sparseSet.CopyMembershipFrom(ref source._sparseSet, value);
+        }
+
+        /// <summary>Removes every member of a storage whose sparse array is known to be exact; see <see cref="SparseSet{T}.ClearExact"/>.</summary>
+        internal void ClearExact()
+        {
+            CompletePendingJobs();
+            _sparseSet.ClearExact();
+        }
+
+        /// <summary>
+        /// Removes every member in one pass when every member's entity is live, and returns true;
+        /// otherwise changes nothing and returns false. Waits for pending jobs first.
+        /// </summary>
+        internal unsafe bool ClearIfAllLive(byte* active, int entityLength)
+        {
+            CompletePendingJobs();
+            return _sparseSet.ClearIfAllLive(active, entityLength);
         }
 
         /// <summary>

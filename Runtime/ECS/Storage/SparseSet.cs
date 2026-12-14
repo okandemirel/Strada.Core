@@ -286,74 +286,257 @@ namespace Strada.Core.ECS.Storage
         }
 
         /// <summary>
-        /// Adds or overwrites one component per index, as a run of <see cref="Add"/> calls in the
-        /// same order would: the same members, dense order and values. A negative index is
-        /// skipped. <paramref name="values"/> holds one value per index, or is null to write
-        /// <paramref name="single"/> everywhere. Both arrays grow at most once, and the structural
-        /// version moves once, only when something was appended.
+        /// Adds or overwrites the component of every live handle in <paramref name="handles"/>, as
+        /// a run of <see cref="Add"/> calls in the same order would: the same members, dense order
+        /// and values. A handle is live when its index is active in <paramref name="active"/> and
+        /// its version matches <paramref name="versions"/> (both <paramref name="entityLength"/>
+        /// long); the others are skipped. <paramref name="values"/> holds one value per handle, or
+        /// is null to write <paramref name="single"/> everywhere. The structural version moves
+        /// once, only when something was appended (plus once per array growth, as always).
         /// </summary>
-        internal void AddBatch(int* indices, int count, T* values, T single)
+        /// <remarks>
+        /// The index bookkeeping runs in <see cref="BatchKernels"/>; values go in as contiguous
+        /// block copies. Whatever the kernel stops at is handled here one item at a time, as
+        /// <see cref="Add"/> would handle it: an overwrite, a sparse array to grow (or the ceiling
+        /// to throw at, after the valid prefix was added), a full dense array to grow. The dense
+        /// array is grown only for an item that is really appended, so an overwrite-only batch
+        /// never grows it.
+        /// </remarks>
+        internal void AddBatch(Entity* handles, int n, int* versions, byte* active, int entityLength, T* values, T single)
         {
-            int maxEntity = -1;
-            for (int i = 0; i < count; i++)
-                if (indices[i] > maxEntity) maxEntity = indices[i];
-            if (maxEntity < 0) return;
-            if (maxEntity >= MaxSparseCapacity)
-            {
-                // Past the ceiling, the per-entity loop adds the valid prefix and throws at the first
-                // index the sparse array cannot hold. Rare enough to take that loop as it is.
-                for (int i = 0; i < count; i++)
-                    if (indices[i] >= 0) Add(indices[i], values != null ? values[i] : single);
-                return;
-            }
+            AddRuns((int*)handles, 2, n, versions, active, entityLength, values, single);
+        }
 
-            EnsureSparseCapacity(maxEntity + 1);
-            int* sparse = (int*)_sparse.GetUnsafePtr();
-            // Sized for the entities not yet members only (a repeat counts twice, an
-            // over-estimate): an overwrite-only batch must not grow, as the loop would not.
-            int candidates = 0;
-            for (int i = 0; i < count; i++)
-            {
-                int e = indices[i];
-                if (e >= 0 && sparse[e] < 0) candidates++;
-            }
-            if (candidates > 0)
-                EnsureDenseCapacity((int)Math.Min((long)_count + candidates, MaxDenseCapacity));
+        /// <summary>
+        /// <see cref="AddBatch"/> for bare entity indices, typically another storage's members:
+        /// adds or overwrites <paramref name="single"/> for every index whose entity is live
+        /// (active in <paramref name="active"/>), in order; the others are skipped.
+        /// </summary>
+        internal void AddBatchToMembers(int* members, int n, byte* active, int entityLength, T single)
+        {
+            AddRuns(members, 1, n, null, active, entityLength, null, single);
+        }
 
-            int* dense = (int*)_dense.GetUnsafePtr();
-            T* data = (T*)_data.GetUnsafePtr();
-            int capacity = _dense.Length;
-            int n = _count, before = _count;
+        /// <summary>
+        /// <see cref="AddBatch"/> for handles the caller has just created (so live, with no
+        /// version or active check): entity i gets <c>values[i]</c>, as an <see cref="Add"/> per
+        /// handle, in order, would give it. An index the set already holds (a component restored
+        /// onto a retired index, say) is overwritten, as Add would overwrite it.
+        /// </summary>
+        internal void AddBatchCreated(Entity* handles, int n, int entityLength, T* values)
+        {
+            AddRuns((int*)handles, 2, n, null, null, entityLength, values, default);
+        }
+
+        // stride 2: (index, version) handles, checked against versions and active; with active
+        // null, handles the caller has just created, so live without a check.
+        // stride 1: bare indices, checked against active.
+        private void AddRuns(int* items, int stride, int n, int* versions, byte* active, int entityLength, T* values, T single)
+        {
+            int before = _count;
+            // A kernel call pays off over a long run. When the items alternate (every other one
+            // already a member, or a dead handle where values are positional), runs are a few
+            // items long and re-entering the kernel per run costs more than the plain loop; so
+            // once a run comes back short, or the batch is tiny, the rest goes through the loop
+            // below, which then appends as well.
+            bool managed = n < MinKernelRun;
             try
             {
-                for (int i = 0; i < count; i++)
+                int i = 0;
+                while (i < n)
                 {
-                    int e = indices[i];
-                    if (e < 0) continue;
-                    T value = values != null ? values[i] : single;
-                    int d = sparse[e];
-                    if (d >= 0) { data[d] = value; continue; }
-                    if (n >= capacity)
+                    int stop = i;
+                    if (!managed)
                     {
-                        // Only past the dense ceiling's clamp: grow (or throw) as Add would.
-                        _count = n;
-                        EnsureDenseCapacity(n + 1);
-                        dense = (int*)_dense.GetUnsafePtr();
-                        data = (T*)_data.GetUnsafePtr();
-                        capacity = _dense.Length;
+                        int c0 = _count, c = c0;
+                        stop = active == null
+                            ? BatchKernels.AppendCreated(items, i, n,
+                                (int*)_dense.GetUnsafePtr(), (int*)_sparse.GetUnsafePtr(), _sparse.Length, &c, _dense.Length)
+                            : stride == 2
+                            ? BatchKernels.AppendHandles(items, i, n, versions, active, entityLength,
+                                (int*)_dense.GetUnsafePtr(), (int*)_sparse.GetUnsafePtr(), _sparse.Length, &c, _dense.Length, values == null ? 1 : 0)
+                            : BatchKernels.AppendMembers(items, i, n, active, entityLength,
+                                (int*)_dense.GetUnsafePtr(), (int*)_sparse.GetUnsafePtr(), _sparse.Length, &c, _dense.Length);
+                        CheckRun(c0, c, _dense.Length);
+                        if (c != c0)
+                        {
+                            T* target = (T*)_data.GetUnsafePtr();
+                            // With values, a run has no skipped handle in it (the kernel stops at a
+                            // dead one), so run position k is handle i + k.
+                            if (values != null) UnsafeUtility.MemCpy(target + c0, values + i, (long)(c - c0) * sizeof(T));
+                            else Fill(target + c0, single, c - c0);
+                            _count = c;
+                        }
+                        if (stop < n && c - c0 < MinKernelRun) managed = true;
                     }
-                    dense[n] = e;
-                    data[n] = value;
-                    sparse[e] = n;
-                    n++;
+
+                    // What the run stopped at, one item at a time, as Add would handle it: until the
+                    // next plain append (the kernel takes it), or to the end once managed.
+                    int* sparse = (int*)_sparse.GetUnsafePtr();
+                    int* dense = (int*)_dense.GetUnsafePtr();
+                    T* data = (T*)_data.GetUnsafePtr();
+                    int sparseLength = _sparse.Length, capacity = _dense.Length;
+                    for (i = stop; i < n; i++)
+                    {
+                        int e = LiveIndex(items, stride, i, versions, active, entityLength);
+                        if (e < 0) continue;
+                        T value = values != null ? values[i] : single;
+                        if (e >= sparseLength)
+                        {
+                            // Add throws here, past the ceiling: the valid prefix is already in.
+                            if (e >= MaxSparseCapacity) { Add(e, value); continue; }
+                            // Grow once for the rest of the batch, not once per item.
+                            int max = BatchKernels.MaxIndex(items, stride, i, n);
+                            int limit = Math.Min(entityLength, MaxSparseCapacity) - 1;
+                            EnsureSparseCapacity(Math.Max(e, Math.Min(max, limit)) + 1);
+                            sparse = (int*)_sparse.GetUnsafePtr();
+                            sparseLength = _sparse.Length;
+                        }
+                        int d = sparse[e];
+                        if (d >= 0)
+                        {
+                            CheckDenseIndex(d, _count);
+                            data[d] = value;
+                            continue;
+                        }
+                        if (_count >= capacity)
+                        {
+                            // Room for the rest, at most; Add's own growth (and its ceiling error)
+                            // when the set is at the ceiling already.
+                            long want = Math.Min((long)_count + (n - i), MaxDenseCapacity);
+                            EnsureDenseCapacity((int)Math.Max(want, (long)_count + 1));
+                            dense = (int*)_dense.GetUnsafePtr();
+                            data = (T*)_data.GetUnsafePtr();
+                            capacity = _dense.Length;
+                        }
+                        if (!managed) break;   // a plain append: the kernel takes it
+                        int slot = _count;
+                        dense[slot] = e;
+                        data[slot] = value;
+                        sparse[e] = slot;
+                        _count = slot + 1;
+                    }
                 }
             }
             finally
             {
-                // Also when the dense ceiling throws part-way: what was appended is a change.
-                _count = n;
-                if (n != before) _structuralVersion++;
+                // Also when a growth or the ceiling throws part-way: what was appended is a change.
+                if (_count != before) _structuralVersion++;
             }
+        }
+
+        // Shortest kernel run worth another kernel call; see AddRuns.
+        private const int MinKernelRun = 32;
+
+        private static int LiveIndex(int* items, int stride, int i, int* versions, byte* active, int entityLength)
+        {
+            int index = items[stride * i];
+            if (active == null) return index >= 0 ? index : -1;   // just created: live
+            if (index <= 0 || index >= entityLength || active[index] != 1) return -1;
+            if (stride == 2 && versions[index] != items[2 * i + 1]) return -1;
+            return index;
+        }
+
+        /// <summary>Writes <paramref name="value"/> into <paramref name="count"/> slots: one store, then doubling block copies.</summary>
+        private static void Fill(T* destination, T value, int count)
+        {
+            destination[0] = value;
+            long size = sizeof(T);
+            int filled = 1;
+            while (filled < count)
+            {
+                int chunk = Math.Min(filled, count - filled);
+                UnsafeUtility.MemCpy(destination + filled, destination, chunk * size);
+                filled += chunk;
+            }
+        }
+
+        // A kernel run must stay inside the dense array it was handed.
+        [System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
+        private static void CheckRun(int before, int after, int capacity)
+        {
+            if (after < before || after > capacity)
+                throw new IndexOutOfRangeException($"Batch run [{before}, {after}) is out of range of '{capacity}' Length.");
+        }
+
+        // A sparse entry used as a raw offset into the data array is checked where the NativeArray
+        // indexer it replaces checked it: in builds with collection checks.
+        [System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
+        private static void CheckDenseIndex(int denseIndex, int count)
+        {
+            if ((uint)denseIndex >= (uint)count)
+                throw new IndexOutOfRangeException($"Index {denseIndex} is out of range of '{count}' Length.");
+        }
+
+        /// <summary>
+        /// Removes every member at once when every member's entity is live (active in
+        /// <paramref name="active"/>), and returns true; otherwise changes nothing and returns
+        /// false. One pass, one structural change.
+        /// </summary>
+        internal bool ClearIfAllLive(byte* active, int entityLength)
+        {
+            if (_count == 0) return true;
+            int cleared = BatchKernels.ClearLiveMembers((int*)_dense.GetUnsafeReadOnlyPtr(), _count, active, entityLength,
+                (int*)_sparse.GetUnsafePtr(), _sparse.Length);
+            if (cleared != _count) return false;
+            _count = 0;
+            _structuralVersion++;
+            return true;
+        }
+
+        /// <summary>
+        /// True when the sparse array is the exact inverse of the dense one (each member maps to
+        /// its own slot, every other entry is -1) and every member is live in
+        /// <paramref name="active"/>. Reads only: one pass over the sparse array, one over the members.
+        /// </summary>
+        internal bool IsExactAndAllLive(byte* active, int entityLength)
+        {
+            int* sparse = (int*)_sparse.GetUnsafeReadOnlyPtr();
+            if (BatchKernels.CountNonNegative(sparse, _sparse.Length) != _count) return false;
+            return _count == 0
+                || BatchKernels.AllLiveAndMapped((int*)_dense.GetUnsafeReadOnlyPtr(), _count, active, entityLength, sparse, _sparse.Length) != 0;
+        }
+
+        /// <summary>
+        /// Makes this set's members exactly <paramref name="source"/>'s, in its dense order, each
+        /// holding <paramref name="value"/>: what an <see cref="Add"/> per source member, in order,
+        /// does to an empty set. By block copies of the dense array and the whole sparse array,
+        /// with no per-member work, so it requires (the caller has established it) that this set
+        /// is empty with every sparse entry -1, and that the source's sparse array is the exact
+        /// inverse of its dense one. One structural change.
+        /// </summary>
+        internal void CopyMembershipFrom<TSource>(ref SparseSet<TSource> source, T value) where TSource : unmanaged
+        {
+            int n = source._count;
+            int sourceSparseLength = source._sparse.Length;
+            if (_count != 0)
+                throw new InvalidOperationException("CopyMembershipFrom needs an empty set.");
+            if (n == 0) return;
+            EnsureSparseCapacity(sourceSparseLength);
+            EnsureDenseCapacity(n);
+            // Past the copied range this set's entries are -1 already; within it, the source's
+            // non-member entries are -1 too.
+            UnsafeUtility.MemCpy(_sparse.GetUnsafePtr(), source._sparse.GetUnsafeReadOnlyPtr(), (long)sourceSparseLength * sizeof(int));
+            UnsafeUtility.MemCpy(_dense.GetUnsafePtr(), source._dense.GetUnsafeReadOnlyPtr(), (long)n * sizeof(int));
+            Fill((T*)_data.GetUnsafePtr(), value, n);
+            _count = n;
+            _structuralVersion++;
+        }
+
+        /// <summary>
+        /// Removes every member, given (the caller has established it) that the sparse array is
+        /// the exact inverse of the dense one: when the members are a large share of the sparse
+        /// array, the whole array is reset in one fill instead of entry by entry. One structural change.
+        /// </summary>
+        internal void ClearExact()
+        {
+            int sparseLength = _sparse.Length;
+            if (sparseLength <= 4L * _count)
+                UnsafeUtility.MemSet(_sparse.GetUnsafePtr(), 0xFF, (long)sparseLength * sizeof(int));
+            else
+                BatchKernels.ResetMembers((int*)_dense.GetUnsafeReadOnlyPtr(), _count, (int*)_sparse.GetUnsafePtr(), sparseLength);
+            _count = 0;
+            _structuralVersion++;
         }
 
         /// <summary>Position in <paramref name="indices"/> of the first member of this set, or -1.</summary>
