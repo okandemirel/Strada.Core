@@ -258,6 +258,10 @@ namespace Strada.Core.ECS.Storage
 
             EnsureSparseCapacity(maxEntity + 1);
 
+            // An append is a structural change, as in Add. Without the bump only a capacity
+            // growth moved the version, so an in-capacity AddRange left ComponentStorage's
+            // alignment memo valid and the aligned job paired different entities (M02-01).
+            int countBefore = _count;
             for (int i = 0; i < addCount; i++)
             {
                 int entityIndex = entityIndices[i];
@@ -272,6 +276,8 @@ namespace Strada.Core.ECS.Storage
                 _sparse[entityIndex] = _count;
                 _count++;
             }
+            if (_count != countBefore)
+                _structuralVersion++;
         }
 
         public void RemoveRange(NativeArray<int> entityIndices)

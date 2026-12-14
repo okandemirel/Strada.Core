@@ -1,5 +1,5 @@
 using System;
-using System.Collections.Generic;
+using Strada.Core.Sync;
 using UnityEngine;
 using UnityEngine.LowLevel;
 using UnityEngine.PlayerLoop;
@@ -13,10 +13,15 @@ namespace Strada.Core.Core
         private struct StradaLateUpdate { }
         private struct StradaFixedUpdate { }
 
-        private static readonly List<Action<float>> _updateCallbacks = new(16);
-        private static readonly List<Action<float>> _lateUpdateCallbacks = new(8);
-        private static readonly List<Action<float>> _fixedUpdateCallbacks = new(8);
-        private static readonly List<Action> _initCallbacks = new(8);
+        // Copy-on-write, as in EventBus: registration swaps in a new array and a dispatch walks
+        // the array it read at the start. Dispatching a live List skipped the callback after
+        // any that unregistered itself (B moved to A's index and the loop went on to C), so
+        // PatternManager could miss a frame, and a callback added mid-dispatch ran that same
+        // frame (M01-10). A frame allocates nothing; only Register/Unregister do.
+        private static Action<float>[] _updateCallbacks = Array.Empty<Action<float>>();
+        private static Action<float>[] _lateUpdateCallbacks = Array.Empty<Action<float>>();
+        private static Action<float>[] _fixedUpdateCallbacks = Array.Empty<Action<float>>();
+        private static Action[] _initCallbacks = Array.Empty<Action>();
 
         private static bool _initialized;
         private static bool _disposed;
@@ -24,10 +29,10 @@ namespace Strada.Core.Core
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.SubsystemRegistration)]
         static void ResetStaticState()
         {
-            _updateCallbacks.Clear();
-            _lateUpdateCallbacks.Clear();
-            _fixedUpdateCallbacks.Clear();
-            _initCallbacks.Clear();
+            _updateCallbacks = Array.Empty<Action<float>>();
+            _lateUpdateCallbacks = Array.Empty<Action<float>>();
+            _fixedUpdateCallbacks = Array.Empty<Action<float>>();
+            _initCallbacks = Array.Empty<Action>();
             _initialized = false;
             _disposed = false;
         }
@@ -49,7 +54,7 @@ namespace Strada.Core.Core
             _disposed = true;
             _initialized = false;
 
-            // The callback lists are NOT cleared here. They are shared with registrants
+            // The callback arrays are NOT cleared here. They are shared with registrants
             // (ECSAdapter, PatternManager, user code) who remove themselves via the
             // Unregister* methods; clearing them on shutdown silently and permanently
             // unhooked every one of them.
@@ -99,48 +104,33 @@ namespace Strada.Core.Core
                 || type == typeof(StradaFixedUpdate);
         }
 
-        public static void RegisterUpdate(Action<float> callback)
-        {
-            if (callback != null && !_updateCallbacks.Contains(callback))
-                _updateCallbacks.Add(callback);
-        }
+        public static void RegisterUpdate(Action<float> callback) => Register(ref _updateCallbacks, callback);
 
-        public static void RegisterLateUpdate(Action<float> callback)
-        {
-            if (callback != null && !_lateUpdateCallbacks.Contains(callback))
-                _lateUpdateCallbacks.Add(callback);
-        }
+        public static void RegisterLateUpdate(Action<float> callback) => Register(ref _lateUpdateCallbacks, callback);
 
-        public static void RegisterFixedUpdate(Action<float> callback)
-        {
-            if (callback != null && !_fixedUpdateCallbacks.Contains(callback))
-                _fixedUpdateCallbacks.Add(callback);
-        }
+        public static void RegisterFixedUpdate(Action<float> callback) => Register(ref _fixedUpdateCallbacks, callback);
 
-        public static void RegisterInitialization(Action callback)
-        {
-            if (callback != null && !_initCallbacks.Contains(callback))
-                _initCallbacks.Add(callback);
-        }
+        public static void RegisterInitialization(Action callback) => Register(ref _initCallbacks, callback);
 
         public static void UnregisterUpdate(Action<float> callback)
-        {
-            _updateCallbacks.Remove(callback);
-        }
+            => _updateCallbacks = ReactiveHandlers.RemoveMatching(_updateCallbacks, callback);
 
         public static void UnregisterLateUpdate(Action<float> callback)
-        {
-            _lateUpdateCallbacks.Remove(callback);
-        }
+            => _lateUpdateCallbacks = ReactiveHandlers.RemoveMatching(_lateUpdateCallbacks, callback);
 
         public static void UnregisterFixedUpdate(Action<float> callback)
-        {
-            _fixedUpdateCallbacks.Remove(callback);
-        }
+            => _fixedUpdateCallbacks = ReactiveHandlers.RemoveMatching(_fixedUpdateCallbacks, callback);
 
         public static void UnregisterInitialization(Action callback)
+            => _initCallbacks = ReactiveHandlers.RemoveMatching(_initCallbacks, callback);
+
+        // Duplicates are matched by delegate equality, as List.Contains did: a registrant that
+        // passes a fresh method-group delegate each time (ECSAdapter) is still one entry, and
+        // its Unregister with yet another fresh delegate still finds it.
+        private static void Register<T>(ref T[] callbacks, T callback) where T : Delegate
         {
-            _initCallbacks.Remove(callback);
+            if (callback != null && Array.IndexOf(callbacks, callback) < 0)
+                callbacks = ReactiveHandlers.Append(callbacks, callback);
         }
 
         private static void InsertStradaSystems(ref PlayerLoopSystem loop)
@@ -190,11 +180,12 @@ namespace Strada.Core.Core
 
         private static void RunInitialization()
         {
-            for (int i = 0; i < _initCallbacks.Count; i++)
+            var callbacks = _initCallbacks;
+            for (int i = 0; i < callbacks.Length; i++)
             {
                 try
                 {
-                    _initCallbacks[i]?.Invoke();
+                    callbacks[i].Invoke();
                 }
                 catch (Exception ex)
                 {
@@ -221,13 +212,14 @@ namespace Strada.Core.Core
             InvokeCallbacks(_fixedUpdateCallbacks, Time.fixedDeltaTime);
         }
 
-        private static void InvokeCallbacks(List<Action<float>> callbacks, float dt)
+        // Takes the array the caller read from the field: that read is the snapshot.
+        private static void InvokeCallbacks(Action<float>[] callbacks, float dt)
         {
-            for (int i = 0; i < callbacks.Count; i++)
+            for (int i = 0; i < callbacks.Length; i++)
             {
                 try
                 {
-                    callbacks[i]?.Invoke(dt);
+                    callbacks[i].Invoke(dt);
                 }
                 catch (Exception ex)
                 {

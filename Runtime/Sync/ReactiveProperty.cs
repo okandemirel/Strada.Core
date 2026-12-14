@@ -95,15 +95,48 @@ namespace Strada.Core.Sync
         {
             for (int i = current.Length - 1; i >= 0; i--)
             {
-                if (!ReferenceEquals(current[i], handler)) continue;
-                if (current.Length == 1) return Array.Empty<THandler>();
-
-                var shrunk = new THandler[current.Length - 1];
-                Array.Copy(current, 0, shrunk, 0, i);
-                Array.Copy(current, i + 1, shrunk, i, current.Length - i - 1);
-                return shrunk;
+                if (ReferenceEquals(current[i], handler))
+                    return RemoveAt(current, i);
             }
             return current;
+        }
+
+        /// <summary>
+        /// Removes the last entry that is <paramref name="handler"/> itself or, failing that,
+        /// the last one equal to it as a delegate (same method, same target).
+        /// </summary>
+        /// <remarks>
+        /// For the public removal APIs that take a handler back from the caller. Each
+        /// conversion of a method group (<c>OffAdd(OnItemAdded)</c>) builds a new delegate
+        /// instance, so a reference-only match never found it and the handler stayed
+        /// subscribed for good (M03-09). The reference pass comes first so that a token,
+        /// which hands back the exact instance it added, removes that instance and not an
+        /// equal one added separately.
+        /// </remarks>
+        internal static THandler[] RemoveMatching<THandler>(THandler[] current, THandler handler)
+            where THandler : Delegate
+        {
+            if (handler == null) return current;
+            for (int i = current.Length - 1; i >= 0; i--)
+            {
+                if (ReferenceEquals(current[i], handler))
+                    return RemoveAt(current, i);
+            }
+            for (int i = current.Length - 1; i >= 0; i--)
+            {
+                if (handler.Equals(current[i]))
+                    return RemoveAt(current, i);
+            }
+            return current;
+        }
+
+        private static THandler[] RemoveAt<THandler>(THandler[] current, int i)
+        {
+            if (current.Length == 1) return Array.Empty<THandler>();
+            var shrunk = new THandler[current.Length - 1];
+            Array.Copy(current, 0, shrunk, 0, i);
+            Array.Copy(current, i + 1, shrunk, i, current.Length - i - 1);
+            return shrunk;
         }
     }
 
@@ -174,7 +207,10 @@ namespace Strada.Core.Sync
             Array.Copy(current, grown, current.Length);
             grown[current.Length] = handler;
             _handlers = grown;
-            return new Strada.Core.SubscriptionToken(() => Unsubscribe(handler));
+            // Reference-only: the token removes the instance it registered and nothing else. An
+            // equality match here would let a stale token (after Clear, say) remove an equal
+            // delegate subscribed later. The equality fallback belongs to Unsubscribe alone.
+            return new Strada.Core.SubscriptionToken(() => _handlers = ReactiveHandlers.Remove(_handlers, handler));
         }
 
         /// <summary>
@@ -190,26 +226,15 @@ namespace Strada.Core.Sync
             return token;
         }
 
+        /// <summary>
+        /// Removes <paramref name="handler"/>: the same delegate instance if it is subscribed,
+        /// otherwise an equal one (same method and target), so a method group passed again
+        /// is found (M03-09).
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Unsubscribe(Action<T> handler)
         {
-            var current = _handlers;
-            for (int i = current.Length - 1; i >= 0; i--)
-            {
-                if (!ReferenceEquals(current[i], handler)) continue;
-
-                if (current.Length == 1)
-                {
-                    _handlers = Array.Empty<Action<T>>();
-                    return;
-                }
-
-                var shrunk = new Action<T>[current.Length - 1];
-                Array.Copy(current, 0, shrunk, 0, i);
-                Array.Copy(current, i + 1, shrunk, i, current.Length - i - 1);
-                _handlers = shrunk;
-                return;
-            }
+            _handlers = ReactiveHandlers.RemoveMatching(_handlers, handler);
         }
 
         /// <summary>
@@ -321,13 +346,15 @@ namespace Strada.Core.Sync
             NotifyClear();
         }
 
-        public void OnAdd(Action<T> handler) => _addHandlers = AppendHandler(_addHandlers, handler);
-        public void OnRemove(Action<T> handler) => _removeHandlers = AppendHandler(_removeHandlers, handler);
-        public void OnClear(Action handler) => _clearHandlers = AppendHandler(_clearHandlers, handler);
+        public void OnAdd(Action<T> handler) => _addHandlers = ReactiveHandlers.Append(_addHandlers, handler);
+        public void OnRemove(Action<T> handler) => _removeHandlers = ReactiveHandlers.Append(_removeHandlers, handler);
+        public void OnClear(Action handler) => _clearHandlers = ReactiveHandlers.Append(_clearHandlers, handler);
 
-        public void OffAdd(Action<T> handler) => _addHandlers = RemoveHandler(_addHandlers, handler);
-        public void OffRemove(Action<T> handler) => _removeHandlers = RemoveHandler(_removeHandlers, handler);
-        public void OffClear(Action handler) => _clearHandlers = RemoveHandler(_clearHandlers, handler);
+        // By delegate equality as well as identity: OffAdd(OnItemAdded) passes a new delegate
+        // instance for the same method group, and a reference match never found it (M03-09).
+        public void OffAdd(Action<T> handler) => _addHandlers = ReactiveHandlers.RemoveMatching(_addHandlers, handler);
+        public void OffRemove(Action<T> handler) => _removeHandlers = ReactiveHandlers.RemoveMatching(_removeHandlers, handler);
+        public void OffClear(Action handler) => _clearHandlers = ReactiveHandlers.RemoveMatching(_clearHandlers, handler);
 
         private void NotifyAdd(T item)
         {
@@ -348,31 +375,6 @@ namespace Strada.Core.Sync
             var snapshot = _clearHandlers;
             for (int i = 0; i < snapshot.Length; i++)
                 snapshot[i]();
-        }
-
-        private static THandler[] AppendHandler<THandler>(THandler[] current, THandler handler)
-            where THandler : class
-        {
-            if (handler == null) throw new ArgumentNullException(nameof(handler));
-            var grown = new THandler[current.Length + 1];
-            Array.Copy(current, grown, current.Length);
-            grown[current.Length] = handler;
-            return grown;
-        }
-
-        private static THandler[] RemoveHandler<THandler>(THandler[] current, THandler handler)
-            where THandler : class
-        {
-            for (int i = current.Length - 1; i >= 0; i--)
-            {
-                if (!ReferenceEquals(current[i], handler)) continue;
-                if (current.Length == 1) return Array.Empty<THandler>();
-                var shrunk = new THandler[current.Length - 1];
-                Array.Copy(current, 0, shrunk, 0, i);
-                Array.Copy(current, i + 1, shrunk, i, current.Length - i - 1);
-                return shrunk;
-            }
-            return current;
         }
 
         public void Dispose()

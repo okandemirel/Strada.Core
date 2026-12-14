@@ -16,6 +16,11 @@ namespace Strada.Core.Sync
         // the free stack twice, and two entities then silently share one view.
         private readonly HashSet<TView> _pooled;
         private readonly List<TView> _active;
+        // Index-parallel with _active: the entity key each active view was spawned under.
+        // Despawn used to recompute the key from view.Entity, which Unbind resets to default:
+        // a view unbound before its Despawn left its entity's slot index behind, and
+        // Despawn(Entity) then despawned whichever view had since moved into that slot (M03-03).
+        private readonly List<long> _activeKeys;
         private readonly Dictionary<long, int> _entityToActiveIndex;
         private readonly GameObject _prefab;
         private readonly Transform _poolRoot;
@@ -51,6 +56,7 @@ namespace Strada.Core.Sync
             _available = new Stack<TView>(Math.Max(initialSize, 16));
             _pooled = new HashSet<TView>();
             _active = new List<TView>(Math.Max(initialSize, 16));
+            _activeKeys = new List<long>(Math.Max(initialSize, 16));
             _entityToActiveIndex = new Dictionary<long, int>(Math.Max(initialSize, 16));
 
             Prewarm(initialSize);
@@ -120,6 +126,7 @@ namespace Strada.Core.Sync
                 _entityToActiveIndex[entityKey] = _active.Count;
             }
             _active.Add(view);
+            _activeKeys.Add(entityKey);
 
             return view;
         }
@@ -162,14 +169,14 @@ namespace Strada.Core.Sync
 
             // O(1) removal using swap-remove pattern, but only once the mapped slot is confirmed
             // to hold THIS view: two views spawned for one entity share a key, and trusting the
-            // key blindly swap-removes the wrong element and drops a still-active view.
+            // key blindly swap-removes the wrong element and drops a still-active view. A view
+            // unbound beforehand reads a default Entity and falls back to the identity search.
             int index;
             if (_entityToActiveIndex.TryGetValue(entityKey, out int mapped)
                 && mapped < _active.Count
                 && ReferenceEquals(_active[mapped], view))
             {
                 index = mapped;
-                _entityToActiveIndex.Remove(entityKey);
             }
             else
             {
@@ -178,15 +185,23 @@ namespace Strada.Core.Sync
 
             if (index >= 0)
             {
+                // The key the view was spawned under, not the one its Entity reads now.
+                long spawnKey = _activeKeys[index];
+                if (_entityToActiveIndex.TryGetValue(spawnKey, out int slot) && slot == index)
+                    _entityToActiveIndex.Remove(spawnKey);
+
                 int lastIndex = _active.Count - 1;
                 if (index < lastIndex)
                 {
-                    // Swap with last element
-                    var lastView = _active[lastIndex];
-                    _active[index] = lastView;
-                    _entityToActiveIndex[GetEntityKey(lastView.Entity)] = index;
+                    // Swap with last element; its key moves with it.
+                    long lastKey = _activeKeys[lastIndex];
+                    _active[index] = _active[lastIndex];
+                    _activeKeys[index] = lastKey;
+                    if (_entityToActiveIndex.TryGetValue(lastKey, out int lastSlot) && lastSlot == lastIndex)
+                        _entityToActiveIndex[lastKey] = index;
                 }
                 _active.RemoveAt(lastIndex);
+                _activeKeys.RemoveAt(lastIndex);
             }
 
             if (_available.Count < _maxSize)
@@ -207,7 +222,8 @@ namespace Strada.Core.Sync
         public void Despawn(Entity entity)
         {
             var entityKey = GetEntityKey(entity);
-            if (_entityToActiveIndex.TryGetValue(entityKey, out int index) && index < _active.Count)
+            if (_entityToActiveIndex.TryGetValue(entityKey, out int index) && index < _active.Count
+                && _activeKeys[index] == entityKey)
             {
                 Despawn(_active[index]);
                 return;

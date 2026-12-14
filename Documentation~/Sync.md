@@ -43,7 +43,19 @@ Strada provides true Patterns-ECS integration through event-driven communication
 
 ### Sync Events
 
-ECS systems publish these events when entity state changes:
+The events below describe entity state changes. Core publishes them in one place only:
+`ECSAdapter` with `PublishSyncEvents = true` publishes them for the writes made through that
+adapter (`CreateEntity`, `DestroyEntity`, `AddComponent`, `SetComponent`, `RemoveComponent`)
+on the World's EventBus. It is off by default. A write made directly through the
+`EntityManager`, a system, a job or a command buffer publishes nothing; publish the event
+yourself there, as below. Either way the event must carry the live entity handle
+(`EntityManager.GetEntity(index)`): `EntityMediator.OnComponentChanged` compares the whole
+handle, index and version, so `new Entity(index, 0)` never matches a live entity.
+
+```csharp
+var adapter = new ECSAdapter(world) { PublishSyncEvents = true };
+adapter.SetComponent(entity, new Health { Current = 50, Max = 100 }); // publishes ComponentChanged<Health>
+```
 
 ```csharp
 using Strada.Core.Sync;
@@ -94,7 +106,7 @@ public class HealthSystem : SystemBase<Health>
         if (health.Current != oldHealth.Current)
         {
             _bus.Publish(new ComponentChanged<Health>(
-                new Entity(entity, 0),
+                EntityManager.GetEntity(entity), // the live handle, version included
                 oldHealth,
                 health
             ));
@@ -185,15 +197,20 @@ public abstract class EntityMediator<TView> : IDisposable where TView : View
 
 Manages EntityMediator lifecycle with pooling:
 
+Nothing updates a registry unless you ask for it. Create it with `autoUpdate: true` to have the
+Strada PlayerLoop run `UpdateAll` once per frame (bindings synced, then each mediator's
+`OnUpdate`) until the registry is disposed; otherwise call `SyncAll` or `UpdateAll` yourself.
+
 ```csharp
-// Setup
-var registry = new MediatorRegistry(container);
+// Setup: driven once per frame by the Strada PlayerLoop until disposed
+var registry = new MediatorRegistry(container, autoUpdate: true);
 
 // Create mediator for entity-view pair
 var mediator = registry.Create<PlayerHealthMediator, PlayerHealthView>(entity, view);
 
-// Sync all active mediators
-registry.SyncAll();
+// Or drive it yourself:
+registry.SyncAll();             // bindings only
+registry.UpdateAll(deltaTime);  // bindings, then OnUpdate
 
 // Release specific mediator (returns to pool)
 registry.Release<PlayerHealthMediator, PlayerHealthView>(mediator);
@@ -559,7 +576,7 @@ public class HealthSystem : SystemBase<Health>
         if (health.Current != old.Current)
         {
             _bus.Publish(new ComponentChanged<Health>(
-                new Entity(entity, 0), old, health));
+                EntityManager.GetEntity(entity), old, health));
         }
     }
 }

@@ -14,7 +14,34 @@ namespace Strada.Core.ECS.Archetypes
 
         private readonly EntityManager _entities;
         private readonly Dictionary<Type, IEntityDescriptor> _descriptors = new(32);
-        private readonly Dictionary<Type, List<Entity>> _entitiesByArchetype = new(32);
+        private readonly Dictionary<Type, Tracked> _entitiesByArchetype = new(32);
+
+        /// <summary>
+        /// One archetype's tracking list and the snapshot <see cref="GetEntities{T}()"/> hands out.
+        /// </summary>
+        /// <remarks>
+        /// GetEntities used to return the list itself, and the lazy sweep run by
+        /// DestroyEntity&lt;T&gt; (and by any count read from a destroy callback) compacts it in
+        /// place: a caller destroying "every enemy" by index stopped halfway, and a foreach threw
+        /// (M02-02). The snapshot is a separate array that is never written once handed out; it is
+        /// rebuilt on the first read after the list changes, so reading it every frame allocates
+        /// only when the archetype's membership changed. GetEntities&lt;T&gt;(List) copies without
+        /// allocating at all.
+        /// </remarks>
+        private sealed class Tracked
+        {
+            public readonly List<Entity> Entities = new(256);
+            public Entity[] Snapshot;
+
+            public Entity[] GetSnapshot()
+                => Snapshot ??= Entities.Count == 0 ? Array.Empty<Entity>() : Entities.ToArray();
+
+            public void Add(Entity entity)
+            {
+                Entities.Add(entity);
+                Snapshot = null;
+            }
+        }
 
         // The tracking lists are a cache of entity handles, not the source of truth: an entity
         // created here can be destroyed through EntityManager.DestroyEntity or World.DestroyEntity,
@@ -54,14 +81,14 @@ namespace Strada.Core.ECS.Archetypes
         /// dictionary, so those entities were never destroyed and kept their EntityManager slot
         /// and every component they held for the lifetime of the World.
         /// </remarks>
-        private List<Entity> EnsureTrackingList(Type archetype)
+        private Tracked EnsureTrackingList(Type archetype)
         {
-            if (!_entitiesByArchetype.TryGetValue(archetype, out var list))
+            if (!_entitiesByArchetype.TryGetValue(archetype, out var tracked))
             {
-                list = new List<Entity>(256);
-                _entitiesByArchetype[archetype] = list;
+                tracked = new Tracked();
+                _entitiesByArchetype[archetype] = tracked;
             }
-            return list;
+            return tracked;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -159,16 +186,36 @@ namespace Strada.Core.ECS.Archetypes
             SweepIfBacklogged();
         }
 
+        /// <summary>
+        /// A snapshot of the live entities of archetype <typeparamref name="T"/>. Creating or
+        /// destroying entities afterwards does not change it, so it can be walked while doing so.
+        /// </summary>
         public IReadOnlyList<Entity> GetEntities<T>() where T : IEntityDescriptor
         {
             SweepIfStale();
-            return _entitiesByArchetype.TryGetValue(typeof(T), out var list) ? list : Array.Empty<Entity>();
+            return _entitiesByArchetype.TryGetValue(typeof(T), out var tracked) ? tracked.GetSnapshot() : Array.Empty<Entity>();
+        }
+
+        /// <summary>
+        /// Replaces the contents of <paramref name="results"/> with the live entities of archetype
+        /// <typeparamref name="T"/>: the allocation-free form of <see cref="GetEntities{T}()"/>
+        /// for a caller that reads every frame and owns the list.
+        /// </summary>
+        public void GetEntities<T>(List<Entity> results) where T : IEntityDescriptor
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            SweepIfStale();
+            results.Clear();
+            if (!_entitiesByArchetype.TryGetValue(typeof(T), out var tracked)) return;
+            var entities = tracked.Entities;
+            for (int i = 0; i < entities.Count; i++)
+                results.Add(entities[i]);
         }
 
         public int GetEntityCount<T>() where T : IEntityDescriptor
         {
             SweepIfStale();
-            return _entitiesByArchetype.TryGetValue(typeof(T), out var list) ? list.Count : 0;
+            return _entitiesByArchetype.TryGetValue(typeof(T), out var tracked) ? tracked.Entities.Count : 0;
         }
 
         /// <summary>
@@ -197,8 +244,9 @@ namespace Strada.Core.ECS.Archetypes
             _lastSweptDestroyVersion = _entities.DestroyVersion;
 
             int live = 0;
-            foreach (var list in _entitiesByArchetype.Values)
+            foreach (var tracked in _entitiesByArchetype.Values)
             {
+                var list = tracked.Entities;
                 int write = 0;
                 for (int read = 0; read < list.Count; read++)
                 {
@@ -208,7 +256,10 @@ namespace Strada.Core.ECS.Archetypes
                     list[write++] = entity;
                 }
                 if (write < list.Count)
+                {
                     list.RemoveRange(write, list.Count - write);
+                    tracked.Snapshot = null;
+                }
                 live += write;
             }
             _trackedCount = live;
@@ -221,14 +272,25 @@ namespace Strada.Core.ECS.Archetypes
 
         public void Clear()
         {
-            foreach (var list in _entitiesByArchetype.Values)
+            foreach (var tracked in _entitiesByArchetype.Values)
             {
-                foreach (var entity in list)
-                    _entities.DestroyEntity(entity);
-                list.Clear();
+                // Detached before anything is destroyed: a destroy callback that reads this
+                // manager runs the lazy sweep, which used to compact the list being walked here
+                // and throw (M02-02). The walk goes over the snapshot instead.
+                var entities = tracked.GetSnapshot();
+                tracked.Entities.Clear();
+                tracked.Snapshot = null;
+                for (int i = 0; i < entities.Length; i++)
+                    _entities.DestroyEntity(entities[i]);
             }
-            _trackedCount = 0;
-            _lastSweptDestroyVersion = _entities.DestroyVersion;
+
+            // Entities a callback created during the walk are tracked and kept.
+            int live = 0;
+            foreach (var tracked in _entitiesByArchetype.Values)
+                live += tracked.Entities.Count;
+            _trackedCount = live;
+            if (live == 0)
+                _lastSweptDestroyVersion = _entities.DestroyVersion;
         }
 
         public void Dispose()

@@ -9,7 +9,14 @@ namespace Strada.Core.Sync
 {
     public sealed class ViewRegistry : IDisposable
     {
+        // An entity can have one view per pool, and PoolManager shares this registry across all
+        // of its per-type pools (a CharacterView and a HealthBarView for the same entity). The
+        // map holds the most recently registered view of each entity; the others are chained
+        // from it, newest first, through _nextSameEntity. Keeping a single slot per entity made
+        // the second view hide the first, and unregistering either one removed the other's
+        // mapping (M03-02). A chain costs nothing for the usual single view per entity.
         private readonly Dictionary<long, EntityView> _entityToView = new(256);
+        private readonly Dictionary<EntityView, EntityView> _nextSameEntity = new(16, ViewIdentityComparer.Instance);
         // Keyed on managed identity. UnityEngine.Object's Equals treats any two destroyed
         // objects as equal, so the default comparer can collapse distinct dead views onto one
         // another and remove the wrong entry.
@@ -147,15 +154,64 @@ namespace Strada.Core.Sync
             }
 
             var key = GetEntityKey(entity);
-            // Re-registering a view under a different entity has to drop its previous key,
-            // or _entityToView keeps resolving the old entity to this view forever.
-            if (_viewToKey.TryGetValue(view, out var previousKey) && previousKey != key)
-                _entityToView.Remove(previousKey);
+            if (_viewToKey.TryGetValue(view, out var previousKey))
+            {
+                if (previousKey == key)
+                {
+                    // Registering an existing view again makes it the entity's view again, as a
+                    // plain overwrite did before; membership does not change.
+                    if (_entityToView.TryGetValue(key, out var currentHead) && !ReferenceEquals(currentHead, view))
+                    {
+                        Unlink(view, key);
+                        _nextSameEntity[view] = _entityToView[key];
+                        _entityToView[key] = view;
+                        _viewToKey[view] = key;
+                    }
+                    if (_allViews.Add(view))
+                        MembershipChanged();
+                    return;
+                }
+                // Re-registering a view under a different entity has to drop its previous key,
+                // or the old entity keeps resolving to this view forever.
+                Unlink(view, previousKey);
+            }
 
+            if (_entityToView.TryGetValue(key, out var head))
+                _nextSameEntity[view] = head;
             _entityToView[key] = view;
             _viewToKey[view] = key;
             if (_allViews.Add(view))
                 MembershipChanged();
+        }
+
+        // Takes view out of the chain of the entity it was registered under. ReferenceEquals
+        // throughout: a destroyed view compares equal to null under UnityEngine.Object's ==.
+        private void Unlink(EntityView view, long key)
+        {
+            _viewToKey.Remove(view);
+            _nextSameEntity.TryGetValue(view, out var next);
+            _nextSameEntity.Remove(view);
+
+            if (!_entityToView.TryGetValue(key, out var head))
+                return;
+            if (ReferenceEquals(head, view))
+            {
+                if (ReferenceEquals(next, null)) _entityToView.Remove(key);
+                else _entityToView[key] = next;
+                return;
+            }
+
+            var previous = head;
+            while (_nextSameEntity.TryGetValue(previous, out var current))
+            {
+                if (ReferenceEquals(current, view))
+                {
+                    if (ReferenceEquals(next, null)) _nextSameEntity.Remove(previous);
+                    else _nextSameEntity[previous] = next;
+                    return;
+                }
+                previous = current;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -169,10 +225,7 @@ namespace Strada.Core.Sync
             if (ReferenceEquals(view, null)) return;
 
             if (_viewToKey.TryGetValue(view, out var key))
-            {
-                _entityToView.Remove(key);
-                _viewToKey.Remove(view);
-            }
+                Unlink(view, key);
 
             if (_allViews.Remove(view))
             {
@@ -180,33 +233,59 @@ namespace Strada.Core.Sync
             }
         }
 
+        /// <summary>Unregisters every view registered for <paramref name="entity"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Unregister(Entity entity)
         {
             if (_disposed) return;
 
             var key = GetEntityKey(entity);
-            if (_entityToView.TryGetValue(key, out var view))
+            if (!_entityToView.TryGetValue(key, out var view))
+                return;
+            _entityToView.Remove(key);
+
+            bool changed = false;
+            while (!ReferenceEquals(view, null))
             {
-                _entityToView.Remove(key);
                 _viewToKey.Remove(view);
-                if (_allViews.Remove(view))
-                {
-                    MembershipChanged();
-                }
+                _nextSameEntity.TryGetValue(view, out var next);
+                _nextSameEntity.Remove(view);
+                changed |= _allViews.Remove(view);
+                view = next;
             }
+            if (changed)
+                MembershipChanged();
         }
 
+        // The first view of type T in the entity's chain, newest first.
+        private bool FindView<T>(Entity entity, out T view) where T : EntityView
+        {
+            _entityToView.TryGetValue(GetEntityKey(entity), out var current);
+            while (!ReferenceEquals(current, null))
+            {
+                if (current is T typed)
+                {
+                    view = typed;
+                    return true;
+                }
+                _nextSameEntity.TryGetValue(current, out current);
+            }
+            view = null;
+            return false;
+        }
+
+        /// <summary>The most recently registered view of <paramref name="entity"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public EntityView GetView(Entity entity)
         {
             return _entityToView.TryGetValue(GetEntityKey(entity), out var view) ? view : null;
         }
 
+        /// <summary>The most recently registered view of <paramref name="entity"/> that is a <typeparamref name="T"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public T GetView<T>(Entity entity) where T : EntityView
         {
-            return _entityToView.TryGetValue(GetEntityKey(entity), out var view) ? view as T : null;
+            return FindView<T>(entity, out var view) ? view : null;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -218,14 +297,8 @@ namespace Strada.Core.Sync
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGetView<T>(Entity entity, out T view) where T : EntityView
         {
-            if (_entityToView.TryGetValue(GetEntityKey(entity), out var baseView))
-            {
-                view = baseView as T;
-                return view != null;
-            }
-
-            view = null;
-            return false;
+            // != null, as before: a view whose GameObject was destroyed reports false.
+            return FindView(entity, out view) && view != null;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -279,6 +352,7 @@ namespace Strada.Core.Sync
             }
 
             _entityToView.Clear();
+            _nextSameEntity.Clear();
             _viewToKey.Clear();
             _allViews.Clear();
             MembershipChanged();
