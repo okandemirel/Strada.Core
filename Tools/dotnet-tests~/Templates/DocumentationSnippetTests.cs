@@ -10,6 +10,7 @@ namespace Strada.Core.DotnetTests.Templates
 {
     /// <summary>
     /// DOC-01: the messaging examples in README.md and Documentation~/Messaging.md compile
+    /// (and, since Faz 2, the allocation-free query samples in Documentation~/ECS.md)
     /// against the real Strada.Core.dll. They used to name a MessageBus, RegisterCommandHandler
     /// and pooled ICommand objects that do not exist. Each sample is a fenced csharp block
     /// that starts with a marker comment; top-level type declarations are hoisted and the
@@ -26,7 +27,7 @@ namespace Strada.Core.DotnetTests.Templates
         static readonly string[] Documents =
         {
             "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md",
-            "Documentation~/DI.md", "Documentation~/TimerService.md", "Documentation~/Sync.md", "Documentation~/StateMachine.md",
+            "Documentation~/DI.md", "Documentation~/TimerService.md", "Documentation~/Sync.md", "Documentation~/StateMachine.md", "Documentation~/ECS.md",
         };
 
         static string RepoRoot()

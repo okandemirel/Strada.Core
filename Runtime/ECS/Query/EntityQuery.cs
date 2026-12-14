@@ -45,6 +45,35 @@ namespace Strada.Core.ECS.Query
             }
         }
 
+        /// <summary>
+        /// State-carrying form: <paramref name="state"/> is handed to <paramref name="action"/> by
+        /// reference for every entity, so a lambda that captures nothing (no locals, no
+        /// <c>this</c>) is cached by the compiler and the call allocates nothing. Changes the
+        /// callback makes to the state are visible to the caller afterwards. The loop is the
+        /// delegate overload’s above, line for line.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ForEach<TState>(ref TState state, QueryDelegateWithState<TState, T1> action)
+        {
+            ref var sparseSet = ref _storage1.GetSparseSet();
+            int count = sparseSet.Count;
+
+            unsafe
+            {
+                int* entities = sparseSet.GetDenseEntityPtr();
+                T1* data = sparseSet.GetDataPtr();
+                int guard = sparseSet.StructuralVersion;
+
+                for (int i = 0; i < count; i++)
+                {
+                    if (i >= sparseSet.Count) break;
+
+                    action(ref state, entities[i], ref data[i]);
+                    QueryGuard.Check(guard, sparseSet.StructuralVersion);
+                }
+            }
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEachReadOnly(QueryDelegateReadOnly<T1> action)
         {
@@ -174,6 +203,69 @@ namespace Strada.Core.ECS.Query
                             continue;
 
                         action(entityIndex, ref data1[idx1], ref data2[i]);
+
+                        QueryGuard.Check(guard1, set1.StructuralVersion);
+                        QueryGuard.Check(guard2, set2.StructuralVersion);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// State-carrying form: <paramref name="state"/> is handed to <paramref name="action"/> by
+        /// reference for every entity, so a lambda that captures nothing (no locals, no
+        /// <c>this</c>) is cached by the compiler and the call allocates nothing. Changes the
+        /// callback makes to the state are visible to the caller afterwards. The loop is the
+        /// delegate overload’s above, line for line.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ForEach<TState>(ref TState state, QueryDelegateWithState<TState, T1, T2> action)
+        {
+            ref var set1 = ref _storage1.GetSparseSet();
+            ref var set2 = ref _storage2.GetSparseSet();
+
+            unsafe
+            {
+                T1* data1 = set1.GetDataPtr();
+                T2* data2 = set2.GetDataPtr();
+                int guard1 = set1.StructuralVersion;
+                int guard2 = set2.StructuralVersion;
+
+                if (set1.Count <= set2.Count)
+                {
+                    int* entities = set1.GetDenseEntityPtr();
+                    int count = set1.Count;
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (i >= set1.Count) break;
+
+                        int entityIndex = entities[i];
+                        int idx2 = set2.GetDenseIndex(entityIndex);
+                        if (idx2 < 0)
+                            continue;
+
+                        action(ref state, entityIndex, ref data1[i], ref data2[idx2]);
+
+                        QueryGuard.Check(guard1, set1.StructuralVersion);
+                        QueryGuard.Check(guard2, set2.StructuralVersion);
+                    }
+                }
+                else
+                {
+                    int* entities = set2.GetDenseEntityPtr();
+                    int count = set2.Count;
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (i >= set2.Count) break;
+
+                        int entityIndex = entities[i];
+                        int idx1 = set1.GetDenseIndex(entityIndex);
+                        if (idx1 < 0)
+                            continue;
+
+                        action(ref state, entityIndex, ref data1[idx1], ref data2[i]);
 
                         QueryGuard.Check(guard1, set1.StructuralVersion);
                         QueryGuard.Check(guard2, set2.StructuralVersion);
@@ -354,6 +446,99 @@ namespace Strada.Core.ECS.Query
         }
 
         /// <summary>
+        /// State-carrying form: <paramref name="state"/> is handed to <paramref name="action"/> by
+        /// reference for every entity, so a lambda that captures nothing (no locals, no
+        /// <c>this</c>) is cached by the compiler and the call allocates nothing. Changes the
+        /// callback makes to the state are visible to the caller afterwards. The loop is the
+        /// delegate overload’s above, line for line.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ForEach<TState>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3> action)
+        {
+            ref var set1 = ref _storage1.GetSparseSet();
+            ref var set2 = ref _storage2.GetSparseSet();
+            ref var set3 = ref _storage3.GetSparseSet();
+
+            int count1 = set1.Count;
+            int count2 = set2.Count;
+            int count3 = set3.Count;
+
+            unsafe
+            {
+                T1* data1 = set1.GetDataPtr();
+                T2* data2 = set2.GetDataPtr();
+                T3* data3 = set3.GetDataPtr();
+                int guard1 = set1.StructuralVersion;
+                int guard2 = set2.StructuralVersion;
+                int guard3 = set3.StructuralVersion;
+
+                if (count1 <= count2 && count1 <= count3)
+                {
+                    int* entities = set1.GetDenseEntityPtr();
+
+                    for (int i = 0; i < count1; i++)
+                    {
+                        if (i >= set1.Count) break;
+
+                        int entityIndex = entities[i];
+                        int idx2 = set2.GetDenseIndex(entityIndex);
+                        int idx3 = set3.GetDenseIndex(entityIndex);
+                        if (idx2 < 0 || idx3 < 0)
+                            continue;
+
+                        action(ref state, entityIndex, ref data1[i], ref data2[idx2], ref data3[idx3]);
+
+                        QueryGuard.Check(guard1, set1.StructuralVersion);
+                        QueryGuard.Check(guard2, set2.StructuralVersion);
+                        QueryGuard.Check(guard3, set3.StructuralVersion);
+                    }
+                }
+                else if (count2 <= count3)
+                {
+                    int* entities = set2.GetDenseEntityPtr();
+
+                    for (int i = 0; i < count2; i++)
+                    {
+                        if (i >= set2.Count) break;
+
+                        int entityIndex = entities[i];
+                        int idx1 = set1.GetDenseIndex(entityIndex);
+                        int idx3 = set3.GetDenseIndex(entityIndex);
+                        if (idx1 < 0 || idx3 < 0)
+                            continue;
+
+                        action(ref state, entityIndex, ref data1[idx1], ref data2[i], ref data3[idx3]);
+
+                        QueryGuard.Check(guard1, set1.StructuralVersion);
+                        QueryGuard.Check(guard2, set2.StructuralVersion);
+                        QueryGuard.Check(guard3, set3.StructuralVersion);
+                    }
+                }
+                else
+                {
+                    int* entities = set3.GetDenseEntityPtr();
+
+                    for (int i = 0; i < count3; i++)
+                    {
+                        if (i >= set3.Count) break;
+
+                        int entityIndex = entities[i];
+                        int idx1 = set1.GetDenseIndex(entityIndex);
+                        int idx2 = set2.GetDenseIndex(entityIndex);
+                        if (idx1 < 0 || idx2 < 0)
+                            continue;
+
+                        action(ref state, entityIndex, ref data1[idx1], ref data2[idx2], ref data3[i]);
+
+                        QueryGuard.Check(guard1, set1.StructuralVersion);
+                        QueryGuard.Check(guard2, set2.StructuralVersion);
+                        QueryGuard.Check(guard3, set3.StructuralVersion);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Struct-typed alternative to the delegate overload: no closure allocation, and the
         /// job body inlines into the loop. See the one-component overload for why.
         /// </summary>
@@ -449,5 +634,19 @@ namespace Strada.Core.ECS.Query
     public delegate void QueryDelegate<T1, T2>(int entityIndex, ref T1 c1, ref T2 c2)
         where T1 : unmanaged where T2 : unmanaged;
     public delegate void QueryDelegate<T1, T2, T3>(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3)
+        where T1 : unmanaged where T2 : unmanaged where T3 : unmanaged;
+
+    /// <summary>
+    /// Per-entity callback of the state-carrying <c>ForEach</c> overloads: the caller's state
+    /// comes in by reference, so the callback needs to capture nothing and a non-capturing
+    /// lambda is allocated once, by the compiler, not on every call.
+    /// </summary>
+    public delegate void QueryDelegateWithState<TState, T1>(ref TState state, int entityIndex, ref T1 c1)
+        where T1 : unmanaged;
+
+    public delegate void QueryDelegateWithState<TState, T1, T2>(ref TState state, int entityIndex, ref T1 c1, ref T2 c2)
+        where T1 : unmanaged where T2 : unmanaged;
+
+    public delegate void QueryDelegateWithState<TState, T1, T2, T3>(ref TState state, int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3)
         where T1 : unmanaged where T2 : unmanaged where T3 : unmanaged;
 }

@@ -21,21 +21,100 @@ namespace Strada.Core.Sync
         private readonly EntityManager _entityManager;
         private readonly IContainer _container;
         private bool _disposed;
-        private List<EntityView> _allViewsCache;
-        private bool _cacheInvalid = true;
+
+        // Bumped by every membership change.
+        private int _membershipVersion;
+
+        // What AllViews hands out: a list that is never changed once handed out, rebuilt (a new
+        // list) on the first read after a membership change, as before. A caller may keep it
+        // and iterate it while views come and go. The registry drops its own reference on every
+        // membership change, so a removed view is not kept alive by an unread snapshot.
+        private List<EntityView> _publicSnapshot;
+
+        // What the sync passes walk, separate from the public snapshot: one reusable buffer
+        // per nesting depth, refilled in place (one HashSet.CopyTo) when membership changed.
+        // A handler may change membership and run a nested pass; the nested pass refills the
+        // next depth's buffer and the outer pass keeps walking its own. Warmed, a pass
+        // allocates nothing; a fresh List per membership change did, every frame with one
+        // spawn per frame (M03-12).
+        private EntityView[][] _passItems = new EntityView[2][];
+        private int[] _passLength = new int[2];
+        private int[] _passVersion = { -1, -1 };
+        private int _passDepth;
 
         public int ViewCount => _allViews.Count;
+
         public IReadOnlyList<EntityView> AllViews
         {
             get
             {
-                if (_cacheInvalid || _allViewsCache == null)
-                {
-                    _allViewsCache = new List<EntityView>(_allViews);
-                    _cacheInvalid = false;
-                }
-                return _allViewsCache;
+                return _publicSnapshot ??= new List<EntityView>(_allViews);
             }
+        }
+
+        /// <summary>
+        /// Replaces the contents of <paramref name="buffer"/> with the registered views: the
+        /// allocation-free alternative to <see cref="AllViews"/> for a caller that iterates
+        /// every frame and owns the list.
+        /// </summary>
+        public void CopyViewsTo(List<EntityView> buffer)
+        {
+            if (buffer == null) throw new ArgumentNullException(nameof(buffer));
+            buffer.Clear();
+            foreach (var view in _allViews)
+                buffer.Add(view);
+        }
+
+        private void MembershipChanged()
+        {
+            _membershipVersion++;
+            _publicSnapshot = null;
+        }
+
+        // A nested pass's buffer is emptied (its capacity kept) when that pass ends: nested
+        // passes are rare, and a buffer no pass reads again would otherwise keep every view it
+        // last held alive. The outermost buffer is refilled by the next ordinary pass. Only the
+        // pass that just ended walks this buffer, so clearing it cannot disturb another one.
+        private void EndPass()
+        {
+            int depth = --_passDepth;
+            if (depth == 0) return;
+            int length = _passLength[depth];
+            if (length > 0)
+                Array.Clear(_passItems[depth], 0, length);
+            _passLength[depth] = 0;
+            _passVersion[depth] = -1;
+        }
+
+        // The buffer for a pass at the current depth, filled for the current membership.
+        private EntityView[] PassBuffer(out int count)
+        {
+            int depth = _passDepth;
+            if (depth >= _passItems.Length)
+            {
+                int size = _passItems.Length * 2;
+                Array.Resize(ref _passItems, size);
+                Array.Resize(ref _passLength, size);
+                int old = _passVersion.Length;
+                Array.Resize(ref _passVersion, size);
+                for (int i = old; i < size; i++) _passVersion[i] = -1;
+            }
+
+            var items = _passItems[depth];
+            if (_passVersion[depth] != _membershipVersion || items == null)
+            {
+                int n = _allViews.Count;
+                if (items == null || items.Length < n)
+                    items = _passItems[depth] = new EntityView[Math.Max(Math.Max(n, 16), items == null ? 0 : items.Length * 2)];
+                _allViews.CopyTo(items);
+                // Drop the references past the new end, so a removed view is not kept alive.
+                if (_passLength[depth] > n)
+                    Array.Clear(items, n, _passLength[depth] - n);
+                _passLength[depth] = n;
+                _passVersion[depth] = _membershipVersion;
+            }
+            count = _passLength[depth];
+            return items;
         }
 
         public ViewRegistry(EntityManager entityManager, IContainer container)
@@ -75,8 +154,8 @@ namespace Strada.Core.Sync
 
             _entityToView[key] = view;
             _viewToKey[view] = key;
-            _allViews.Add(view);
-            _cacheInvalid = true;
+            if (_allViews.Add(view))
+                MembershipChanged();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -97,7 +176,7 @@ namespace Strada.Core.Sync
 
             if (_allViews.Remove(view))
             {
-                _cacheInvalid = true;
+                MembershipChanged();
             }
         }
 
@@ -113,7 +192,7 @@ namespace Strada.Core.Sync
                 _viewToKey.Remove(view);
                 if (_allViews.Remove(view))
                 {
-                    _cacheInvalid = true;
+                    MembershipChanged();
                 }
             }
         }
@@ -158,22 +237,34 @@ namespace Strada.Core.Sync
         public void SyncAll()
         {
             // Iterate the snapshot, not the live set: a sync handler is allowed to spawn or
-            // despawn views, which mutates _allViews and throws mid-enumeration. The snapshot
-            // is only rebuilt when membership actually changes (see _cacheInvalid), so this
-            // costs nothing per frame.
-            var views = AllViews;
-            for (int i = 0; i < views.Count; i++)
+            // despawn views, which mutates _allViews and throws mid-enumeration. The pass buffer
+            // is refilled in place only when membership changed, and never while a pass is
+            // walking it (see PassBuffer), so this allocates nothing per frame.
+            var views = PassBuffer(out int count);
+            _passDepth++;
+            try
             {
-                views[i].SyncBindings();
+                for (int i = 0; i < count; i++)
+                    views[i].SyncBindings();
+            }
+            finally
+            {
+                EndPass();
             }
         }
 
         public void ForceSyncAll()
         {
-            var views = AllViews;
-            for (int i = 0; i < views.Count; i++)
+            var views = PassBuffer(out int count);
+            _passDepth++;
+            try
             {
-                views[i].ForceSyncBindings();
+                for (int i = 0; i < count; i++)
+                    views[i].ForceSyncBindings();
+            }
+            finally
+            {
+                EndPass();
             }
         }
 
@@ -190,7 +281,7 @@ namespace Strada.Core.Sync
             _entityToView.Clear();
             _viewToKey.Clear();
             _allViews.Clear();
-            _cacheInvalid = true;
+            MembershipChanged();
         }
 
         public void Dispose()

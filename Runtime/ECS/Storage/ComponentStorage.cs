@@ -192,6 +192,13 @@ namespace Strada.Core.ECS.Storage
 
         public bool Remove(int entityIndex)
         {
+            // Membership first. DestroyEntity calls Remove on every storage, and completing
+            // first made destroying ANY entity wait for every storage's jobs — a main-thread
+            // sync point on jobs over components the entity does not even have (M02-05).
+            // Reading the sparse array while a job runs is safe: jobs write component data
+            // only, never membership, which changes on the main thread alone.
+            if (!_sparseSet.Contains(entityIndex))
+                return false;
             CompletePendingJobs();
             return _sparseSet.Remove(entityIndex);
         }

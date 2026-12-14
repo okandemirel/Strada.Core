@@ -223,5 +223,53 @@ namespace Strada.Core.ECS.Query
             where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent
             where T7 : unmanaged, IComponent where T8 : unmanaged, IComponent
             => em.Query().Select<T1, T2, T3, T4, T5, T6, T7, T8>().ForEach(action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1> action)
+            where T1 : unmanaged, IComponent
+            => em.Query().Select<T1>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent
+            => em.Query().Select<T1, T2>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2, T3>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2, T3> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent
+            => em.Query().Select<T1, T2, T3>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2, T3, T4>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent
+            => em.Query().Select<T1, T2, T3, T4>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2, T3, T4, T5>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent
+            => em.Query().Select<T1, T2, T3, T4, T5>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2, T3, T4, T5, T6>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5, T6> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent
+            => em.Query().Select<T1, T2, T3, T4, T5, T6>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2, T3, T4, T5, T6, T7>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5, T6, T7> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent where T7 : unmanaged, IComponent
+            => em.Query().Select<T1, T2, T3, T4, T5, T6, T7>().ForEach(ref state, action);
+
+        /// <summary>State-carrying <c>ForEach</c>: no closure, no allocation. See <see cref="QueryDelegateWithState{TState, T1}"/>.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void ForEach<TState, T1, T2, T3, T4, T5, T6, T7, T8>(this EntityManager em, ref TState state, QueryDelegateWithState<TState, T1, T2, T3, T4, T5, T6, T7, T8> action)
+            where T1 : unmanaged, IComponent where T2 : unmanaged, IComponent where T3 : unmanaged, IComponent where T4 : unmanaged, IComponent where T5 : unmanaged, IComponent where T6 : unmanaged, IComponent where T7 : unmanaged, IComponent where T8 : unmanaged, IComponent
+            => em.Query().Select<T1, T2, T3, T4, T5, T6, T7, T8>().ForEach(ref state, action);
     }
 }

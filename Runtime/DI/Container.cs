@@ -47,10 +47,23 @@ namespace Strada.Core.DI
         private int _registeredCount;
         private volatile bool _disposed;
 
-        // Scopes handed out by CreateScope. Held weakly so a scope the caller forgot to dispose
-        // does not keep its object graph alive for the container's lifetime; entries are removed
-        // eagerly when the scope disposes itself, so the list stays bounded by live scopes.
-        private readonly List<WeakReference<ContainerScope>> _scopes = new List<WeakReference<ContainerScope>>();
+        // Scopes handed out by CreateScope and not yet disposed, oldest first. Each occupies a
+        // tracking slot: a REUSABLE weak reference (so a scope the caller forgets stays
+        // collectable, with its instances) linked by index into a live list. A scope knows its
+        // slot, so its Dispose unlinks it in O(1) and returns the slot, weak reference and all,
+        // to a free list. Slots whose scope was collected undisposed are reclaimed by a sweep
+        // that runs only when the free list is empty, before the arrays grow. Warmed, creating
+        // and disposing a scope allocates no bookkeeping at all; a List of a new WeakReference
+        // per scope, removed in O(live scopes), did (M01-12). All of it guarded by _lock.
+        private WeakReference<ContainerScope>[] _slotRefs = Array.Empty<WeakReference<ContainerScope>>();
+        private int[] _slotPrev = Array.Empty<int>(), _slotNext = Array.Empty<int>();
+        private int _liveHead = -1, _liveTail = -1, _freeHead = -1;
+
+        // Registration index -> dense slot among the Scoped registrations (-1 otherwise), so a
+        // scope's instance array is sized by the scoped registrations alone. Derived from
+        // _lifetimes on the first CreateScope rather than in the build.
+        private int[] _scopedSlots;
+        private int _scopedCount;
 
         // Factory delegates currently executing on this thread. A factory delegate is opaque to
         // ContainerBuilder's build-time cycle detection, so a cycle between two factory
@@ -176,9 +189,9 @@ namespace Strada.Core.DI
         public IContainerScope CreateScope()
         {
             if (_disposed) ThrowDisposed();
-            var scope = new ContainerScope(this, _factories, _scopedFactories, _lifetimes, _typeIdToIndex, _maxTypeId, _singletons);
-            var handle = new WeakReference<ContainerScope>(scope);
-            scope.AttachOwnerHandle(handle);
+            var scopedSlots = Volatile.Read(ref _scopedSlots) ?? BuildScopedSlots();
+            var scope = new ContainerScope(this, _factories, _scopedFactories, _lifetimes, _typeIdToIndex, _maxTypeId, _singletons,
+                scopedSlots, _scopedCount);
             // The disposed check and the registration are one atomic step: with the check
             // outside the lock, a Dispose that ran in between had already walked the
             // outstanding scopes, and this one stayed alive, resolving scoped services from
@@ -187,7 +200,7 @@ namespace Strada.Core.DI
             lock (_lock)
             {
                 dead = _disposed;
-                if (!dead) _scopes.Add(handle);
+                if (!dead) LinkScope(scope);
             }
             if (dead)
             {
@@ -197,29 +210,124 @@ namespace Strada.Core.DI
             return scope;
         }
 
-        // Called by ContainerScope.Dispose so a long-lived container does not accumulate one dead
-        // WeakReference per scope it ever created.
-        internal void UnregisterScope(WeakReference<ContainerScope> handle)
+        // Idempotent: two threads racing here compute the same map, and the count is written
+        // before the array is published, so a reader that sees the array sees the count.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private int[] BuildScopedSlots()
         {
-            if (handle == null) return;
-            lock (_lock) _scopes.Remove(handle);
+            var slots = new int[_lifetimes.Length];
+            int count = 0;
+            for (int i = 0; i < slots.Length; i++)
+                slots[i] = _lifetimes[i] == Lifetime.Scoped ? count++ : -1;
+            _scopedCount = count;
+            Volatile.Write(ref _scopedSlots, slots);
+            return slots;
+        }
+
+        // All of the slot bookkeeping below runs under _lock.
+        private void LinkScope(ContainerScope scope)
+        {
+            if (_freeHead < 0)
+            {
+                int freed = ReclaimCollectedSlots();
+                if (_freeHead < 0 || freed < _slotRefs.Length / 4)
+                    GrowSlots();
+            }
+            int slot = _freeHead;
+            _freeHead = _slotNext[slot];
+            var weak = _slotRefs[slot];
+            if (weak == null) _slotRefs[slot] = new WeakReference<ContainerScope>(scope);
+            else weak.SetTarget(scope);
+            _slotPrev[slot] = _liveTail;
+            _slotNext[slot] = -1;
+            if (_liveTail >= 0) _slotNext[_liveTail] = slot;
+            else _liveHead = slot;
+            _liveTail = slot;
+            scope.TrackingSlot = slot;
+        }
+
+        private void ReleaseSlot(int slot)
+        {
+            int prev = _slotPrev[slot], next = _slotNext[slot];
+            if (prev >= 0) _slotNext[prev] = next; else _liveHead = next;
+            if (next >= 0) _slotPrev[next] = prev; else _liveTail = prev;
+            _slotRefs[slot].SetTarget(null);
+            _slotPrev[slot] = -1;
+            _slotNext[slot] = _freeHead;
+            _freeHead = slot;
+        }
+
+        // Frees the slots of scopes that were collected without being disposed. Called only
+        // when no slot is free, and the arrays grow unless it freed a quarter of them, so the
+        // sweep's O(slots) cost is paid at most once per that many CreateScope calls.
+        private int ReclaimCollectedSlots()
+        {
+            int freed = 0;
+            for (int slot = _liveHead; slot >= 0;)
+            {
+                int next = _slotNext[slot];
+                if (!_slotRefs[slot].TryGetTarget(out _))
+                {
+                    ReleaseSlot(slot);
+                    freed++;
+                }
+                slot = next;
+            }
+            return freed;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void GrowSlots()
+        {
+            int old = _slotRefs.Length;
+            int size = Math.Max(8, old * 2);
+            Array.Resize(ref _slotRefs, size);
+            Array.Resize(ref _slotPrev, size);
+            Array.Resize(ref _slotNext, size);
+            for (int i = size - 1; i >= old; i--)
+            {
+                _slotPrev[i] = -1;
+                _slotNext[i] = _freeHead;
+                _freeHead = i;
+            }
+        }
+
+        // Called by ContainerScope.Dispose: O(1), and allocation-free.
+        internal void UnregisterScope(ContainerScope scope)
+        {
+            lock (_lock)
+            {
+                int slot = scope.TrackingSlot;
+                if (slot < 0) return;
+                scope.TrackingSlot = -1;
+                // The slot is released only while it still tracks THIS scope. A scope reachable
+                // only from a finalizable object loses its (short) weak target in a collection,
+                // and the sweep may reclaim its slot — and CreateScope reuse it — before the
+                // finalizer disposes the scope. Releasing then would untrack the slot's new
+                // owner, or push a slot already on the free list a second time.
+                if (!_slotRefs[slot].TryGetTarget(out var tracked) || !ReferenceEquals(tracked, scope))
+                    return;
+                ReleaseSlot(slot);
+            }
         }
 
         private void DisposeOutstandingScopes()
         {
-            WeakReference<ContainerScope>[] handles;
-            lock (_lock)
+            // Oldest first, as the list of handles was walked. Each scope is unlinked under
+            // _lock and disposed outside it, because ContainerScope.Dispose runs arbitrary user
+            // Dispose() code; scoped instances are released before the singletons they depend on.
+            while (true)
             {
-                if (_scopes.Count == 0) return;
-                handles = _scopes.ToArray();
-                _scopes.Clear();
-            }
-
-            // Scoped instances are released before the singletons they depend on, and outside
-            // _lock because ContainerScope.Dispose runs arbitrary user Dispose() code.
-            for (int i = 0; i < handles.Length; i++)
-            {
-                if (!handles[i].TryGetTarget(out var scope)) continue;
+                ContainerScope scope;
+                lock (_lock)
+                {
+                    int slot = _liveHead;
+                    if (slot < 0) return;
+                    if (_slotRefs[slot].TryGetTarget(out scope))
+                        scope.TrackingSlot = -1;
+                    ReleaseSlot(slot);
+                }
+                if (scope == null) continue;   // collected without being disposed
                 try
                 {
                     scope.Dispose();

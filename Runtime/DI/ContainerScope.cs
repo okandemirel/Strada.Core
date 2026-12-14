@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
-using Strada.Core.Pooling;
 
 namespace Strada.Core.DI
 {
@@ -20,7 +19,14 @@ namespace Strada.Core.DI
         private readonly int[] _typeIdToIndex;
         private readonly int _maxTypeId;
         private readonly object[] _parentSingletons;
-        private readonly object[] _scopedInstances;
+        // Registration index -> slot in _scopedInstances, -1 for a non-scoped registration.
+        // Shared by every scope of the container (built once, by the container).
+        private readonly int[] _scopedSlots;
+        private readonly int _scopedCount;
+        // One slot per SCOPED registration, allocated by the first scoped resolve (under
+        // _disposeLock). It used to be object[allRegistrations], allocated by every scope,
+        // used or not (M01-12).
+        private object[] _scopedInstances;
         private volatile bool _disposed;
         private readonly object _disposeLock = new object();
 
@@ -32,8 +38,10 @@ namespace Strada.Core.DI
         // (DI-04). Allocated on first use.
         private List<IDisposable> _acquired;
 
-        // The handle the owning container holds us by, so Dispose() can drop it.
-        private WeakReference<ContainerScope> _ownerHandle;
+        // This scope's tracking slot in the owning container (-1 once released), guarded by
+        // the container's lock. The container holds the scope only weakly, through a pooled
+        // weak reference in that slot; the index makes the unlink in Dispose O(1).
+        internal int TrackingSlot = -1;
 
         /// <summary>
         /// Raised once, at the start of <see cref="Dispose"/>, before any owned instance is
@@ -52,7 +60,9 @@ namespace Strada.Core.DI
             Lifetime[] lifetimes,
             int[] typeIdToIndex,
             int maxTypeId,
-            object[] parentSingletons)
+            object[] parentSingletons,
+            int[] scopedSlots,
+            int scopedCount)
         {
             _parent = parent;
             _factories = factories;
@@ -61,10 +71,9 @@ namespace Strada.Core.DI
             _typeIdToIndex = typeIdToIndex;
             _maxTypeId = maxTypeId;
             _parentSingletons = parentSingletons;
-            _scopedInstances = new object[factories.Length];
+            _scopedSlots = scopedSlots;
+            _scopedCount = scopedCount;
         }
-
-        internal void AttachOwnerHandle(WeakReference<ContainerScope> handle) => _ownerHandle = handle;
 
         /// <summary>
         /// Takes ownership of a <c>[TrackTransientDisposal]</c> transient created through this scope.
@@ -141,12 +150,17 @@ namespace Strada.Core.DI
 
             if (lifetime == Lifetime.Scoped)
             {
-                var existing = Volatile.Read(ref _scopedInstances[index]);
-                if (existing != null)
+                int slot = _scopedSlots[index];
+                var slots = Volatile.Read(ref _scopedInstances);
+                if (slots != null)
                 {
-                    if (ReferenceEquals(existing, DisposedSlot))
-                        throw new ObjectDisposedException(nameof(ContainerScope));
-                    return existing;
+                    var existing = Volatile.Read(ref slots[slot]);
+                    if (existing != null)
+                    {
+                        if (ReferenceEquals(existing, DisposedSlot))
+                            throw new ObjectDisposedException(nameof(ContainerScope));
+                        return existing;
+                    }
                 }
 
                 var instance = _scopedFactories[index](this);
@@ -162,10 +176,12 @@ namespace Strada.Core.DI
                 lock (_disposeLock)
                 {
                     dead = _disposed;
-                    prev = dead ? DisposedSlot : Volatile.Read(ref _scopedInstances[index]);
+                    if (!dead && _scopedInstances == null)
+                        Volatile.Write(ref _scopedInstances, new object[_scopedCount]);
+                    prev = dead ? DisposedSlot : Volatile.Read(ref _scopedInstances[slot]);
                     if (!dead && prev == null)
                     {
-                        Volatile.Write(ref _scopedInstances[index], instance);
+                        Volatile.Write(ref _scopedInstances[slot], instance);
                         if (instance is IDisposable owned)
                             (_acquired ??= new List<IDisposable>(8)).Add(owned);
                     }
@@ -240,7 +256,6 @@ namespace Strada.Core.DI
 
             List<IDisposable> acquired;
             Action disposing;
-            var unlisted = new List<IDisposable>(0);
             lock (_disposeLock)
             {
                 if (_disposed)
@@ -254,23 +269,16 @@ namespace Strada.Core.DI
                 acquired = _acquired;
                 _acquired = null;
 
-                // Membership by reference: a value-equality override on a service must not
-                // make one instance stand in for another here.
-                var listed = acquired == null
-                    ? null
-                    : new HashSet<IDisposable>(acquired, ReferenceEqualityComparer<IDisposable>.Instance);
-
-                for (int i = 0; i < _scopedInstances.Length; i++)
+                // Every published instance is in _acquired: publish and record are one step
+                // under this lock (see ResolveByIndex), so the slots need no second walk for
+                // disposables — the HashSet backstop that did it allocated on every Dispose.
+                // The sentinel still goes into every slot: a resolve that read a live slot
+                // array before _disposed was set must not hand out an instance released below.
+                var slots = _scopedInstances;
+                if (slots != null)
                 {
-                    // Swap in the sentinel rather than null: a concurrent resolve that already
-                    // passed the _disposed check must fail its CAS on a slot we have walked past.
-                    var instance = Interlocked.Exchange(ref _scopedInstances[i], DisposedSlot);
-                    // Publish and record happen together under this lock, so a slot instance
-                    // missing from the list cannot occur any more; kept as a backstop so a
-                    // future change to the publish path cannot turn into a leak.
-                    if (instance is IDisposable d && !ReferenceEquals(instance, DisposedSlot)
-                        && (listed == null || !listed.Contains(d)))
-                        unlisted.Add(d);
+                    for (int i = 0; i < slots.Length; i++)
+                        Volatile.Write(ref slots[i], DisposedSlot);
                 }
             }
 
@@ -291,11 +299,8 @@ namespace Strada.Core.DI
                 for (int i = acquired.Count - 1; i >= 0; i--)
                     DisposeIsolated(acquired[i]);
             }
-            for (int i = 0; i < unlisted.Count; i++)
-                DisposeIsolated(unlisted[i]);
 
-            _parent.UnregisterScope(_ownerHandle);
-            _ownerHandle = null;
+            _parent.UnregisterScope(this);
         }
 
         /// <summary>

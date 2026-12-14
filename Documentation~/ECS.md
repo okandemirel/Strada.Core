@@ -18,7 +18,9 @@ Strada's ECS provides high-performance entity management with SparseSet storage 
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
 using Strada.Core.ECS.Query;
 
 // 1. Create EntityManager
@@ -27,18 +29,21 @@ var entityManager = new EntityManager();
 // 2. Define components (must be unmanaged structs)
 public struct Position : IComponent { public float X, Y, Z; }
 public struct Velocity : IComponent { public float X, Y, Z; }
+public struct Step { public float DeltaTime; }
 
 // 3. Create entities with components
 var entity = entityManager.CreateEntity();
 entityManager.AddComponent(entity, new Position { X = 0, Y = 0, Z = 0 });
 entityManager.AddComponent(entity, new Velocity { X = 1, Y = 0, Z = 0 });
 
-// 4. Query and update
-entityManager.ForEach<Position, Velocity>((int idx, ref Position pos, ref Velocity vel) =>
+// 4. Query and update. deltaTime travels in a state struct passed by ref, so the
+//    lambda captures nothing and the call allocates nothing (see "Passing state").
+var step = new Step { DeltaTime = 0.016f };
+entityManager.ForEach(ref step, static (ref Step s, int idx, ref Position pos, ref Velocity vel) =>
 {
-    pos.X += vel.X * deltaTime;
-    pos.Y += vel.Y * deltaTime;
-    pos.Z += vel.Z * deltaTime;
+    pos.X += vel.X * s.DeltaTime;
+    pos.Y += vel.Y * s.DeltaTime;
+    pos.Z += vel.Z * s.DeltaTime;
 });
 ```
 
@@ -155,18 +160,20 @@ Queries iterate over entities matching component requirements.
 ```csharp
 using Strada.Core.ECS.Query;
 
-// Single component
-entityManager.ForEach<Position>((int entity, ref Position pos) =>
+// Single component. deltaTime goes in as state, so the lambda captures nothing and the
+// call allocates nothing (see "Passing state without allocating" below).
+var step = new Step { DeltaTime = deltaTime };
+entityManager.ForEach(ref step, static (ref Step s, int entity, ref Position pos) =>
 {
-    pos.Y -= 9.8f * deltaTime; // Gravity
+    pos.Y -= 9.8f * s.DeltaTime; // Gravity
 });
 
 // Two components
-entityManager.ForEach<Position, Velocity>((int entity, ref Position pos, ref Velocity vel) =>
+entityManager.ForEach(ref step, static (ref Step s, int entity, ref Position pos, ref Velocity vel) =>
 {
-    pos.X += vel.X * deltaTime;
-    pos.Y += vel.Y * deltaTime;
-    pos.Z += vel.Z * deltaTime;
+    pos.X += vel.X * s.DeltaTime;
+    pos.Y += vel.Y * s.DeltaTime;
+    pos.Z += vel.Z * s.DeltaTime;
 });
 
 // Three components
@@ -177,6 +184,40 @@ entityManager.ForEach<Position, Velocity, Health>((int e, ref Position p, ref Ve
     h.Current -= 1;
 });
 ```
+
+### Passing state without allocating
+
+A lambda that uses a local, a parameter (such as `deltaTime`) or a member of `this` is a
+closure: every call allocates a closure object and a delegate. Run each frame, by every
+system, that is steady garbage. Every `ForEach` (1 to 8 components, on `EntityManager`,
+`SystemBase` and `EntityQuery`) has a state-carrying overload instead: pass the data the
+callback needs as `ref` state, and the lambda captures nothing. Mark it `static` and the
+compiler rejects an accidental capture.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Strada.Core.ECS.Query;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Velocity : IComponent { public float X, Y, Z; }
+public struct Gravity { public float DeltaTime; public float Strength; public int Moved; }
+
+var entityManager = new EntityManager();
+
+var gravity = new Gravity { DeltaTime = 0.016f, Strength = 9.8f };
+entityManager.ForEach(ref gravity, static (ref Gravity g, int entity, ref Position pos, ref Velocity vel) =>
+{
+    vel.Y -= g.Strength * g.DeltaTime;
+    pos.Y += vel.Y * g.DeltaTime;
+    g.Moved++;                    // writes to the state are visible to the caller
+});
+UnityEngine.Debug.Log($"moved {gravity.Moved} entities");
+```
+
+The state is any type; a struct keeps it on the stack. The delegate-only overloads remain,
+and a lambda that captures nothing costs nothing with them either.
 
 ### QueryBuilder
 
@@ -221,13 +262,18 @@ using Strada.Core.ECS.Systems;
 
 public class MovementSystem : SystemBase
 {
+    private struct Step { public float Dt; }
+
     protected override void OnUpdate(float deltaTime)
     {
-        ForEach<Position, Velocity>((int e, ref Position p, ref Velocity v) =>
+        // deltaTime goes in through the state: a lambda that captured it would allocate a
+        // closure and a delegate on every update.
+        var step = new Step { Dt = deltaTime };
+        ForEach(ref step, static (ref Step s, int e, ref Position p, ref Velocity v) =>
         {
-            p.X += v.X * deltaTime;
-            p.Y += v.Y * deltaTime;
-            p.Z += v.Z * deltaTime;
+            p.X += v.X * s.Dt;
+            p.Y += v.Y * s.Dt;
+            p.Z += v.Z * s.Dt;
         });
     }
 }
@@ -285,7 +331,9 @@ public class DamageSystem : SystemBase
 {
     protected override void OnUpdate(float deltaTime)
     {
-        // EntityManager, EventBus, and HandleRegistry are available
+        // EntityManager, EventBus, and HandleRegistry are available. Using them from the
+        // lambda captures `this`, which allocates a delegate per call; pass `this` (or what
+        // it needs) as the state of ForEach(ref state, ...) when that matters.
         ForEach<Health, Damage>((int e, ref Health h, ref Damage d) =>
         {
             h.Current -= d.Amount;
@@ -491,10 +539,11 @@ entityManager.ForEach<Position, Enemy>((int e, ref Position p, ref Enemy _) =>
 ### 3. Prefer Queries Over Direct Access
 
 ```csharp
-// Good - batch processing
-entityManager.ForEach<Health>((int e, ref Health h) =>
+// Good - batch processing (deltaTime as state: no closure, no allocation)
+var regen = new Step { DeltaTime = deltaTime };
+entityManager.ForEach(ref regen, static (ref Step s, int e, ref Health h) =>
 {
-    h.Current += h.RegenRate * deltaTime;
+    h.Current += h.RegenRate * s.DeltaTime;
 });
 
 // Avoid - individual access in loops
@@ -580,10 +629,14 @@ protected virtual void OnInitialize() { }
 protected abstract void OnUpdate(float deltaTime);
 protected virtual void OnDispose() { }
 
-// Query helpers
+// Query helpers (1 to 8 components)
 protected void ForEach<T1>(QueryDelegate<T1> action);
 protected void ForEach<T1, T2>(QueryDelegate<T1, T2> action);
 protected void ForEach<T1, T2, T3>(QueryDelegate<T1, T2, T3> action);
+// State-carrying: no closure, no allocation
+protected void ForEach<TState, T1>(ref TState state, QueryDelegateWithState<TState, T1> action);
+protected void ForEach<TState, T1, T2>(ref TState state, QueryDelegateWithState<TState, T1, T2> action);
+protected void ForEach<TState, T1, T2, T3>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3> action);
 
 // Entity operations
 protected Entity CreateEntity();

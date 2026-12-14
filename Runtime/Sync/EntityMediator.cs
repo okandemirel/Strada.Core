@@ -124,6 +124,23 @@ namespace Strada.Core.Sync
             return binding;
         }
 
+        /// <summary>
+        /// <see cref="Bind{TComponent, TProperty}(Func{TComponent, TProperty}, Func{TComponent, TProperty, TComponent}, Action{TProperty})"/>
+        /// with a typed <paramref name="comparer"/>: for a struct property without
+        /// IEquatable, whose default comparison boxes on every Sync. <paramref name="setter"/> may be null.
+        /// </summary>
+        protected ComponentBinding<TComponent, TProperty> Bind<TComponent, TProperty>(
+            Func<TComponent, TProperty> selector,
+            Func<TComponent, TProperty, TComponent> setter,
+            Action<TProperty> onChanged,
+            IEqualityComparer<TProperty> comparer)
+            where TComponent : unmanaged, IComponent
+        {
+            var binding = new ComponentBinding<TComponent, TProperty>(_entities, _entity, selector, setter, onChanged, comparer);
+            _bindings.Add(binding);
+            return binding;
+        }
+
         protected AutoSyncBinding<TComponent> AutoSync<TComponent>(Action<TComponent> onChanged)
             where TComponent : unmanaged, IComponent
         {
