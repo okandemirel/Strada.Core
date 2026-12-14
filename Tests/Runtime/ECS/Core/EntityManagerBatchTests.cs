@@ -4,6 +4,8 @@ using NUnit.Framework;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Archetypes;
 using Strada.Core.ECS.Core;
+using Strada.Core.ECS.Jobs;
+using Strada.Core.ECS.Query;
 using Strada.Core.ECS.Reactive;
 using Strada.Core.ECS.Storage;
 using Unity.Collections;
@@ -182,17 +184,37 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Core
             // with handle batches, destroys, and components restored onto retired indices (storage
             // members whose entity is dead). Creation bursts push the entity table, the sparse
             // arrays and the dense arrays past their initial capacities.
-            var rng = new System.Random(4321);
+            ByComponentDifferential(4321, 300, unverifiedOps: false);
+        }
+
+        [Test]
+        public void RandomByComponentBatches_WithUnverifiedMembers_MatchThePerEntityLoop()
+        {
+            // The same differential, plus everything that can leave a storage holding a dead or
+            // unmapped member without EntityManager's check (so the next by-component batch must
+            // read the members rather than trust them): writes through the writable pointers and
+            // the entity slice, adds by bare index through the storage and through the set's own
+            // AddRange; and what must keep them trusted: per-entity destroy and re-create between
+            // batches, queries and GetSparseSet reads. Clear, RestoreState and restores onto
+            // retired indices come from the shared op list.
+            ByComponentDifferential(8765, 500, unverifiedOps: true);
+        }
+
+        private void ByComponentDifferential(int seed, int rounds, bool unverifiedOps)
+        {
+            var rng = new System.Random(seed);
             var loop = NewManager();
             var batch = NewManager();
             var handles = new List<Entity>();
 
-            for (int round = 0; round < 300; round++)
+            for (int round = 0; round < rounds; round++)
             {
                 string when = $"round {round}";
                 int op = handles.Count == 0 ? 0 : rng.Next(13);
                 // Now and then the whole world: a Clear, or a CaptureState/RestoreState round trip.
                 if (handles.Count > 0 && rng.Next(25) == 0) op = 13 + rng.Next(2);
+                // No extra draw without them: the plain differential's sequence is unchanged.
+                if (unverifiedOps && handles.Count > 0 && rng.Next(3) == 0) op = 15 + rng.Next(5);
                 int k = rng.Next(1000);
                 switch (op)
                 {
@@ -311,6 +333,72 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Core
                         }
                         when += " CaptureState/RestoreState"; break;
                     }
+                    case 15:
+                    {
+                        // A member moved onto a retired index by raw writes: still exact, now dead.
+                        bool tag = rng.Next(2) == 0, viaSlice = rng.Next(2) == 0;
+                        int count = tag ? Dense<Tag>(loop).Length : Dense<Pos>(loop).Length;
+                        int r = RetiredNonMember(loop, handles, rng, tag);
+                        if (count == 0 || r < 0) { when += " (no raw move)"; break; }
+                        int p = rng.Next(count);
+                        foreach (var em in new[] { loop, batch })
+                            if (tag) MoveMemberRaw<Tag>(em, p, r, viaSlice); else MoveMemberRaw<Pos>(em, p, r, viaSlice);
+                        when += $" raw move of {(tag ? "Tag" : "Pos")} slot {p} onto retired {r} via {(viaSlice ? "GetEntitySlice" : "GetDenseEntityPtr")}"; break;
+                    }
+                    case 16:
+                    {
+                        // ComponentStorage.Add by bare index, onto a retired index.
+                        bool tag = rng.Next(2) == 0;
+                        int r = RetiredNonMember(loop, handles, rng, tag);
+                        if (r < 0) { when += " (no retired index)"; break; }
+                        foreach (var em in new[] { loop, batch })
+                            if (tag) em.Store.GetOrCreateStorage<Tag>().Add(r, new Tag());
+                            else em.Store.GetOrCreateStorage<Pos>().Add(r, new Pos { X = k });
+                        when += $" storage Add of {(tag ? "Tag" : "Pos")} onto retired {r}"; break;
+                    }
+                    case 17:
+                    {
+                        // The set's own AddRange: a retired index and a live one.
+                        int r = RetiredNonMember(loop, handles, rng, tag: false);
+                        var liveOne = handles[rng.Next(handles.Count)];
+                        if (r < 0 || !loop.Exists(liveOne)) { when += " (no AddRange)"; break; }
+                        foreach (var em in new[] { loop, batch })
+                        {
+                            var indices = new NativeArray<int>(new[] { r, liveOne.Index }, Allocator.Temp);
+                            var values = new NativeArray<Pos>(new[] { new Pos { X = k }, new Pos { X = k + 1 } }, Allocator.Temp);
+                            em.Store.GetOrCreateStorage<Pos>().GetSparseSet().AddRange(indices, values);
+                            indices.Dispose(); values.Dispose();
+                        }
+                        when += $" SparseSet.AddRange of Pos onto retired {r} and live {liveOne.Index}"; break;
+                    }
+                    case 18:
+                    {
+                        // One holder destroyed and one created per entity, between batches: the
+                        // membership changes, but only through checked paths.
+                        var holders = LiveHolders<Pos>(loop);
+                        if (holders.Count == 0) { when += " (no holder to replace)"; break; }
+                        var victim = holders[rng.Next(holders.Count)];
+                        foreach (var em in new[] { loop, batch })
+                        {
+                            em.DestroyEntity(victim);
+                            var e = em.CreateEntity();
+                            em.AddComponent(e, new Pos { X = k });
+                            if (em == loop) handles.Add(e);
+                        }
+                        when += $" replace holder {victim}"; break;
+                    }
+                    case 19:
+                        // Reads: queries over Pos and Vel, which must leave the members trusted, and a
+                        // GetSparseSet that writes nothing but still marks the Tag storage unverified
+                        // (it hands the set out writable), so the next batch over Tag reads its members.
+                        foreach (var em in new[] { loop, batch })
+                        {
+                            int seen = 0;
+                            em.ForEach<Pos>((int e, ref Pos c) => seen++);
+                            em.ForEach<Pos, Vel>((int e, ref Pos c, ref Vel v) => seen++);
+                            if (em.Store.TryGetStorage<Tag>() != null) seen += em.Store.TryGetStorage<Tag>().GetSparseSet().Count;
+                        }
+                        when += " queries and a GetSparseSet read"; break;
                     default:
                         foreach (var e in LiveHolders<Vel>(loop)) loop.RemoveComponent<Vel>(e);
                         batch.RemoveComponentFromAll<Vel>();
@@ -349,6 +437,292 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Core
         {
             var storage = em.Store.TryGetStorage<T>();
             return storage != null && storage.Contains(index);
+        }
+
+        /// <summary>A retired index (a handle's, no live entity) that the Pos or Tag storage does not hold and can address without growing; -1 when there is none.</summary>
+        private static int RetiredNonMember(EntityManager em, List<Entity> handles, System.Random rng, bool tag)
+        {
+            int start = rng.Next(handles.Count);
+            for (int i = 0; i < handles.Count; i++)
+            {
+                int r = handles[(start + i) % handles.Count].Index;
+                if (r <= 0 || em.ExistsIndex(r)) continue;
+                if (tag ? Holds<Tag>(em, r) : Holds<Pos>(em, r)) continue;
+                int capacity = tag ? SparseCapacity<Tag>(em) : SparseCapacity<Pos>(em);
+                if (r < capacity) return r;
+            }
+            return -1;
+        }
+
+        private static int SparseCapacity<T>(EntityManager em) where T : unmanaged, IComponent
+        {
+            var storage = em.Store.TryGetStorage<T>();
+            return storage == null ? 0 : storage.GetSparseSet().SparseCapacity;
+        }
+
+        /// <summary>
+        /// Moves the member in dense slot <paramref name="slot"/> onto index <paramref name="to"/> by raw
+        /// writes through the set's writable accessors, keeping the sparse array the dense one's inverse.
+        /// </summary>
+        private static unsafe void MoveMemberRaw<T>(EntityManager em, int slot, int to, bool viaSlice) where T : unmanaged, IComponent
+        {
+            ref var set = ref em.Store.TryGetStorage<T>().GetSparseSet();
+            int* sparse = set.GetSparsePtr();
+            int from;
+            if (viaSlice) { var slice = set.GetEntitySlice(); from = slice[slot]; slice[slot] = to; }
+            else { int* dense = set.GetDenseEntityPtr(); from = dense[slot]; dense[slot] = to; }
+            sparse[from] = -1;
+            sparse[to] = slot;
+        }
+
+        private static int FullChecks<T>(EntityManager em) where T : unmanaged, IComponent
+        {
+            var storage = em.Store.TryGetStorage<T>();
+            if (storage == null) return 0;
+            // Internal (no InternalsVisibleTo for tests): read as the _handleBuffersMade test reads its counter.
+            var field = typeof(ComponentStorage<T>).GetField("_fullChecks", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.IsNotNull(field, "ComponentStorage<T>._fullChecks not found");
+            return (int)field.GetValue(storage);
+        }
+
+        // ── Trusted members: no per-member check unless something unchecked touched them ───
+
+        [Test]
+        public void ByComponentBatches_ReadNoMember_WhileOnlyEntityManagerChangesTheMembers()
+        {
+            // Destroys, re-creates, per-entity and batch adds and removes, queries, jobs, Clear and
+            // RestoreState: every member stays a live entity by construction, so neither batch ever
+            // reads the members. The tag lands on exactly the live holders each time.
+            var em = NewManager();
+            var es = new List<Entity>();
+            for (int i = 0; i < 300; i++) { var e = em.CreateEntity(); em.AddComponent(e, new Pos { X = i }); es.Add(e); }
+            var created = new NativeArray<Entity>(200, Allocator.Temp);
+            var values = new NativeArray<Pos>(200, Allocator.Temp);
+            em.CreateEntities(created, values);
+            em.AddComponents(created, new Vel { X = 1 });
+            created.Dispose(); values.Dispose();
+
+            void BatchesFindTheHolders(string when)
+            {
+                em.AddComponentToAllWith<Pos, Tag>();
+                Assert.AreEqual(LiveHolders<Pos>(em).Count, em.Store.TryGetStorage<Tag>().Count, when + ": tagged");
+                foreach (var h in LiveHolders<Pos>(em)) Assert.IsTrue(em.HasComponent<Tag>(h), $"{when}: {h} untagged");
+                em.RemoveComponentFromAll<Tag>();
+                Assert.AreEqual(0, em.Store.TryGetStorage<Tag>().Count, when + ": stripped");
+                Assert.AreEqual(0, FullChecks<Pos>(em), when + ": Pos members were read");
+                Assert.AreEqual(0, FullChecks<Tag>(em), when + ": Tag members were read");
+            }
+
+            BatchesFindTheHolders("start");
+            for (int round = 0; round < 5; round++)
+            {
+                em.DestroyEntity(es[round * 7]);
+                var e = em.CreateEntity(); em.AddComponent(e, new Pos { X = -round }); es[round * 7] = e;
+                BatchesFindTheHolders($"replace {round}");
+            }
+            em.DestroyEntities(Native(new[] { es[1], es[2], es[3] }));
+            em.RemoveComponents<Pos>(Native(new[] { es[10], es[11] }));
+            em.AddComponents(Native(new[] { es[10] }), new Pos { X = 5 });
+            BatchesFindTheHolders("handle batches");
+            int seen = 0;
+            em.ForEach<Pos>((int e, ref Pos p) => seen++);
+            em.ForEach<Pos, Vel>((int e, ref Pos p, ref Vel v) => seen++);
+            BatchesFindTheHolders("queries");
+            Assert.Greater(seen, 0);
+
+            // Jobs over a pair of storages that differ (so the job reads the sparse arrays too).
+            var counters = new List<Entity>();
+            for (int i = 0; i < 40; i++) { var e = em.CreateEntity(); em.AddComponent(e, new Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.Counter()); counters.Add(e); }
+            for (int i = 0; i < 40; i += 2) em.AddComponent(counters[i], new Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.Other());
+            em.ScheduleParallel<Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.AddBoth,
+                Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.Counter,
+                Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.Other>(new Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.AddBoth()).Complete();
+            em.AddComponentToAllWith<Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.Other, Tag>();
+            Assert.AreEqual(20, em.Store.TryGetStorage<Tag>().Count);
+            Assert.AreEqual(0, FullChecks<Strada.Core.Tests.Tests.Runtime.ECS.Jobs.AotJobRegistrationTests.Other>(em), "a job read the members through a writable pointer");
+            em.RemoveComponentFromAll<Tag>();
+            BatchesFindTheHolders("jobs");
+
+            em.CaptureState(out int next, out int[] active, out int[] versions);
+            em.RestoreState(next, active, versions);
+            // RestoreState empties every storage; give the restored live entities Pos again, as a
+            // snapshot restore would, so the step has holders to compare.
+            var restored = new List<int>();
+            em.GetAllEntities(restored);
+            Assert.Greater(restored.Count, 0, "fixture: entities survive the round trip");
+            foreach (int index in restored) em.AddComponent(em.GetEntity(index), new Pos { X = index });
+            Assert.AreEqual(restored.Count, LiveHolders<Pos>(em).Count);
+            BatchesFindTheHolders("RestoreState");
+            em.Clear();
+            for (int i = 0; i < 50; i++) em.AddComponent(em.CreateEntity(), new Pos { X = i });
+            BatchesFindTheHolders("Clear");
+
+            // A restore onto a live entity is an add by bare index: the next batch reads the
+            // members once, then trusts them again.
+            var live = LiveHolders<Pos>(em)[3];
+            Assert.IsTrue(em.Store.RestoreComponentBoxed(live.Index, typeof(Tag), new Tag(), out var error), error);
+            em.RemoveComponentFromAll<Tag>();   // unverified: the slow path, which does not verify
+            em.AddComponentToAllWith<Pos, Tag>();
+            Assert.AreEqual(1, FullChecks<Tag>(em), "the restored-onto storage is read once");
+            em.RemoveComponentFromAll<Tag>();
+            em.AddComponentToAllWith<Pos, Tag>();
+            Assert.AreEqual(1, FullChecks<Tag>(em), "and trusted again after that");
+            Assert.AreEqual(LiveHolders<Pos>(em).Count, em.Store.TryGetStorage<Tag>().Count);
+        }
+
+        // Each writable route to a set, used through a reference taken BEFORE a batch read the
+        // members and lowered the flag, so only the route's own marking can make the next batch
+        // read them again. The loop world gets the same write; the batch must match the loop.
+
+        private const int Retired = 41;
+
+        private (EntityManager loop, EntityManager batch) TwoWorldsWithPosHolders()
+        {
+            var loop = NewManager();
+            var batch = NewManager();
+            foreach (var em in new[] { loop, batch })
+            {
+                for (int i = 0; i < 40; i++) em.AddComponent(em.CreateEntity(), new Pos { X = i });
+                em.DestroyEntity(em.CreateEntity());
+                Assert.IsFalse(em.ExistsIndex(Retired), "fixture: index 41 is retired");
+            }
+            return (loop, batch);
+        }
+
+        /// <summary>A batch that reads the Pos members (they were marked by GetSparseSet) and so trusts them again.</summary>
+        private static void BatchVerifiesPos(EntityManager batch)
+        {
+            batch.AddComponentToAllWith<Pos, Tag>();
+            batch.RemoveComponentFromAll<Tag>();
+            Assert.AreEqual(1, FullChecks<Pos>(batch), "fixture: the batch read the Pos members once");
+        }
+
+        private static void AssertTagBatchMatchesLoop(EntityManager loop, EntityManager batch, string what)
+        {
+            foreach (var e in LiveHolders<Pos>(loop)) loop.AddComponent<Tag>(e);
+            batch.AddComponentToAllWith<Pos, Tag>();
+            CollectionAssert.AreEqual(Dense<Tag>(loop), Dense<Tag>(batch), what + ": Tag dense order");
+            for (int index = 0; index < 50; index++)
+                Assert.AreEqual(Holds<Tag>(loop, index), Holds<Tag>(batch, index), $"{what}: Tag membership of index {index}");
+        }
+
+        [Test]
+        public unsafe void ARetainedSet_WrittenThroughGetDenseEntityPtr_AfterABatch_IsSeen()
+        {
+            var (loop, batch) = TwoWorldsWithPosHolders();
+            ref var set = ref batch.Store.TryGetStorage<Pos>().GetSparseSet();
+            BatchVerifiesPos(batch);
+            set.GetDenseEntityPtr()[5] = Retired;   // dense only: a dead member the sparse array does not map
+            loop.Store.TryGetStorage<Pos>().GetSparseSet().GetDenseEntityPtr()[5] = Retired;
+            AssertTagBatchMatchesLoop(loop, batch, "GetDenseEntityPtr");
+        }
+
+        [Test]
+        public void ARetainedSet_WrittenThroughGetEntitySlice_AfterABatch_IsSeen()
+        {
+            var (loop, batch) = TwoWorldsWithPosHolders();
+            ref var set = ref batch.Store.TryGetStorage<Pos>().GetSparseSet();
+            BatchVerifiesPos(batch);
+            var slice = set.GetEntitySlice();
+            slice[5] = Retired;
+            var loopSlice = loop.Store.TryGetStorage<Pos>().GetSparseSet().GetEntitySlice();
+            loopSlice[5] = Retired;
+            AssertTagBatchMatchesLoop(loop, batch, "GetEntitySlice");
+        }
+
+        [Test]
+        public unsafe void ARetainedSet_WrittenThroughGetSparsePtr_AfterABatch_IsSeen()
+        {
+            var (loop, batch) = TwoWorldsWithPosHolders();
+            ref var set = ref batch.Store.TryGetStorage<Pos>().GetSparseSet();
+            BatchVerifiesPos(batch);
+            set.GetSparsePtr()[Retired] = 5;   // a stray entry: the retired index maps to another member's slot
+            loop.Store.TryGetStorage<Pos>().GetSparseSet().GetSparsePtr()[Retired] = 5;
+            AssertTagBatchMatchesLoop(loop, batch, "GetSparsePtr");
+        }
+
+        [Test]
+        public void ARetainedSet_AddedToByIndex_AfterABatch_IsSeen()
+        {
+            var (loop, batch) = TwoWorldsWithPosHolders();
+            ref var set = ref batch.Store.TryGetStorage<Pos>().GetSparseSet();
+            BatchVerifiesPos(batch);
+            set.Add(Retired, new Pos { X = 1 });
+            loop.Store.TryGetStorage<Pos>().GetSparseSet().Add(Retired, new Pos { X = 1 });
+            AssertTagBatchMatchesLoop(loop, batch, "SparseSet.Add");
+        }
+
+        [Test]
+        public void ARetainedSet_AddedToByAddRange_AfterABatch_IsSeen()
+        {
+            var (loop, batch) = TwoWorldsWithPosHolders();
+            ref var set = ref batch.Store.TryGetStorage<Pos>().GetSparseSet();
+            BatchVerifiesPos(batch);
+            var indices = Native(new[] { Retired });
+            var values = Native(new[] { new Pos { X = 1 } });
+            set.AddRange(indices, values);
+            loop.Store.TryGetStorage<Pos>().GetSparseSet().AddRange(indices, values);
+            AssertTagBatchMatchesLoop(loop, batch, "SparseSet.AddRange");
+        }
+
+        [Test]
+        public unsafe void ACopyOfTheSet_WrittenThrough_IsSeen()
+        {
+            // A copy's own marking stays on the copy; GetSparseSet marking the storage's set is what
+            // makes the next batch read the members.
+            var (loop, batch) = TwoWorldsWithPosHolders();
+            batch.AddComponentToAllWith<Pos, Tag>();
+            batch.RemoveComponentFromAll<Tag>();
+            var copy = batch.Store.TryGetStorage<Pos>().GetSparseSet();
+            copy.GetDenseEntityPtr()[5] = Retired;
+            var loopCopy = loop.Store.TryGetStorage<Pos>().GetSparseSet();
+            loopCopy.GetDenseEntityPtr()[5] = Retired;
+            AssertTagBatchMatchesLoop(loop, batch, "a copy of the set");
+        }
+
+        /// <summary>A storage whose Remove fails while armed, part-way through a batch destroy's walk of the storages.</summary>
+        private sealed class ThrowingRemoveStorage : IComponentStorage
+        {
+            public readonly HashSet<int> Members = new HashSet<int>();
+            public bool Armed = true;
+            public bool Contains(int entityIndex) => Members.Contains(entityIndex);
+            public bool Remove(int entityIndex) { if (Armed && Members.Contains(entityIndex)) throw new InvalidOperationException("injected removal failure"); return Members.Remove(entityIndex); }
+            public void Clear() => Members.Clear();
+            public int Count => Members.Count;
+            public IReadOnlyList<int> GetEntityIndices() => new List<int>(Members);
+            public long AllocatedBytes => 0;
+            public void CompletePendingJobs() { }
+            public void Dispose() { }
+        }
+
+        [Test]
+        public void ABatchDestroyThatFailsPartWay_LeavesNoStorageTrusted()
+        {
+            // RetireIndices retires the entities before it walks the storages. A storage that throws
+            // stops the walk, so a storage after it keeps members whose entities are dead; the next
+            // by-component batch must read them, not trust them.
+            var em = NewManager();
+            var field = typeof(ComponentStore).GetField("_storages", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.IsNotNull(field, "ComponentStore._storages not found");
+            var storages = (Dictionary<Type, IComponentStorage>)field.GetValue(em.Store);
+            var throwing = new ThrowingRemoveStorage();
+            storages[typeof(Failing)] = throwing;   // first in the walk: the Pos storage is made after it
+            var es = new Entity[30];
+            for (int i = 0; i < es.Length; i++) { es[i] = em.CreateEntity(); em.AddComponent(es[i], new Pos { X = i }); }
+            throwing.Members.Add(es[0].Index);
+            try
+            {
+                Assert.Throws<InvalidOperationException>(() => em.DestroyEntities(Native(new[] { es[0], es[1], es[2] })));
+            }
+            finally { throwing.Armed = false; }
+            Assert.IsFalse(em.ExistsIndex(es[1].Index), "fixture: the batch retired the entities before it failed");
+            Assert.IsTrue(em.Store.TryGetStorage<Pos>().Contains(es[1].Index), "fixture: the walk stopped before the Pos storage");
+
+            em.AddComponentToAllWith<Pos, Tag>();
+
+            var tags = em.Store.TryGetStorage<Tag>();
+            Assert.AreEqual(27, tags.Count, "only the live holders are tagged");
+            for (int i = 0; i < 3; i++) Assert.IsFalse(tags.Contains(es[i].Index), $"dead entity {i} was tagged");
         }
 
         [Test]

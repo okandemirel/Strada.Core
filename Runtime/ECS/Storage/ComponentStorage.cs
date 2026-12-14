@@ -39,6 +39,9 @@ namespace Strada.Core.ECS.Storage
 
         /// <summary>Completes this storage's pending jobs if any of <paramref name="indices"/> is a member.</summary>
         void CompleteJobsIfAnyMember(int* indices, int count);
+
+        /// <summary>See <see cref="ComponentStorage{T}.MarkMembershipUnverified"/>.</summary>
+        void MarkMembershipUnverified();
     }
 
     /// <summary>
@@ -142,7 +145,7 @@ namespace Strada.Core.ECS.Storage
             {
                 unsafe
                 {
-                    aligned = Unity.Collections.LowLevel.Unsafe.UnsafeUtility.MemCmp(mine.GetDenseEntityPtr(), theirs.GetDenseEntityPtr(), (long)mine.Count * sizeof(int)) == 0;
+                    aligned = Unity.Collections.LowLevel.Unsafe.UnsafeUtility.MemCmp(mine.GetDenseEntityReadOnlyPtr(), theirs.GetDenseEntityReadOnlyPtr(), (long)mine.Count * sizeof(int)) == 0;
                 }
             }
             _alignedOther = other;
@@ -197,10 +200,26 @@ namespace Strada.Core.ECS.Storage
             _sparseSet = new SparseSet<T>(sparseCapacity, denseCapacity, Allocator.Persistent);
         }
 
+        /// <remarks>
+        /// The index is not checked against any entity table (it may name a destroyed entity), so
+        /// an append marks the members unverified; see <see cref="EnsureKnownExactAndAllLive"/>.
+        /// <see cref="EntityManager.AddComponent{T}(Entity, T)"/> checks the entity and adds
+        /// through <see cref="AddLive"/> instead.
+        /// </remarks>
         public void Add(int entityIndex, T component)
         {
             CompletePendingJobs();
             _sparseSet.Add(entityIndex, component);
+        }
+
+        /// <summary>
+        /// <see cref="Add"/> for an entity the caller has just checked is live: the members stay as
+        /// verified as they were.
+        /// </summary>
+        internal void AddLive(int entityIndex, T component)
+        {
+            CompletePendingJobs();
+            _sparseSet.AddTrusted(entityIndex, component);
         }
 
         public bool Remove(int entityIndex)
@@ -254,37 +273,43 @@ namespace Strada.Core.ECS.Storage
             _sparseSet.AddBatchToMembers(members, count, active, entityLength, single);
         }
 
-        // Memo for the by-component batches, the way the alignment memo above works: as of this
-        // set's structural version _liveVersion, every member was a
-        // live entity of _liveOwner and the sparse array was the exact inverse of the dense one.
-        // Only a membership change can break either, and every membership change moves the
-        // structural version: a member's entity cannot be retired without its components being
-        // removed (destroy) or every storage being cleared (EntityManager.Clear, which RestoreState
-        // starts with).
-        private object _liveOwner;
-        private int _liveVersion;
+        // What the by-component batches need to know: every member is a live entity of the owning
+        // EntityManager, and the sparse array is the exact inverse of the dense one. That holds by
+        // construction unless the set's "unverified" flag is up (SparseSet.MembershipUnverified):
+        // - a new storage is empty;
+        // - EntityManager adds only entities it has just checked or created (AddLive, the batch
+        //   kernels, CopyMembershipFrom from a source known to be sound), and removals keep both;
+        // - an entity is retired only after (DestroyEntity) or together with (RetireIndices, which
+        //   marks every storage unverified if the removal throws part-way) its removal from every
+        //   storage, and Clear (which RestoreState starts with) empties every storage before it
+        //   clears the active flags;
+        // - everything else that can change the members raises the flag: an add by bare index
+        //   (Add, so the inspector, the reactive wrapper and RestoreComponentBoxed), and any public
+        //   route to the set's internals (GetSparseSet, the writable pointers and slices, the set's
+        //   own Add and AddRange).
+        // A full check that passes lowers it. Its count is read by a test, through reflection.
+        private int _fullChecks;
 
-        /// <summary>Whether <see cref="MarkExactAndAllLive"/> still holds for <paramref name="owner"/>: nothing changed the membership since.</summary>
-        internal bool IsKnownExactAndAllLive(object owner) =>
-            ReferenceEquals(_liveOwner, owner) && _liveVersion == _sparseSet.StructuralVersion;
+        /// <summary>Whether every member is known, without reading them, to be live and the sparse array exact.</summary>
+        internal bool IsKnownExactAndAllLive() => !_sparseSet.MembershipUnverified;
 
-        /// <summary>Records that, right now, every member is live in <paramref name="owner"/> and the sparse array is exact.</summary>
-        internal void MarkExactAndAllLive(object owner)
-        {
-            _liveOwner = owner;
-            _liveVersion = _sparseSet.StructuralVersion;
-        }
+        /// <summary>Records that the members may no longer be sound, until the next full check.</summary>
+        internal void MarkMembershipUnverified() => _sparseSet.MarkMembershipUnverified();
+
+        void IBatchRemovableStorage.MarkMembershipUnverified() => MarkMembershipUnverified();
 
         /// <summary>
-        /// Whether every member is live in <paramref name="active"/> and the sparse array is exact;
-        /// by the memo when it holds, otherwise by reading the arrays once (and then remembered).
-        /// Reading membership while jobs run is safe: jobs write component data only.
+        /// Whether every member is live in <paramref name="active"/> and the sparse array is exact:
+        /// known when the members are verified, otherwise by reading the arrays once (and, when they
+        /// pass, verified until something raises the flag again). Reading membership while jobs run
+        /// is safe: jobs write component data only.
         /// </summary>
-        internal unsafe bool EnsureKnownExactAndAllLive(object owner, byte* active, int entityLength)
+        internal unsafe bool EnsureKnownExactAndAllLive(byte* active, int entityLength)
         {
-            if (IsKnownExactAndAllLive(owner)) return true;
+            if (IsKnownExactAndAllLive()) return true;
+            _fullChecks++;
             if (!_sparseSet.IsExactAndAllLive(active, entityLength)) return false;
-            MarkExactAndAllLive(owner);
+            _sparseSet.MarkMembershipVerified();
             return true;
         }
 
@@ -371,7 +396,23 @@ namespace Strada.Core.ECS.Storage
         /// The sparse set for main-thread iteration (queries). Completes pending jobs first;
         /// a scheduler uses <see cref="GetSparseSetForSchedule"/> instead.
         /// </summary>
+        /// <remarks>
+        /// The set is handed out writable (and can be copied), so its members are marked
+        /// unverified: the next by-component batch over this storage reads them once before it
+        /// trusts them again. Strada's own queries use <see cref="GetSparseSetForRead"/>.
+        /// </remarks>
         public ref SparseSet<T> GetSparseSet()
+        {
+            CompletePendingJobs();
+            _sparseSet.MarkMembershipUnverified();
+            return ref _sparseSet;
+        }
+
+        /// <summary>
+        /// <see cref="GetSparseSet"/> for a caller that only reads membership (it may write
+        /// component data), so the members stay as verified as they were.
+        /// </summary>
+        internal ref SparseSet<T> GetSparseSetForRead()
         {
             CompletePendingJobs();
             return ref _sparseSet;
@@ -629,6 +670,13 @@ namespace Strada.Core.ECS.Storage
             {
                 storage.Clear();
             }
+        }
+
+        /// <summary>Marks every storage's members unverified; see <see cref="ComponentStorage{T}.EnsureKnownExactAndAllLive"/>.</summary>
+        internal void MarkAllMembershipUnverified()
+        {
+            foreach (var storage in _storages.Values)
+                if (storage is IBatchRemovableStorage batch) batch.MarkMembershipUnverified();
         }
 
         public void Dispose()

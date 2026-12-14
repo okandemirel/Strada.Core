@@ -21,8 +21,27 @@ namespace Strada.Core.ECS.Storage
         // same set — a storage torn down twice, say — would sail past an IsCreated check made
         // on a stale copy and free the same three allocations again.
         private byte _isCreated;
+        // Nonzero when something that cannot vouch for the members may have changed them since a
+        // full check last proved them sound (EntityManager's batches): an add by bare index (the
+        // entity may be dead), or a writable pointer or slice into the dense or sparse array (raw
+        // writes can do anything). Every other operation keeps a sound set sound: removals,
+        // and the adds EntityManager makes for entities it has just checked or created. See
+        // ComponentStorage.EnsureKnownExactAndAllLive.
+        private byte _unverified;
 
         public int StructuralVersion => _structuralVersion;
+
+        /// <summary>
+        /// True when an add by bare index or a writable pointer may have changed the members since
+        /// <see cref="MarkMembershipVerified"/>; see <see cref="ComponentStorage{T}.EnsureKnownExactAndAllLive"/>.
+        /// </summary>
+        internal bool MembershipUnverified => _unverified != 0;
+
+        /// <summary>Records that a full check has just proved every member sound.</summary>
+        internal void MarkMembershipVerified() => _unverified = 0;
+
+        /// <summary>Records that the members may no longer be sound, until the next full check.</summary>
+        internal void MarkMembershipUnverified() => _unverified = 1;
 
         /// <summary>
         /// Native bytes held by the three backing arrays, by allocated capacity.
@@ -53,6 +72,7 @@ namespace Strada.Core.ECS.Storage
             _count = 0;
             _structuralVersion = 0;
             _isCreated = 1;
+            _unverified = 0;
 
             // Allocate into locals and free what already succeeded if a later allocation
             // throws. Assigning the fields one at a time would leave a half-built set whose
@@ -90,7 +110,25 @@ namespace Strada.Core.ECS.Storage
             UnsafeUtility.MemSet(_sparse.GetUnsafePtr(), 0xFF, (long)sparseCapacity * sizeof(int));
         }
 
+        /// <remarks>
+        /// The index is not checked against any entity table, so an append marks the members
+        /// unverified (see <see cref="MembershipUnverified"/>); EntityManager adds through
+        /// <see cref="AddTrusted"/> after checking the entity itself.
+        /// </remarks>
         public void Add(int entityIndex, T component)
+        {
+            if (AddCore(entityIndex, component)) _unverified = 1;
+        }
+
+        /// <summary>
+        /// <see cref="Add"/> for a caller that has checked the entity is live, so the members stay
+        /// as verified as they were.
+        /// </summary>
+        internal void AddTrusted(int entityIndex, T component) => AddCore(entityIndex, component);
+
+        /// <summary>Add or overwrite; true when the index was appended.</summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        private bool AddCore(int entityIndex, T component)
         {
             if (entityIndex < 0)
                 throw new ArgumentOutOfRangeException(nameof(entityIndex),
@@ -101,7 +139,7 @@ namespace Strada.Core.ECS.Storage
             if (_sparse[entityIndex] >= 0)
             {
                 _data[_sparse[entityIndex]] = component;
-                return;
+                return false;
             }
 
             EnsureDenseCapacity(_count + 1);
@@ -111,6 +149,7 @@ namespace Strada.Core.ECS.Storage
             _data[_count] = component;
             _sparse[entityIndex] = _count;
             _count++;
+            return true;
         }
 
         public bool Remove(int entityIndex)
@@ -191,11 +230,31 @@ namespace Strada.Core.ECS.Storage
             _data[_sparse[entityIndex]] = component;
         }
 
-        public int* GetDenseEntityPtr() => (int*)_dense.GetUnsafePtr();
+        // The writable membership accessors (the dense entity array, the sparse array, the entity
+        // slice) mark the members unverified: what is written through them is not seen. The
+        // read-only ones are a promise not to write, and are what Strada's own queries and jobs use.
+        // Component data is not membership, so its accessors mark nothing.
+
+        /// <summary>Writable pointer to the dense entity indices. Marks the members unverified; a reader uses <see cref="GetDenseEntityReadOnlyPtr"/>.</summary>
+        public int* GetDenseEntityPtr()
+        {
+            _unverified = 1;
+            return (int*)_dense.GetUnsafePtr();
+        }
+
         public T* GetDataPtr() => (T*)_data.GetUnsafePtr();
         public int* GetDenseEntityReadOnlyPtr() => (int*)_dense.GetUnsafeReadOnlyPtr();
         public T* GetDataReadOnlyPtr() => (T*)_data.GetUnsafeReadOnlyPtr();
-        public int* GetSparsePtr() => (int*)_sparse.GetUnsafePtr();
+
+        /// <summary>Writable pointer to the sparse array. Marks the members unverified; a reader uses <see cref="GetSparseReadOnlyPtr"/>.</summary>
+        public int* GetSparsePtr()
+        {
+            _unverified = 1;
+            return (int*)_sparse.GetUnsafePtr();
+        }
+
+        /// <summary>The sparse array (entity index to dense index, -1 for a non-member), for reading only.</summary>
+        public int* GetSparseReadOnlyPtr() => (int*)_sparse.GetUnsafeReadOnlyPtr();
 
         /// <summary>
         /// Dense index of <paramref name="entityIndex"/>, or -1 if this set does not hold it.
@@ -214,7 +273,12 @@ namespace Strada.Core.ECS.Storage
         }
 
         public NativeSlice<T> GetDataSlice() => new NativeSlice<T>(_data, 0, _count);
-        public NativeSlice<int> GetEntitySlice() => new NativeSlice<int>(_dense, 0, _count);
+        /// <summary>The dense entity indices as a writable slice. Marks the members unverified, as <see cref="GetDenseEntityPtr"/> does.</summary>
+        public NativeSlice<int> GetEntitySlice()
+        {
+            _unverified = 1;
+            return new NativeSlice<int>(_dense, 0, _count);
+        }
 
         public void Reserve(int capacity)
         {
@@ -276,8 +340,12 @@ namespace Strada.Core.ECS.Storage
                 _sparse[entityIndex] = _count;
                 _count++;
             }
+            // The indices are not checked against any entity table; see Add.
             if (_count != countBefore)
+            {
                 _structuralVersion++;
+                _unverified = 1;
+            }
         }
 
         public void RemoveRange(NativeArray<int> entityIndices)
@@ -384,7 +452,7 @@ namespace Strada.Core.ECS.Storage
                         if (e >= sparseLength)
                         {
                             // Add throws here, past the ceiling: the valid prefix is already in.
-                            if (e >= MaxSparseCapacity) { Add(e, value); continue; }
+                            if (e >= MaxSparseCapacity) { AddCore(e, value); continue; }
                             // Grow once for the rest of the batch, not once per item.
                             int max = BatchKernels.MaxIndex(items, stride, i, n);
                             int limit = Math.Min(entityLength, MaxSparseCapacity) - 1;

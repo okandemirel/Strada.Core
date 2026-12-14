@@ -71,9 +71,9 @@ namespace Strada.Core.ECS.Jobs
                 var handle = new ComponentJobParallel<TJob, T1>
                 {
                     UserJob = job,
-                    EntityIds = set.GetDenseEntityPtr(),
+                    EntityIds = set.GetDenseEntityReadOnlyPtr(),
                     Components1 = set.GetDataPtr(),
-                    SparseIndex1 = set.GetSparsePtr(),
+                    SparseIndex1 = set.GetSparseReadOnlyPtr(),
                     MaxSparse1 = set.SparseCapacity
                 }.Schedule(set.Count, ResolveBatchSize(batchSize, set.Count), dependency);
                 // Structural changes to these storages must now wait for this job.
@@ -110,7 +110,7 @@ namespace Strada.Core.ECS.Jobs
                     var aligned = new ComponentJobParallelAligned<TJob, T1, T2>
                     {
                         UserJob = job,
-                        EntityIds = set1.GetDenseEntityPtr(),
+                        EntityIds = set1.GetDenseEntityReadOnlyPtr(),
                         Components1 = set1.GetDataPtr(),
                         Components2 = set2.GetDataPtr(),
                     }.Schedule(set1.Count, ResolveBatchSize(batchSize, set1.Count), dependency);
@@ -122,11 +122,11 @@ namespace Strada.Core.ECS.Jobs
                 var handle = new ComponentJobParallel<TJob, T1, T2>
                 {
                     UserJob = job,
-                    EntityIds = iterateFirst ? set1.GetDenseEntityPtr() : set2.GetDenseEntityPtr(),
+                    EntityIds = iterateFirst ? set1.GetDenseEntityReadOnlyPtr() : set2.GetDenseEntityReadOnlyPtr(),
                     Components1 = set1.GetDataPtr(),
                     Components2 = set2.GetDataPtr(),
-                    SparseIndex1 = set1.GetSparsePtr(),
-                    SparseIndex2 = set2.GetSparsePtr(),
+                    SparseIndex1 = set1.GetSparseReadOnlyPtr(),
+                    SparseIndex2 = set2.GetSparseReadOnlyPtr(),
                     MaxSparse1 = set1.SparseCapacity,
                     MaxSparse2 = set2.SparseCapacity,
                     Primary = iterateFirst ? 1 : 2
@@ -161,9 +161,9 @@ namespace Strada.Core.ECS.Jobs
             int minCount = set1.Count;
             unsafe
             {
-                int* entityIds = set1.GetDenseEntityPtr();
-                if (set2.Count < minCount) { minCount = set2.Count; entityIds = set2.GetDenseEntityPtr(); }
-                if (set3.Count < minCount) { minCount = set3.Count; entityIds = set3.GetDenseEntityPtr(); }
+                int* entityIds = set1.GetDenseEntityReadOnlyPtr();
+                if (set2.Count < minCount) { minCount = set2.Count; entityIds = set2.GetDenseEntityReadOnlyPtr(); }
+                if (set3.Count < minCount) { minCount = set3.Count; entityIds = set3.GetDenseEntityReadOnlyPtr(); }
 
                 var handle = new ComponentJobParallel<TJob, T1, T2, T3>
                 {
@@ -172,9 +172,9 @@ namespace Strada.Core.ECS.Jobs
                     Components1 = set1.GetDataPtr(),
                     Components2 = set2.GetDataPtr(),
                     Components3 = set3.GetDataPtr(),
-                    SparseIndex1 = set1.GetSparsePtr(),
-                    SparseIndex2 = set2.GetSparsePtr(),
-                    SparseIndex3 = set3.GetSparsePtr(),
+                    SparseIndex1 = set1.GetSparseReadOnlyPtr(),
+                    SparseIndex2 = set2.GetSparseReadOnlyPtr(),
+                    SparseIndex3 = set3.GetSparseReadOnlyPtr(),
                     MaxSparse1 = set1.SparseCapacity,
                     MaxSparse2 = set2.SparseCapacity,
                     MaxSparse3 = set3.SparseCapacity
@@ -214,10 +214,10 @@ namespace Strada.Core.ECS.Jobs
             int minCount = set1.Count;
             unsafe
             {
-                int* entityIds = set1.GetDenseEntityPtr();
-                if (set2.Count < minCount) { minCount = set2.Count; entityIds = set2.GetDenseEntityPtr(); }
-                if (set3.Count < minCount) { minCount = set3.Count; entityIds = set3.GetDenseEntityPtr(); }
-                if (set4.Count < minCount) { minCount = set4.Count; entityIds = set4.GetDenseEntityPtr(); }
+                int* entityIds = set1.GetDenseEntityReadOnlyPtr();
+                if (set2.Count < minCount) { minCount = set2.Count; entityIds = set2.GetDenseEntityReadOnlyPtr(); }
+                if (set3.Count < minCount) { minCount = set3.Count; entityIds = set3.GetDenseEntityReadOnlyPtr(); }
+                if (set4.Count < minCount) { minCount = set4.Count; entityIds = set4.GetDenseEntityReadOnlyPtr(); }
 
                 var handle = new ComponentJobParallel<TJob, T1, T2, T3, T4>
                 {
@@ -227,10 +227,10 @@ namespace Strada.Core.ECS.Jobs
                     Components2 = set2.GetDataPtr(),
                     Components3 = set3.GetDataPtr(),
                     Components4 = set4.GetDataPtr(),
-                    SparseIndex1 = set1.GetSparsePtr(),
-                    SparseIndex2 = set2.GetSparsePtr(),
-                    SparseIndex3 = set3.GetSparsePtr(),
-                    SparseIndex4 = set4.GetSparsePtr(),
+                    SparseIndex1 = set1.GetSparseReadOnlyPtr(),
+                    SparseIndex2 = set2.GetSparseReadOnlyPtr(),
+                    SparseIndex3 = set3.GetSparseReadOnlyPtr(),
+                    SparseIndex4 = set4.GetSparseReadOnlyPtr(),
                     MaxSparse1 = set1.SparseCapacity,
                     MaxSparse2 = set2.SparseCapacity,
                     MaxSparse3 = set3.SparseCapacity,
