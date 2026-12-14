@@ -376,7 +376,17 @@ namespace Strada.Core.ECS.Core
                 indices[unique++] = index;
             }
             n = unique;
-            _store.RemoveEntities(indices, n);
+            try
+            {
+                _store.RemoveEntities(indices, n);
+            }
+            catch
+            {
+                // The entities are retired already; a storage the walk did not reach still holds
+                // them, so no storage may be trusted to hold live entities only.
+                _store.MarkAllMembershipUnverified();
+                throw;
+            }
             _recycledIndices.AddRange(indices, n);
             _entityCount -= n;
             // One step per entity, as DestroyEntity counts: ArchetypeManager reads the
@@ -517,18 +527,18 @@ namespace Strada.Core.ECS.Core
                 // the batch itself, as the per-entity loop over live entities would skip it.
                 // An empty target and a source whose members are all live, with exact sparse arrays on
                 // both sides: the loop's result is the source's membership, so it is copied in
-                // blocks. Known from the memo when nothing changed either storage's membership since
-                // the batch that established it; otherwise checked here, once, and remembered.
+                // blocks. Known without reading the members unless something that cannot vouch for
+                // them touched either storage (see ComponentStorage.EnsureKnownExactAndAllLive);
+                // otherwise checked here, once, and trusted again until that happens.
                 var target = _store.TryGetStorage<T>();
                 byte* active = (byte*)_active.GetUnsafeReadOnlyPtr();
                 if (!ReferenceEquals(target, source) && (target == null || target.Count == 0)
-                    && source.EnsureKnownExactAndAllLive(this, active, _active.Length))
+                    && source.EnsureKnownExactAndAllLive(active, _active.Length))
                 {
                     target ??= _store.GetOrCreateStorage<T>();   // there is a live member: the loop creates it too
-                    if (target.EnsureKnownExactAndAllLive(this, active, _active.Length))
+                    if (target.EnsureKnownExactAndAllLive(active, _active.Length))
                     {
                         target.CopyMembershipFrom(source, component);
-                        target.MarkExactAndAllLive(this);
                         return;
                     }
                 }
@@ -577,11 +587,11 @@ namespace Strada.Core.ECS.Core
                 // Live members only, in the dense order of the snapshot, as the per-entity loop
                 // removes them: a component restored onto a retired index stays. When every
                 // member is live (the normal case) that is the whole storage, and Clear does it.
-                // Every member live and the sparse array exact, by the memo: no per-member work.
-                if (storage.IsKnownExactAndAllLive(this))
+                // Every member live and the sparse array exact, known without reading them: no
+                // per-member work.
+                if (storage.IsKnownExactAndAllLive())
                 {
                     storage.ClearExact();
-                    storage.MarkExactAndAllLive(this);
                     return;
                 }
 
@@ -647,7 +657,7 @@ namespace Strada.Core.ECS.Core
                 return;
 
             var storage = _store.GetOrCreateStorage<T>();
-            storage.Add(entity.Index, default);
+            storage.AddLive(entity.Index, default);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -657,7 +667,7 @@ namespace Strada.Core.ECS.Core
                 return;
 
             var storage = _store.GetOrCreateStorage<T>();
-            storage.Add(entity.Index, component);
+            storage.AddLive(entity.Index, component);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -19,12 +19,12 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach(QueryDelegate<T1> action)
         {
-            ref var sparseSet = ref _storage1.GetSparseSet();
+            ref var sparseSet = ref _storage1.GetSparseSetForRead();
             int count = sparseSet.Count;
 
             unsafe
             {
-                int* entities = sparseSet.GetDenseEntityPtr();
+                int* entities = sparseSet.GetDenseEntityReadOnlyPtr();
                 T1* data = sparseSet.GetDataPtr();
                 int guard = sparseSet.StructuralVersion;
 
@@ -55,12 +55,12 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach<TState>(ref TState state, QueryDelegateWithState<TState, T1> action)
         {
-            ref var sparseSet = ref _storage1.GetSparseSet();
+            ref var sparseSet = ref _storage1.GetSparseSetForRead();
             int count = sparseSet.Count;
 
             unsafe
             {
-                int* entities = sparseSet.GetDenseEntityPtr();
+                int* entities = sparseSet.GetDenseEntityReadOnlyPtr();
                 T1* data = sparseSet.GetDataPtr();
                 int guard = sparseSet.StructuralVersion;
 
@@ -77,7 +77,7 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEachReadOnly(QueryDelegateReadOnly<T1> action)
         {
-            ref var sparseSet = ref _storage1.GetSparseSet();
+            ref var sparseSet = ref _storage1.GetSparseSetForRead();
             int count = sparseSet.Count;
 
             unsafe
@@ -114,12 +114,12 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach<TJob>(ref TJob job) where TJob : struct, IJobComponent<T1>
         {
-            ref var sparseSet = ref _storage1.GetSparseSet();
+            ref var sparseSet = ref _storage1.GetSparseSetForRead();
             int count = sparseSet.Count;
 
             unsafe
             {
-                int* entities = sparseSet.GetDenseEntityPtr();
+                int* entities = sparseSet.GetDenseEntityReadOnlyPtr();
                 T1* data = sparseSet.GetDataPtr();
                 int guard = sparseSet.StructuralVersion;
 
@@ -150,8 +150,8 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach(QueryDelegate<T1, T2> action)
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
 
             unsafe
             {
@@ -168,7 +168,7 @@ namespace Strada.Core.ECS.Query
                 // of up to a million ints, plus a branch that is never taken, on every entity.
                 if (set1.Count <= set2.Count)
                 {
-                    int* entities = set1.GetDenseEntityPtr();
+                    int* entities = set1.GetDenseEntityReadOnlyPtr();
                     int count = set1.Count;
 
                     for (int i = 0; i < count; i++)
@@ -190,7 +190,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else
                 {
-                    int* entities = set2.GetDenseEntityPtr();
+                    int* entities = set2.GetDenseEntityReadOnlyPtr();
                     int count = set2.Count;
 
                     for (int i = 0; i < count; i++)
@@ -221,8 +221,8 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach<TState>(ref TState state, QueryDelegateWithState<TState, T1, T2> action)
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
 
             unsafe
             {
@@ -233,7 +233,7 @@ namespace Strada.Core.ECS.Query
 
                 if (set1.Count <= set2.Count)
                 {
-                    int* entities = set1.GetDenseEntityPtr();
+                    int* entities = set1.GetDenseEntityReadOnlyPtr();
                     int count = set1.Count;
 
                     for (int i = 0; i < count; i++)
@@ -253,7 +253,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else
                 {
-                    int* entities = set2.GetDenseEntityPtr();
+                    int* entities = set2.GetDenseEntityReadOnlyPtr();
                     int count = set2.Count;
 
                     for (int i = 0; i < count; i++)
@@ -281,8 +281,8 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach<TJob>(ref TJob job) where TJob : struct, IJobComponent<T1, T2>
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
 
             unsafe
             {
@@ -293,7 +293,7 @@ namespace Strada.Core.ECS.Query
 
                 if (set1.Count <= set2.Count)
                 {
-                    int* entities = set1.GetDenseEntityPtr();
+                    int* entities = set1.GetDenseEntityReadOnlyPtr();
                     int count = set1.Count;
 
                     for (int i = 0; i < count; i++)
@@ -313,7 +313,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else
                 {
-                    int* entities = set2.GetDenseEntityPtr();
+                    int* entities = set2.GetDenseEntityReadOnlyPtr();
                     int count = set2.Count;
 
                     for (int i = 0; i < count; i++)
@@ -357,9 +357,9 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach(QueryDelegate<T1, T2, T3> action)
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
-            ref var set3 = ref _storage3.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
+            ref var set3 = ref _storage3.GetSparseSetForRead();
 
             int count1 = set1.Count;
             int count2 = set2.Count;
@@ -379,7 +379,7 @@ namespace Strada.Core.ECS.Query
                 // random read that can only ever return i. See EntityQuery<T1, T2>.ForEach.
                 if (count1 <= count2 && count1 <= count3)
                 {
-                    int* entities = set1.GetDenseEntityPtr();
+                    int* entities = set1.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count1; i++)
                     {
@@ -402,7 +402,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else if (count2 <= count3)
                 {
-                    int* entities = set2.GetDenseEntityPtr();
+                    int* entities = set2.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count2; i++)
                     {
@@ -423,7 +423,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else
                 {
-                    int* entities = set3.GetDenseEntityPtr();
+                    int* entities = set3.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count3; i++)
                     {
@@ -455,9 +455,9 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach<TState>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3> action)
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
-            ref var set3 = ref _storage3.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
+            ref var set3 = ref _storage3.GetSparseSetForRead();
 
             int count1 = set1.Count;
             int count2 = set2.Count;
@@ -474,7 +474,7 @@ namespace Strada.Core.ECS.Query
 
                 if (count1 <= count2 && count1 <= count3)
                 {
-                    int* entities = set1.GetDenseEntityPtr();
+                    int* entities = set1.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count1; i++)
                     {
@@ -495,7 +495,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else if (count2 <= count3)
                 {
-                    int* entities = set2.GetDenseEntityPtr();
+                    int* entities = set2.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count2; i++)
                     {
@@ -516,7 +516,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else
                 {
-                    int* entities = set3.GetDenseEntityPtr();
+                    int* entities = set3.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count3; i++)
                     {
@@ -545,9 +545,9 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach<TJob>(ref TJob job) where TJob : struct, IJobComponent<T1, T2, T3>
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
-            ref var set3 = ref _storage3.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
+            ref var set3 = ref _storage3.GetSparseSetForRead();
 
             int count1 = set1.Count;
             int count2 = set2.Count;
@@ -564,7 +564,7 @@ namespace Strada.Core.ECS.Query
 
                 if (count1 <= count2 && count1 <= count3)
                 {
-                    int* entities = set1.GetDenseEntityPtr();
+                    int* entities = set1.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count1; i++)
                     {
@@ -585,7 +585,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else if (count2 <= count3)
                 {
-                    int* entities = set2.GetDenseEntityPtr();
+                    int* entities = set2.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count2; i++)
                     {
@@ -606,7 +606,7 @@ namespace Strada.Core.ECS.Query
                 }
                 else
                 {
-                    int* entities = set3.GetDenseEntityPtr();
+                    int* entities = set3.GetDenseEntityReadOnlyPtr();
 
                     for (int i = 0; i < count3; i++)
                     {

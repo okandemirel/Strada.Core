@@ -165,10 +165,24 @@ Creating entities together with their first components has its own form,
 followed by one `AddComponents` per value array, without the per-entity liveness checks the
 general batch add makes, because the entities were just created.
 
-The by-component forms remember, per storage, that every member is a live entity (checked once,
-then kept until the storage's membership changes). With that known, adding a component to an
-empty storage for every holder of another copies the holder's membership in blocks, and removing
-a component from every holder resets the storage without visiting each member.
+The by-component forms rely on every member of a storage being a live entity, which holds by
+construction while the members change only through `EntityManager` (its adds check or create
+the entity; a destroy removes the entity from every storage; `Clear` and `RestoreState` empty
+them). With that known, adding a component to an empty storage for every holder of another
+copies the holder's membership in blocks, and removing a component from every holder resets
+the storage without visiting each member, however much the membership changed in between.
+Anything that can put a member in without that check marks the storage, and the next batch over
+it reads the members once (then trusts them again): `ComponentStorage<T>.Add` by bare index
+(which `ComponentStore.RestoreComponentBoxed`, the inspector and `ReactiveComponentStorage` go
+through), and every writable route to the sparse set: `GetSparseSet()`, the set's own `Add` and
+`AddRange`, `GetDenseEntityPtr`, `GetSparsePtr` and `GetEntitySlice`. Strada's own queries and jobs
+read through internal accessors and the read-only pointers (`GetDenseEntityReadOnlyPtr`,
+`GetSparseReadOnlyPtr`), so they mark nothing; code that only reads should use those too. The
+generated 9–16 component queries go through `GetSparseSet()`, so a batch after one of them pays
+the one read. Two things are not seen: a writable pointer or slice kept past a batch call and
+written afterwards, and a copy of the `SparseSet` struct taken before a batch call and written
+through afterwards (its pointers, or its own `Add`, which marks only the copy). Do not write
+through a pointer, slice or set copy obtained before the last structural change or batch call.
 
 The per-entity work of the batches runs in Burst-compiled kernels called on the main thread.
 In the Editor they compile synchronously, so the first batch call of a session can pause while

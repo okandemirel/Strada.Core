@@ -103,6 +103,14 @@ namespace Strada.ComparativeBench.Ecs
         void DestroyAll(EcsPath path);
         /// <summary>Live entities that hold the tag, read from the ECS's own state.</summary>
         int TaggedCount();
+        /// <summary>Every holder of the tag the ECS stores, live or not (Strada: the tag storage's member count; Unity: the tag query).</summary>
+        int TagHolders();
+        /// <summary>
+        /// Destroys the entity in <paramref name="slot"/> (one of the per-entity setup's handles) and
+        /// creates a replacement holding the same position and velocity, one entity at a time: the
+        /// state the checksums read is unchanged, the position holders' membership is not.
+        /// </summary>
+        void ReplaceOne(int slot);
         /// <summary>Live entities that hold a position, read from the ECS's own state (Unity: the EPos query).</summary>
         int PositionCount();
         /// <summary>See <see cref="EcsState"/>; read from the ECS's own state.</summary>
@@ -133,6 +141,8 @@ namespace Strada.ComparativeBench.Ecs
         public void AddTagAll(EcsPath path) { for (int i = 0; i < _tag.Length; i++) _tag[i] = 1; }
         public void RemoveTagAll(EcsPath path) { for (int i = 0; i < _tag.Length; i++) _tag[i] = 0; }
         public int TaggedCount() { int n = 0; for (int i = 0; i < _tag.Length; i++) n += _tag[i]; return n; }
+        public int TagHolders() => TaggedCount();
+        public void ReplaceOne(int slot) { _pos[slot] = new SPos { X = slot, Y = slot, Z = slot }; _vel[slot] = new SVel { X = 1, Y = 2, Z = 3 }; _tag[slot] = 0; }
         public int PositionCount() => _pos.Length;
         public void DestroyAll(EcsPath path) { _pos = Array.Empty<SPos>(); _vel = Array.Empty<SVel>(); _tag = Array.Empty<int>(); }
         public long State()
@@ -202,6 +212,15 @@ namespace Strada.ComparativeBench.Ecs
             int n = N; for (int i = 0; i < n; i++) _em.RemoveComponent<STag>(_entities[i]);
         }
         public int TaggedCount() { int c = 0, n = N; for (int i = 0; i < n; i++) if (_em.HasComponent<STag>(_entities[i])) c++; return c; }
+        public int TagHolders() => _em.Store.TryGetStorage<STag>()?.Count ?? 0;
+        public void ReplaceOne(int slot)
+        {
+            _em.DestroyEntity(_entities[slot]);
+            var e = _em.CreateEntity();
+            _em.AddComponent(e, new SPos { X = slot, Y = slot, Z = slot });
+            _em.AddComponent(e, new SVel { X = 1, Y = 2, Z = 3 });
+            _entities[slot] = e;
+        }
         public int PositionCount() { int c = 0, n = N; for (int i = 0; i < n; i++) if (_em.HasComponent<SPos>(_entities[i])) c++; return c; }
         public void DestroyAll(EcsPath path)
         {
@@ -290,6 +309,16 @@ namespace Strada.ComparativeBench.Ecs
             else for (int i = 0; i < _entities.Length; i++) _em.RemoveComponent<ETag>(_entities[i]);
         }
         public int TaggedCount() => _tagQuery.CalculateEntityCount();
+        public int TagHolders() => _tagQuery.CalculateEntityCount();
+        public void ReplaceOne(int slot)
+        {
+            if (!_entities.IsCreated) throw new InvalidOperationException("no handles: create with EcsPath.PerEntity in setup");
+            _em.DestroyEntity(_entities[slot]);
+            var e = _em.CreateEntity(_archetype);
+            _em.SetComponentData(e, new EPos { X = slot, Y = slot, Z = slot });
+            _em.SetComponentData(e, new EVel { X = 1, Y = 2, Z = 3 });
+            _entities[slot] = e;
+        }
         public int PositionCount() => _posQuery.CalculateEntityCount();
         public void DestroyAll(EcsPath path)
         {

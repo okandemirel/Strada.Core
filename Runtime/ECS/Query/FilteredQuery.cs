@@ -142,7 +142,7 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach(QueryDelegate<T1> action)
         {
-            ref var set = ref _storage.GetSparseSet();
+            ref var set = ref _storage.GetSparseSetForRead();
             int count = set.Count;
 
             // Copied out of the builder so the loop reads them from registers or the local
@@ -153,7 +153,7 @@ namespace Strada.Core.ECS.Query
 
             unsafe
             {
-                int* entities = set.GetDenseEntityPtr();
+                int* entities = set.GetDenseEntityReadOnlyPtr();
                 T1* data = set.GetDataPtr();
                 int guard = set.StructuralVersion;
 
@@ -221,8 +221,8 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach(QueryDelegate<T1, T2> action)
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
             bool useFirst = set1.Count <= set2.Count;
 
             var withFilters = _withFilters;
@@ -230,7 +230,7 @@ namespace Strada.Core.ECS.Query
 
             unsafe
             {
-                int* entities = useFirst ? set1.GetDenseEntityPtr() : set2.GetDenseEntityPtr();
+                int* entities = useFirst ? set1.GetDenseEntityReadOnlyPtr() : set2.GetDenseEntityReadOnlyPtr();
                 int count = useFirst ? set1.Count : set2.Count;
 
                 T1* data1 = set1.GetDataPtr();
@@ -311,9 +311,9 @@ namespace Strada.Core.ECS.Query
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ForEach(QueryDelegate<T1, T2, T3> action)
         {
-            ref var set1 = ref _storage1.GetSparseSet();
-            ref var set2 = ref _storage2.GetSparseSet();
-            ref var set3 = ref _storage3.GetSparseSet();
+            ref var set1 = ref _storage1.GetSparseSetForRead();
+            ref var set2 = ref _storage2.GetSparseSetForRead();
+            ref var set3 = ref _storage3.GetSparseSetForRead();
 
             int count1 = set1.Count;
             int count2 = set2.Count;
@@ -330,19 +330,19 @@ namespace Strada.Core.ECS.Query
 
                 if (count1 <= count2 && count1 <= count3)
                 {
-                    entities = set1.GetDenseEntityPtr();
+                    entities = set1.GetDenseEntityReadOnlyPtr();
                     minCount = count1;
                     driving = 1;
                 }
                 else if (count2 <= count3)
                 {
-                    entities = set2.GetDenseEntityPtr();
+                    entities = set2.GetDenseEntityReadOnlyPtr();
                     minCount = count2;
                     driving = 2;
                 }
                 else
                 {
-                    entities = set3.GetDenseEntityPtr();
+                    entities = set3.GetDenseEntityReadOnlyPtr();
                     minCount = count3;
                     driving = 3;
                 }

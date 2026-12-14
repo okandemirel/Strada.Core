@@ -56,14 +56,29 @@ Unity Entities uses count-only batch create with bulk component copy and query-w
 add/remove; Strada uses `CreateEntities` with one value array per component for
 creation and the by-component batch APIs (`AddComponentToAllWith`,
 `RemoveComponentFromAll`) for tags; its untimed resets clear the world with
-`DestroyAllWith`, as Unity Entities' do with a query-wide destroy. Strada's fastest tag
-add/remove rows are warm-memo numbers: after the warm-up sample, each by-component call finds
-the storage's "exact and all live" memo (every member is a live entity, the sparse array is the
-exact inverse of the dense one) still valid, so the add block-copies the holder's membership
-and the remove resets the storage without visiting members. A cold call (memo miss) measured
-about 1.3 ns per entity for the add, against Unity Entities' about 0.6. The memo is invalidated
-by any membership change to the storage (an add, remove, destroy, clear or array growth moves its
-structural version), which includes `EntityManager.Clear` and `RestoreState`. The parallel row forces synchronous Burst
+`DestroyAllWith`, as Unity Entities' do with a query-wide destroy. Strada's by-component
+calls rely on every member of a storage being a live entity and its sparse array being the exact
+inverse of the dense one, which holds by construction while the members change only through
+`EntityManager`; then the add block-copies the holder's membership and the remove resets the
+storage without visiting members, however much the membership changed in between. The add is
+published twice: as the plain fastest row, where the holders' membership is as the previous
+sample left it, and as "after the source's membership changed (one holder destroyed and
+re-created per entity)", where each candidate's untimed reset first destroys one position holder
+and creates a replacement with the same values, one entity at a time (the slot moves each sample,
+in the same sequence for every candidate), then strips the tag. Both rows measure Strada's
+trusted path: the replacement goes through `EntityManager`, so no member is read. Strada reads
+every member of a storage once, at its next by-component call, only after something that cannot
+vouch for them: raw access (`GetDenseEntityPtr`, `GetSparsePtr`, `GetEntitySlice`, the set's own
+`Add`/`AddRange`), any `GetSparseSet()` call, an add by bare index (`ComponentStorage.Add`, so the
+reactive wrapper's adds and `RestoreComponentBoxed`), or a generated 9–16 component query (which
+goes through `GetSparseSet()`). No row here measures that case. A scratch measurement on the
+current code (not part of this suite: 100k members, Editor/Mono, 21 interleaved samples, load
+average about 50) put the add at 0.17 ns per entity trusted and 1.27 ns per entity when the source's
+members are read first, against Unity Entities' 0.6 in this suite. The second row's checksum adds the
+tag's holders as the ECS stores them, live or not (Strada: the tag storage's member count), to the
+tagged live count; both must equal the 100k live position holders, so a missing tag or a tag on a
+member that is not a live entity stops the run. It cannot tell a tag kept on the destroyed entity's
+index from one added to its replacement, because Strada reissues that index to the replacement. The parallel row forces synchronous Burst
 compilation, completes each ECS's own job handle, and is relabelled if Burst is disabled.
 A framework that cannot express a scenario is not a candidate in it, and its cell shows "—".
 

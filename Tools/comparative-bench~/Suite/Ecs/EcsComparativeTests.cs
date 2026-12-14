@@ -140,6 +140,43 @@ namespace Strada.ComparativeBench.Ecs
         [Test]
         public void AddTag_100k_Fastest() => TagScenario(EcsPath.Fastest, add: true);
 
+        /// <summary>
+        /// The fastest add after the source's membership changed: before every sample (untimed) each
+        /// candidate destroys one entity that holds the position, creates a replacement with the same
+        /// position and velocity, per entity, and then strips the tag the fastest way. So every timed
+        /// add meets a source whose membership changed since the last batch, which the other fastest
+        /// add row never does. The replaced slot moves each sample, in the same sequence for every
+        /// candidate. The checksum adds the tag's holders as the ECS stores them, live or not, to the
+        /// tagged live count: both must be exactly the 100k live position holders.
+        /// </summary>
+        [Test]
+        public void AddTag_100k_Fastest_Cold()
+        {
+            var adapters = Adapters();
+            try
+            {
+                foreach (var a in adapters) a.Create(Entities, EcsPath.PerEntity);   // untimed setup that keeps per-entity handles
+                var candidates = new List<Candidate>();
+                foreach (var a in adapters)
+                {
+                    var local = a;
+                    int replaced = 0;
+                    candidates.Add(new Candidate(a.Name, () => local.AddTagAll(EcsPath.Fastest),
+                        () => CompBench.Mix(local.TaggedCount(), local.TagHolders(), local.State()),
+                        () =>
+                        {
+                            local.ReplaceOne((int)(replaced++ * 7919L % Entities));
+                            local.RemoveTagAll(EcsPath.Fastest);
+                            Require(local, Entities, 0, "reset");
+                            if (local.TagHolders() != 0) throw new InvalidOperationException($"{local.Name}: after reset {local.TagHolders()} tag holders remain");
+                        }));
+                }
+                CompBench.Run(Domain, $"Add a zero-size tag component on 100k entities, {FastestTag}, after the source's membership changed (one holder destroyed and re-created per entity)",
+                    Entities, CompBench.Mix(Entities, Entities, Created), candidates, warmup: 1, samples: 5);
+            }
+            finally { foreach (var a in adapters) a.Dispose(); }
+        }
+
         [Test]
         public void RemoveTag_100k_PerEntity() => TagScenario(EcsPath.PerEntity, add: false);
 
