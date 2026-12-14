@@ -149,6 +149,44 @@ Assert.IsFalse(entityManager.Exists(entity1)); // Version mismatch
 Assert.IsTrue(entityManager.Exists(entity2));
 ```
 
+### Batch Changes
+
+Adding, removing and destroying in bulk has batch forms: by an array of handles, or by
+component (every entity that holds one). A batch leaves the world exactly as the
+per-entity loop would: dead handles and repeats are skipped, the dense order is the same,
+destroyed indices are recycled in the same order. Each storage waits for its jobs once (only
+if the batch changes it), grows at most once and changes structurally once, and nothing is
+allocated once the manager's batch buffer has reached the batch size. With a
+`ReactiveEntityManager` attached, a batch destroy goes entity by entity so every `OnRemove`
+callback still runs.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Unity.Collections;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Frozen : IComponent { }
+
+var entityManager = new EntityManager();
+var entities = new NativeArray<Entity>(1000, Allocator.Temp);
+var positions = new NativeArray<Position>(1000, Allocator.Temp);
+
+entityManager.CreateEntities(entities);
+entityManager.AddComponents(entities, positions);          // one value per entity
+entityManager.AddComponents<Frozen>(entities);             // a zero-size tag: the same value for all
+entityManager.RemoveComponents<Frozen>(entities);
+
+entityManager.AddComponentToAllWith<Position, Frozen>();   // every entity holding Position
+entityManager.RemoveComponentFromAll<Frozen>();
+entityManager.DestroyAllWith<Position>();                  // or DestroyEntities(entities)
+
+entities.Dispose();
+positions.Dispose();
+entityManager.Dispose();
+```
+
 ---
 
 ## Queries
@@ -440,6 +478,15 @@ public struct MoveJob : IJobComponent<Position, Velocity>
 }
 ```
 
+Burst compiles the job wrappers ahead of time in a player only when each closed wrapper
+type is registered with `[assembly: RegisterGenericJobType(...)]`. Strada's source
+generator emits those registrations for every non-generic `IJobComponent` struct that
+carries its own `[BurstCompile]` and that assembly-level code can name (not a `private`
+nested one); a wrapper you registered by hand is not registered twice. A job without
+`[BurstCompile]` is left alone, so it cannot fail a player build. That the generated
+attributes are present is tested; an IL2CPP player build with them has not yet been
+verified, so keep hand-written registrations where a player build depends on them.
+
 ### Scheduling Jobs
 
 ```csharp
@@ -588,9 +635,21 @@ void OnDestroy()
 ```csharp
 // Entity operations
 Entity CreateEntity()
+void CreateEntities(NativeArray<Entity> entities)
 void DestroyEntity(Entity entity)
+void DestroyEntities(NativeArray<Entity> entities)
+void DestroyAllWith<T>() where T : unmanaged, IComponent
 bool Exists(Entity entity)
 int EntityCount { get; }
+
+// Batch component operations
+void AddComponents<T>(NativeArray<Entity> entities)
+void AddComponents<T>(NativeArray<Entity> entities, T component)
+void AddComponents<T>(NativeArray<Entity> entities, NativeArray<T> components)
+void RemoveComponents<T>(NativeArray<Entity> entities)
+void AddComponentToAllWith<TWith, T>()
+void AddComponentToAllWith<TWith, T>(T component)
+void RemoveComponentFromAll<T>()
 
 // Component operations
 void AddComponent<T>(Entity entity, T component) where T : unmanaged, IComponent

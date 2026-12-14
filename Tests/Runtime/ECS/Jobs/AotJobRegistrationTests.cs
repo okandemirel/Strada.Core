@@ -80,6 +80,39 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Jobs
             Assert.That(em.GetComponent<Fourth>(e).Value, Is.EqualTo(1));
         }
 
+        // Registered by no one in this file: Strada's source generator must do it (M02-07).
+        [BurstCompile]
+        public struct GeneratedOnly : IJobComponent<Counter, Other>
+        {
+            public void Execute(int entity, ref Counter c, ref Other o) => c.Value += o.Value;
+        }
+
+        // No [BurstCompile]: the generator leaves it alone, so it can never fail a player build.
+        public struct NotForBurst : IJobComponent<Counter>
+        {
+            public void Execute(int entity, ref Counter c) => c.Value++;
+        }
+
+        [Test]
+        public void AJobWithoutHandWrittenAttributes_HasItsWrappersRegisteredByTheGenerator()
+        {
+            // Counted, not collected into a set: a registration emitted twice must show as 2.
+            var registered = new System.Collections.Generic.Dictionary<System.Type, int>();
+            foreach (var data in typeof(AotJobRegistrationTests).Assembly.GetCustomAttributesData())
+                if (data.AttributeType == typeof(Unity.Jobs.RegisterGenericJobTypeAttribute) && data.ConstructorArguments.Count == 1)
+                {
+                    var type = (System.Type)data.ConstructorArguments[0].Value;
+                    registered.TryGetValue(type, out int count);
+                    registered[type] = count + 1;
+                }
+            int Count(System.Type type) => registered.TryGetValue(type, out int c) ? c : 0;
+
+            Assert.AreEqual(1, Count(typeof(ComponentJobParallel<GeneratedOnly, Counter, Other>)));
+            Assert.AreEqual(1, Count(typeof(ComponentJobParallelAligned<GeneratedOnly, Counter, Other>)));
+            Assert.AreEqual(1, Count(typeof(ComponentJobParallel<AddOne, Counter>)), "a hand-written registration is kept, not doubled");
+            Assert.AreEqual(0, Count(typeof(ComponentJobParallel<NotForBurst, Counter>)), "a job without [BurstCompile] is not registered");
+        }
+
         [Test]
         public void RegisteredTwoComponentJob_RunsThroughTheGenericApi()
         {

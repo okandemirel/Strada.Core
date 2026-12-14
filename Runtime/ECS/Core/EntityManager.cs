@@ -199,13 +199,302 @@ namespace Strada.Core.ECS.Core
         }
 
         /// <summary>
-        /// Destroys multiple entities at once for better performance.
+        /// Destroys every entity in <paramref name="entities"/> that exists, leaving the world as a
+        /// <see cref="DestroyEntity"/> per entity, in order, would: stale handles, repeats and
+        /// <see cref="Entity.Null"/> are skipped, and indices are recycled in the same order.
         /// </summary>
+        /// <remarks>
+        /// Each component storage is walked once for the whole batch, waits for its jobs only
+        /// when a destroyed entity is in it, and changes structurally once. With destroy
+        /// callbacks attached (a <see cref="Reactive.ReactiveEntityManager"/>), which may destroy,
+        /// create or clear from inside, each entity goes through <see cref="DestroyEntity"/>
+        /// so every callback sees the world it saw before. Allocates nothing once the manager's
+        /// batch buffer has grown to the batch size. Every storage's jobs are completed before
+        /// anything changes, so a completion that throws leaves every entity alive. A storage's
+        /// structural version moves once per batch; see the remarks on
+        /// <see cref="AddComponents{T}(NativeArray{Entity}, T)"/>.
+        /// </remarks>
         public void DestroyEntities(NativeArray<Entity> entities)
         {
+            if (EntityDestroying != null)
+            {
+                for (int i = 0; i < entities.Length; i++)
+                    DestroyEntity(entities[i]);
+                return;
+            }
+
+            unsafe
+            {
+                int* indices = BatchBuffer(entities.Length);
+                var source = (Entity*)entities.GetUnsafeReadOnlyPtr();
+                int* versions = (int*)_versions.GetUnsafeReadOnlyPtr();
+                byte* active = (byte*)_active.GetUnsafeReadOnlyPtr();
+                int length = _versions.Length, n = 0;
+                for (int i = 0; i < entities.Length; i++)
+                {
+                    int index = source[i].Index;
+                    if (index <= 0 || index >= length || active[index] != 1 || versions[index] != source[i].Version)
+                        continue;
+                    indices[n++] = index;   // a repeat stays in for now; RetireIndices drops it
+                }
+                RetireIndices(indices, n);
+            }
+        }
+
+        /// <summary>
+        /// Destroys every entity that holds <typeparamref name="T"/>, in the storage's dense
+        /// order, as <see cref="DestroyEntities"/> does. Strada's "query" for a batch is a
+        /// component storage: the entities holding <typeparamref name="T"/> are its members.
+        /// </summary>
+        public void DestroyAllWith<T>() where T : unmanaged, IComponent
+        {
+            var storage = _store.TryGetStorage<T>();
+            if (storage == null || storage.Count == 0) return;
+
+            unsafe
+            {
+                // Copied first: destroying removes from the storage being read.
+                ref var set = ref storage.GetSparseSetForSchedule();
+                int n = set.Count;
+                if (EntityDestroying != null)
+                {
+                    // Handles taken up front, so a callback that destroys or creates during the
+                    // walk meets a stale handle (a no-op), never a recycled index. Not in the
+                    // shared batch buffer: a callback may run a batch of its own, so each
+                    // callback nesting depth has a kept buffer of its own.
+                    var handles = HandleBuffer(n);
+                    int* members = set.GetDenseEntityReadOnlyPtr();
+                    var target = (Entity*)handles.GetUnsafePtr();
+                    for (int i = 0; i < n; i++) target[i] = GetEntity(members[i]);
+                    _handleDepth++;
+                    try { DestroyEntities(handles.AsArray()); }
+                    finally { _handleDepth--; }
+                    return;
+                }
+
+                int* indices = BatchBuffer(n);
+                int live = LiveMembers(set.GetDenseEntityReadOnlyPtr(), n, indices);
+                RetireIndices(indices, live);
+            }
+        }
+
+        /// <summary>
+        /// Copies the live entities among <paramref name="members"/> (a storage's dense indices)
+        /// into <paramref name="target"/>, in order. A member is normally live (a destroy removes
+        /// it from every storage), but a component restored onto a retired index is not, and the
+        /// per-entity loop would skip it.
+        /// </summary>
+        private unsafe int LiveMembers(int* members, int n, int* target)
+        {
+            byte* active = (byte*)_active.GetUnsafeReadOnlyPtr();
+            int length = _active.Length, live = 0;
+            for (int i = 0; i < n; i++)
+            {
+                int index = members[i];
+                if (index > 0 && index < length && active[index] == 1) target[live++] = index;
+            }
+            return live;
+        }
+
+        /// <summary>
+        /// The second half of a batch destroy, given live indices (repeats allowed). Every job of
+        /// every storage the batch touches is completed before anything changes, so a completion
+        /// that fails leaves the entities, their components and the count as they were. Then
+        /// repeats are dropped, in order, and the rest retired.
+        /// </summary>
+        private unsafe void RetireIndices(int* indices, int n)
+        {
+            if (n == 0) return;
+            _store.CompleteJobsOf(indices, n);
+
+            byte* active = (byte*)_active.GetUnsafePtr();
+            int unique = 0;
+            for (int i = 0; i < n; i++)
+            {
+                int index = indices[i];
+                if (active[index] != 1) continue;   // a repeat earlier in the batch retired it
+                active[index] = 0;
+                indices[unique++] = index;
+            }
+            n = unique;
+            _store.RemoveEntities(indices, n);
+            _recycledIndices.AddRange(indices, n);
+            _entityCount -= n;
+            // One step per entity, as DestroyEntity counts: ArchetypeManager reads the
+            // difference as the number of destroys since its last sweep.
+            _destroyVersion += n;
+        }
+
+        // Scratch for the batch paths, grown on demand and kept, so a batch of a size seen
+        // before allocates nothing.
+        private NativeList<int> _batchBuffer;
+
+        // One kept handle buffer per callback nesting depth, for the reactive DestroyAllWith.
+        private List<NativeList<Entity>> _handleBuffers;
+        private int _handleDepth;
+        private int _handleBuffersMade;   // read by a test: a warmed call must not make another
+
+        private NativeList<Entity> HandleBuffer(int length)
+        {
+            _handleBuffers ??= new List<NativeList<Entity>>(2);
+            while (_handleBuffers.Count <= _handleDepth)
+            {
+                _handleBuffers.Add(new NativeList<Entity>(Math.Max(length, 64), Allocator.Persistent));
+                _handleBuffersMade++;
+            }
+            var buffer = _handleBuffers[_handleDepth];
+            buffer.ResizeUninitialized(length);
+            _handleBuffers[_handleDepth] = buffer;   // the list header is a struct copy
+            return buffer;
+        }
+
+        private unsafe int* BatchBuffer(int length)
+        {
+            if (!_batchBuffer.IsCreated)
+                _batchBuffer = new NativeList<int>(Math.Max(length, 64), Allocator.Persistent);
+            _batchBuffer.ResizeUninitialized(length);
+            return (int*)_batchBuffer.GetUnsafePtr();
+        }
+
+        /// <summary>
+        /// Writes each handle's index into the batch buffer, or -1 for a handle that does not
+        /// exist, keeping positions aligned with <paramref name="entities"/>.
+        /// </summary>
+        private unsafe int* LiveIndices(NativeArray<Entity> entities, out int live)
+        {
+            int* indices = BatchBuffer(entities.Length);
+            var source = (Entity*)entities.GetUnsafeReadOnlyPtr();
+            int* versions = (int*)_versions.GetUnsafeReadOnlyPtr();
+            byte* active = (byte*)_active.GetUnsafeReadOnlyPtr();
+            int length = _versions.Length;
+            live = 0;
             for (int i = 0; i < entities.Length; i++)
             {
-                DestroyEntity(entities[i]);
+                int index = source[i].Index;
+                bool exists = index > 0 && index < length && active[index] == 1 && versions[index] == source[i].Version;
+                indices[i] = exists ? index : -1;
+                if (exists) live++;
+            }
+            return indices;
+        }
+
+        /// <summary>
+        /// Adds <typeparamref name="T"/> with its default value (a tag, typically) to every
+        /// existing entity in <paramref name="entities"/>; see <see cref="AddComponents{T}(NativeArray{Entity}, T)"/>.
+        /// </summary>
+        public void AddComponents<T>(NativeArray<Entity> entities) where T : unmanaged, IComponent
+            => AddComponents(entities, default(T));
+
+        /// <summary>
+        /// Adds <paramref name="component"/> to every existing entity in <paramref name="entities"/>,
+        /// leaving the world as an <see cref="AddComponent{T}(Entity, T)"/> per entity, in order,
+        /// would: dead handles are skipped, an entity that already holds the component has it
+        /// overwritten. The storage waits for its jobs once, grows its arrays at most once and
+        /// changes structurally once. Allocates nothing in steady state.
+        /// </summary>
+        /// <remarks>
+        /// Structural version: every batch method here (add, remove, destroy, and their
+        /// by-component forms) moves each storage's <c>StructuralVersion</c> once per batch, where
+        /// the per-entity loop moves it once per change. The version means "changed since you
+        /// last looked", which queries and the alignment memo compare for equality only; it is
+        /// not a count of changes.
+        /// </remarks>
+        public void AddComponents<T>(NativeArray<Entity> entities, T component) where T : unmanaged, IComponent
+        {
+            unsafe { AddBatch(entities, null, component); }
+        }
+
+        /// <summary>
+        /// Adds <c>components[i]</c> to <c>entities[i]</c> for every existing entity, as
+        /// <see cref="AddComponents{T}(NativeArray{Entity}, T)"/> does with one value. The two
+        /// arrays must be the same length.
+        /// </summary>
+        public void AddComponents<T>(NativeArray<Entity> entities, NativeArray<T> components) where T : unmanaged, IComponent
+        {
+            if (components.Length != entities.Length)
+                throw new ArgumentException(
+                    $"components must hold one value per entity ({entities.Length}), got {components.Length}.", nameof(components));
+            unsafe { AddBatch(entities, (T*)components.GetUnsafeReadOnlyPtr(), default); }
+        }
+
+        private unsafe void AddBatch<T>(NativeArray<Entity> entities, T* values, T single) where T : unmanaged, IComponent
+        {
+            int* indices = LiveIndices(entities, out int live);
+            // No live entity, no storage: the per-entity loop would not have created one either.
+            if (live == 0) return;
+            _store.GetOrCreateStorage<T>().AddBatch(indices, entities.Length, values, single);
+        }
+
+        /// <summary>
+        /// Adds <typeparamref name="T"/> with its default value to every entity that holds
+        /// <typeparamref name="TWith"/>; see <see cref="AddComponentToAllWith{TWith, T}(T)"/>.
+        /// </summary>
+        public void AddComponentToAllWith<TWith, T>() where TWith : unmanaged, IComponent where T : unmanaged, IComponent
+            => AddComponentToAllWith<TWith, T>(default);
+
+        /// <summary>
+        /// Adds <paramref name="component"/> to every entity that holds <typeparamref name="TWith"/>,
+        /// in that storage's dense order, as <see cref="AddComponents{T}(NativeArray{Entity}, T)"/>
+        /// does for a handle array. The by-component form of a batch: no handles are needed.
+        /// </summary>
+        public void AddComponentToAllWith<TWith, T>(T component) where TWith : unmanaged, IComponent where T : unmanaged, IComponent
+        {
+            var source = _store.TryGetStorage<TWith>();
+            if (source == null || source.Count == 0) return;
+
+            unsafe
+            {
+                // Reading the filter's membership while its jobs run is safe (jobs write component
+                // data, never membership). When the filter IS the target, its own dense array would
+                // be read while written, so it is copied; overwrites only, but copied all the same.
+                // Copied, live members only: a member on a retired index is skipped, as the
+                // per-entity loop would skip it. The copy also keeps the filter's dense array
+                // from being read while written when the filter IS the target.
+                ref var set = ref source.GetSparseSetForSchedule();
+                int n = set.Count;
+                int* indices = BatchBuffer(n);
+                int live = LiveMembers(set.GetDenseEntityReadOnlyPtr(), n, indices);
+                if (live == 0) return;
+                _store.GetOrCreateStorage<T>().AddBatch(indices, live, null, component);
+            }
+        }
+
+        /// <summary>
+        /// Removes <typeparamref name="T"/> from every existing entity in <paramref name="entities"/>,
+        /// leaving the world as a <see cref="RemoveComponent{T}"/> per entity, in order, would
+        /// (the same dense order). The storage waits for its jobs only when one of the entities
+        /// holds the component, and changes structurally once. Allocates nothing in steady state.
+        /// </summary>
+        public void RemoveComponents<T>(NativeArray<Entity> entities) where T : unmanaged, IComponent
+        {
+            var storage = _store.TryGetStorage<T>();
+            if (storage == null || storage.Count == 0) return;
+            unsafe
+            {
+                int* indices = LiveIndices(entities, out int live);
+                if (live > 0) storage.RemoveBatch(indices, entities.Length);
+            }
+        }
+
+        /// <summary>
+        /// Removes <typeparamref name="T"/> from every entity that holds it, leaving the entities
+        /// alive: one job sync and one structural change.
+        /// </summary>
+        public void RemoveComponentFromAll<T>() where T : unmanaged, IComponent
+        {
+            var storage = _store.TryGetStorage<T>();
+            if (storage == null || storage.Count == 0) return;
+            unsafe
+            {
+                // Live members only, in the dense order of the snapshot, as the per-entity loop
+                // removes them: a component restored onto a retired index stays. When every
+                // member is live (the normal case) that is the whole storage, and Clear does it.
+                ref var set = ref storage.GetSparseSetForSchedule();
+                int n = set.Count;
+                int* indices = BatchBuffer(n);
+                int live = LiveMembers(set.GetDenseEntityReadOnlyPtr(), n, indices);
+                if (live == n) storage.Clear();
+                else if (live > 0) storage.RemoveBatch(indices, live);
             }
         }
 
@@ -218,7 +507,18 @@ namespace Strada.Core.ECS.Core
         public long NativeAllocatedBytes =>
             (_versions.IsCreated ? (long)_versions.Length * sizeof(int) : 0)
             + (_active.IsCreated ? (long)_active.Length * sizeof(byte) : 0)
-            + (_recycledIndices.IsCreated ? (long)_recycledIndices.Capacity * sizeof(int) : 0);
+            + (_recycledIndices.IsCreated ? (long)_recycledIndices.Capacity * sizeof(int) : 0)
+            + (_batchBuffer.IsCreated ? (long)_batchBuffer.Capacity * sizeof(int) : 0)
+            + HandleBufferBytes();
+
+        private long HandleBufferBytes()
+        {
+            if (_handleBuffers == null) return 0;
+            long total = 0;
+            for (int i = 0; i < _handleBuffers.Count; i++)
+                total += (long)_handleBuffers[i].Capacity * UnsafeUtility.SizeOf<Entity>();
+            return total;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool Exists(Entity entity)
@@ -426,6 +726,12 @@ namespace Strada.Core.ECS.Core
             if (_versions.IsCreated) _versions.Dispose();
             if (_active.IsCreated) _active.Dispose();
             if (_recycledIndices.IsCreated) _recycledIndices.Dispose();
+            if (_batchBuffer.IsCreated) _batchBuffer.Dispose();
+            if (_handleBuffers != null)
+            {
+                for (int i = 0; i < _handleBuffers.Count; i++) _handleBuffers[i].Dispose();
+                _handleBuffers = null;
+            }
         }
 
         /// <summary>

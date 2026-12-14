@@ -282,20 +282,156 @@ namespace Strada.Core.ECS.Storage
 
         public void RemoveRange(NativeArray<int> entityIndices)
         {
-            for (int i = 0; i < entityIndices.Length; i++)
-                Remove(entityIndices[i]);
+            RemoveBatch((int*)entityIndices.GetUnsafeReadOnlyPtr(), entityIndices.Length);
+        }
+
+        /// <summary>
+        /// Adds or overwrites one component per index, as a run of <see cref="Add"/> calls in the
+        /// same order would: the same members, dense order and values. A negative index is
+        /// skipped. <paramref name="values"/> holds one value per index, or is null to write
+        /// <paramref name="single"/> everywhere. Both arrays grow at most once, and the structural
+        /// version moves once, only when something was appended.
+        /// </summary>
+        internal void AddBatch(int* indices, int count, T* values, T single)
+        {
+            int maxEntity = -1;
+            for (int i = 0; i < count; i++)
+                if (indices[i] > maxEntity) maxEntity = indices[i];
+            if (maxEntity < 0) return;
+            if (maxEntity >= MaxSparseCapacity)
+            {
+                // Past the ceiling, the per-entity loop adds the valid prefix and throws at the first
+                // index the sparse array cannot hold. Rare enough to take that loop as it is.
+                for (int i = 0; i < count; i++)
+                    if (indices[i] >= 0) Add(indices[i], values != null ? values[i] : single);
+                return;
+            }
+
+            EnsureSparseCapacity(maxEntity + 1);
+            int* sparse = (int*)_sparse.GetUnsafePtr();
+            // Sized for the entities not yet members only (a repeat counts twice, an
+            // over-estimate): an overwrite-only batch must not grow, as the loop would not.
+            int candidates = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int e = indices[i];
+                if (e >= 0 && sparse[e] < 0) candidates++;
+            }
+            if (candidates > 0)
+                EnsureDenseCapacity((int)Math.Min((long)_count + candidates, MaxDenseCapacity));
+
+            int* dense = (int*)_dense.GetUnsafePtr();
+            T* data = (T*)_data.GetUnsafePtr();
+            int capacity = _dense.Length;
+            int n = _count, before = _count;
+            try
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    int e = indices[i];
+                    if (e < 0) continue;
+                    T value = values != null ? values[i] : single;
+                    int d = sparse[e];
+                    if (d >= 0) { data[d] = value; continue; }
+                    if (n >= capacity)
+                    {
+                        // Only past the dense ceiling's clamp: grow (or throw) as Add would.
+                        _count = n;
+                        EnsureDenseCapacity(n + 1);
+                        dense = (int*)_dense.GetUnsafePtr();
+                        data = (T*)_data.GetUnsafePtr();
+                        capacity = _dense.Length;
+                    }
+                    dense[n] = e;
+                    data[n] = value;
+                    sparse[e] = n;
+                    n++;
+                }
+            }
+            finally
+            {
+                // Also when the dense ceiling throws part-way: what was appended is a change.
+                _count = n;
+                if (n != before) _structuralVersion++;
+            }
+        }
+
+        /// <summary>Position in <paramref name="indices"/> of the first member of this set, or -1.</summary>
+        internal int FirstMember(int* indices, int count)
+        {
+            int* sparse = (int*)_sparse.GetUnsafeReadOnlyPtr();
+            int sparseLength = _sparse.Length;
+            for (int i = 0; i < count; i++)
+            {
+                int e = indices[i];
+                if ((uint)e < (uint)sparseLength && sparse[e] >= 0 && sparse[e] < _count) return i;
+            }
+            return -1;
+        }
+
+        /// <summary>
+        /// Removes every index in <paramref name="indices"/> that is a member, by the same
+        /// swap-and-pop, in the same order, as a run of <see cref="Remove"/> calls: the dense
+        /// order afterwards is identical. Non-members, negatives and repeats are skipped. The
+        /// structural version moves once, only when something was removed. Returns the number removed.
+        /// </summary>
+        internal int RemoveBatch(int* indices, int count)
+        {
+            int* sparse = (int*)_sparse.GetUnsafePtr();
+            int* dense = (int*)_dense.GetUnsafePtr();
+            T* data = (T*)_data.GetUnsafePtr();
+            int sparseLength = _sparse.Length;
+            int n = _count, removed = 0;
+            for (int i = 0; i < count; i++)
+            {
+                int e = indices[i];
+                if ((uint)e >= (uint)sparseLength) continue;
+                int d = sparse[e];
+                if (d < 0 || d >= n) continue;
+                int last = n - 1;
+                if (d != last)
+                {
+                    int lastEntity = dense[last];
+                    CheckEntityIndex(lastEntity, sparseLength);
+                    dense[d] = lastEntity;
+                    data[d] = data[last];
+                    sparse[lastEntity] = d;
+                }
+                sparse[e] = -1;
+                n--;
+                removed++;
+            }
+            _count = n;
+            if (removed > 0) _structuralVersion++;
+            return removed;
         }
 
         public void Clear()
         {
             if (!_sparse.IsCreated) return;
 
+            // Hoisted pointers: the checked indexers cost more than the store itself.
+            int* sparse = (int*)_sparse.GetUnsafePtr();
+            int* dense = (int*)_dense.GetUnsafeReadOnlyPtr();
+            int sparseLength = _sparse.Length;
             for (int i = 0; i < _count; i++)
             {
-                _sparse[_dense[i]] = -1;
+                int e = dense[i];
+                CheckEntityIndex(e, sparseLength);
+                sparse[e] = -1;
             }
             _count = 0;
             _structuralVersion++;
+        }
+
+        // The dense entity indices are writable from outside (GetEntitySlice, GetDenseEntityPtr),
+        // so one used as a raw offset into the sparse array is checked where the NativeArray
+        // indexer it replaces checked it: in builds with collection checks, and only there.
+        [System.Diagnostics.Conditional("ENABLE_UNITY_COLLECTIONS_CHECKS")]
+        private static void CheckEntityIndex(int entityIndex, int sparseLength)
+        {
+            if ((uint)entityIndex >= (uint)sparseLength)
+                throw new IndexOutOfRangeException($"Index {entityIndex} is out of range of '{sparseLength}' Length.");
         }
 
         public void Dispose()

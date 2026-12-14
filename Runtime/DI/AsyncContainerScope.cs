@@ -100,6 +100,9 @@ namespace Strada.Core.DI
 
         public IContainerScope CreateScope() => _innerScope.CreateScope();
 
+        /// <summary>The wrapped scope, for <see cref="ScopeBuilderExtensions.CreateScope"/>.</summary>
+        internal IContainerScope InnerScope => _innerScope;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public async ValueTask<T> ResolveAsync<T>(CancellationToken cancellation = default) where T : class
         {

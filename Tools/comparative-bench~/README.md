@@ -42,12 +42,21 @@ sample of every candidate, so a body that skips or shortens its work stops the r
   and velocity axes (plus the tagged or untagged count in the tag rows).
 
 Rows that compare different shapes are published in each shape. Child scopes appear as
-"scoped type registered on the parent" (also with 100 extra transients on the parent,
-because Strada's scope allocates per registration) and as "type registered inside the
-scope". ECS create and tag rows appear as "per-entity on every ECS" and as "fastest path
-per ECS": Unity Entities uses count-only batch create with bulk component copy and query-wide tag
-add/remove; Strada uses `CreateEntities` for creation with per-entity component adds, and
-is per-entity for tags (no batch API yet). The parallel row forces synchronous Burst
+"scoped type registered on the parent" (also with 100 extra transients on the parent, to
+show that a scope's cost does not grow with the parent's registration count; Strada's
+scope sizes its instance slots lazily, by the parent's scoped registrations only) and as
+"type registered inside the scope", where every framework, Strada included through
+`CreateScope(Action<IScopeBuilder>)`, registers `ScopedDep` as scoped inside the scope.
+The container build is published twice: "Container build, 100 transient registrations
+...; Strada validated (ValidateOnBuild on: Editor/Development default)" and "Container
+build, release (no validation): ...; Strada ValidateOnBuild off (release-player default)".
+Only Strada's setting differs between the two; the competitors build the same way in both.
+ECS create and tag rows appear as "per-entity on every ECS" and as "fastest path per ECS":
+Unity Entities uses count-only batch create with bulk component copy and query-wide tag
+add/remove; Strada uses `CreateEntities` plus `AddComponents` from value arrays for
+creation and the by-component batch APIs (`AddComponentToAllWith`,
+`RemoveComponentFromAll`) for tags; its untimed resets clear the world with
+`DestroyAllWith`, as Unity Entities' do with a query-wide destroy. The parallel row forces synchronous Burst
 compilation, completes each ECS's own job handle, and is relabelled if Burst is disabled.
 A framework that cannot express a scenario is not a candidate in it, and its cell shows "—".
 

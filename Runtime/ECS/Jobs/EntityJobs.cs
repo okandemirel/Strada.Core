@@ -18,7 +18,13 @@ namespace Strada.Core.ECS.Jobs
     /// exists only through a generic method's type parameters is invisible to it and is silently
     /// left uncompiled — the job still runs on a player build, just as managed IL2CPP code at a
     /// fraction of the speed the Editor measurement suggests.</para>
-    /// <para>Declare each concrete combination once, anywhere in the assembly that defines the job:
+    /// <para>Strada's source generator emits these registrations for every non-generic
+    /// <c>IJobComponent</c> struct that carries its own <c>[BurstCompile]</c> and that
+    /// assembly-level code can name (M02-07), in any assembly
+    /// that references Unity.Jobs and Strada.Core, skipping a wrapper already registered by hand.
+    /// A job it cannot name (a <c>private</c> nested struct, a job in a generic type) still needs
+    /// the attributes written out. By hand, declare each concrete combination once, anywhere in
+    /// the assembly that defines the job:
     /// <code>
     /// [assembly: Unity.Jobs.RegisterGenericJobType(
     ///     typeof(Strada.Core.ECS.Jobs.ComponentJobParallel&lt;MoveJob, Position, Velocity&gt;))]

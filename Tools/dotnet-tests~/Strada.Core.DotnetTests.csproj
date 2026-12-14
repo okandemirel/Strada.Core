@@ -38,6 +38,8 @@
     <!-- The factory generator itself, so its diagnostics can be exercised through a
          CSharpGeneratorDriver without a Unity project. -->
     <Compile Include="../../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="SourceGenerationECS/StradaFactoryGenerator.cs" />
+    <!-- The Burst AOT job registration generator (M02-07). -->
+    <Compile Include="../../SourceGenerationECS~/JobRegistrationGenerator.cs" Link="SourceGenerationECS/JobRegistrationGenerator.cs" />
     <!-- Tests -->
     <Compile Include="**/*Tests.cs" />
     <Compile Include="Support/*.cs" />

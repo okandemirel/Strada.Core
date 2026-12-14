@@ -93,8 +93,7 @@ namespace Strada.ComparativeBench.Di
             finally { foreach (var a in adapters) a.Dispose(); }
         }
 
-        [Test]
-        public void ContainerBuild_100Types()
+        void BuildScenario(bool stradaValidates, string label)
         {
             var adapters = Adapters();
             try
@@ -102,16 +101,28 @@ namespace Strada.ComparativeBench.Di
                 var candidates = new List<Candidate>();
                 foreach (var a in adapters)
                 {
+                    if (a is StradaAdapter strada) strada.ValidateOnBuild = stradaValidates;
                     var local = a;
                     // Releasing the previous container is the untimed Reset, for every adapter alike.
                     // The untimed checksum resolves all hundred registrations and checks their exact types.
                     candidates.Add(new Candidate(a.Name, () => local.BuildHundred(), () => ExactHundred(local), () => local.ReleaseContainer()));
                 }
-                var rows = CompBench.Run(Domain, "Container build, 100 transient registrations (+ first resolve not included)", 1, 100, candidates, warmup: 2, samples: 5);
+                var rows = CompBench.Run(Domain, label, 1, 100, candidates, warmup: 2, samples: 5);
                 foreach (var a in adapters) CompBench.RecordAllocation(rows, a.Name, CompBench.Allocates(() => a.BuildHundred(), () => a.ReleaseContainer()));
             }
             finally { foreach (var a in adapters) a.Dispose(); }
         }
+
+        // Strada validates the graph at Build() in the Editor and in Development builds
+        // (ValidateOnBuild, decision 1A) and skips it in a release player. Both rows are
+        // published; the competitors build the same way in both.
+        [Test]
+        public void ContainerBuild_100Types() =>
+            BuildScenario(true, "Container build, 100 transient registrations (+ first resolve not included); Strada validated (ValidateOnBuild on: Editor/Development default)");
+
+        [Test]
+        public void ContainerBuild_100Types_Release() =>
+            BuildScenario(false, "Container build, release (no validation): 100 transient registrations (+ first resolve not included); Strada ValidateOnBuild off (release-player default)");
 
         [Test]
         public void ContainerBuild_100Types_ThenResolveEachOnce()
@@ -203,8 +214,7 @@ namespace Strada.ComparativeBench.Di
         [Test]
         public void ScopeOwnRegistration_1k()
         {
-            // B2: every op creates a scope that registers the type itself. Strada has no API to
-            // add registrations to a scope, so it is not a candidate here.
+            // B2: every op creates a scope that registers the type itself (Strada: CreateScope(Action<IScopeBuilder>)).
             var adapters = Adapters().Where(a => a.SupportsScopeRegistration).ToArray();
             try
             {

@@ -23,9 +23,14 @@ namespace Strada.Core.DI
         // Shared by every scope of the container (built once, by the container).
         private readonly int[] _scopedSlots;
         private readonly int _scopedCount;
-        // One slot per SCOPED registration, allocated by the first scoped resolve (under
-        // _disposeLock). It used to be object[allRegistrations], allocated by every scope,
-        // used or not (M01-12).
+        // This scope's own registrations (CreateScope(Action<IScopeBuilder>)), null for an
+        // ordinary scope. Looked up only when the container's tables miss, so the common path
+        // pays nothing; a scoped local's instance lives in slot _scopedCount + its entry index.
+        private readonly ScopeBuilder _locals;
+        private readonly int _slotCount;
+        // One slot per SCOPED registration (and per scope registration), allocated by the first
+        // scoped resolve (under _disposeLock). It used to be object[allRegistrations], allocated
+        // by every scope, used or not (M01-12).
         private object[] _scopedInstances;
         private volatile bool _disposed;
         private readonly object _disposeLock = new object();
@@ -62,7 +67,8 @@ namespace Strada.Core.DI
             int maxTypeId,
             object[] parentSingletons,
             int[] scopedSlots,
-            int scopedCount)
+            int scopedCount,
+            ScopeBuilder locals = null)
         {
             _parent = parent;
             _factories = factories;
@@ -73,6 +79,15 @@ namespace Strada.Core.DI
             _parentSingletons = parentSingletons;
             _scopedSlots = scopedSlots;
             _scopedCount = scopedCount;
+            _locals = locals;
+            _slotCount = scopedCount + (locals?.Count ?? 0);
+            if (locals != null)
+            {
+                // A registered instance is the scope's from the start, so it is released last.
+                for (int i = 0; i < locals.Count; i++)
+                    if (locals.Entries[i].Instance is IDisposable owned)
+                        (_acquired ??= new List<IDisposable>(8)).Add(owned);
+            }
         }
 
         /// <summary>
@@ -115,14 +130,84 @@ namespace Strada.Core.DI
                 throw new ObjectDisposedException(nameof(ContainerScope));
 
             if (typeId > _maxTypeId)
-                throw new InvalidOperationException($"Type '{requestedType.FullName}' is not registered in the container");
+                return ResolveMissed(typeId, requestedType);
 
             int index = _typeIdToIndex[typeId];
             if (index < 0)
-                throw new InvalidOperationException($"Type '{requestedType.FullName}' is not registered in the container");
+                return ResolveMissed(typeId, requestedType);
 
             return ResolveByIndex(index);
         }
+
+        // Not registered on the container: one of this scope's own registrations, or an error.
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private object ResolveMissed(int typeId, Type requestedType)
+        {
+            int local = _locals?.IndexOf(typeId) ?? -1;
+            if (local < 0)
+                throw new InvalidOperationException($"Type '{requestedType.FullName}' is not registered in the container");
+            return ResolveLocal(local);
+        }
+
+        /// <summary>
+        /// A constructor dependency of a scope registration: the container's "not registered"
+        /// error names the type that needed it, as at the container.
+        /// </summary>
+        internal object ResolveDependency(int typeId, Type dependency, Type dependent)
+        {
+            if (!IsRegisteredId(typeId)) throw Container.MissingDependency(dependency, dependent);
+            return ResolveById(typeId, dependency);
+        }
+
+        private object ResolveLocal(int local)
+        {
+            ref var entry = ref _locals.Entries[local];
+            if (entry.Instance != null) return entry.Instance;
+
+            if (entry.Lifetime == Lifetime.Scoped)
+            {
+                int slot = _scopedCount + local;
+                var slots = Volatile.Read(ref _scopedInstances);
+                if (slots != null)
+                {
+                    var existing = Volatile.Read(ref slots[slot]);
+                    if (existing != null)
+                    {
+                        if (ReferenceEquals(existing, DisposedSlot))
+                            throw new ObjectDisposedException(nameof(ContainerScope));
+                        return existing;
+                    }
+                }
+                var created = ConstructLocal(local);
+                return PublishScoped(slot, created, own: !entry.UserFactory || !_parent.OwnsDisposable(created));
+            }
+
+            var instance = ConstructLocal(local);
+            if (entry.TrackDisposal && instance is IDisposable disposable && (!entry.UserFactory || !_parent.OwnsDisposable(instance)))
+                TrackDisposable(disposable);
+            return instance;
+        }
+
+        // Scope registrations being constructed on this thread, as (scope, registration) pairs.
+        [ThreadStatic] private static List<KeyValuePair<ContainerScope, int>> t_localsUnderConstruction;
+
+        // A scope registration's constructor or factory under a cycle guard: a cycle among them
+        // throws instead of exhausting the stack. The guard is per scope and registration, not
+        // per type: the same type built in another scope during construction (a constructor
+        // that opens a nested scope registering it too) is not a cycle.
+        private object ConstructLocal(int local)
+        {
+            var active = t_localsUnderConstruction ??= new List<KeyValuePair<ContainerScope, int>>(4);
+            for (int i = 0; i < active.Count; i++)
+                if (ReferenceEquals(active[i].Key, this) && active[i].Value == local)
+                    Container.ThrowConstructionCycle(_locals.Entries[local].ServiceType);
+            active.Add(new KeyValuePair<ContainerScope, int>(this, local));
+            try { return _locals.Entries[local].Factory(this); }
+            finally { active.RemoveAt(active.Count - 1); }
+        }
+
+        private bool IsRegisteredId(int typeId) =>
+            typeId <= _maxTypeId && _typeIdToIndex[typeId] >= 0 || _locals != null && _locals.IndexOf(typeId) >= 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         object IIndexResolver.ResolveByIndex(int index) => ResolveByIndex(index);
@@ -163,47 +248,59 @@ namespace Strada.Core.DI
                     }
                 }
 
-                var instance = _scopedFactories[index](this);
-
-                // Publish and record as ONE step under the disposer's lock. Publishing first
-                // (CAS) and recording afterwards left a window in which another thread could
-                // find this instance in its slot, build a consumer of it and record THAT
-                // first — so teardown released the dependency before its consumer. It also
-                // meant a slot could hold an instance the list did not know about. Creation
-                // stays outside the lock: the factory is user code.
-                object prev;
-                bool dead;
-                lock (_disposeLock)
-                {
-                    dead = _disposed;
-                    if (!dead && _scopedInstances == null)
-                        Volatile.Write(ref _scopedInstances, new object[_scopedCount]);
-                    prev = dead ? DisposedSlot : Volatile.Read(ref _scopedInstances[slot]);
-                    if (!dead && prev == null)
-                    {
-                        Volatile.Write(ref _scopedInstances[slot], instance);
-                        if (instance is IDisposable owned)
-                            (_acquired ??= new List<IDisposable>(8)).Add(owned);
-                    }
-                }
-
-                if (prev != null)
-                {
-                    // Lost to a concurrent resolve, or the scope died while the factory ran:
-                    // this instance was never published, so it is released here, exactly once —
-                    // unless it IS the published object (a scoped factory returning a shared
-                    // instance), which the winner now owns.
-                    if (!ReferenceEquals(instance, prev))
-                        (instance as IDisposable)?.Dispose();
-                    if (ReferenceEquals(prev, DisposedSlot))
-                        throw new ObjectDisposedException(nameof(ContainerScope));
-                    return prev;
-                }
-
-                return instance;
+                return PublishScoped(slot, _scopedFactories[index](this));
             }
 
             return _factories[index](this);
+        }
+
+        /// <summary>
+        /// Publishes a scoped instance into <paramref name="slot"/>, or hands back the one a
+        /// concurrent resolve published first. Shared by the container's scoped registrations and
+        /// the scope's own.
+        /// </summary>
+        /// <param name="own">
+        /// False for an object a scope factory returned that the root container already owns (a
+        /// root singleton it forwarded to): published, never released by this scope.
+        /// </param>
+        private object PublishScoped(int slot, object instance, bool own = true)
+        {
+            // Publish and record as ONE step under the disposer's lock. Publishing first
+            // (CAS) and recording afterwards left a window in which another thread could
+            // find this instance in its slot, build a consumer of it and record THAT
+            // first — so teardown released the dependency before its consumer. It also
+            // meant a slot could hold an instance the list did not know about. Creation
+            // stays outside the lock: the factory is user code.
+            object prev;
+            bool dead;
+            lock (_disposeLock)
+            {
+                dead = _disposed;
+                if (!dead && _scopedInstances == null)
+                    Volatile.Write(ref _scopedInstances, new object[_slotCount]);
+                prev = dead ? DisposedSlot : Volatile.Read(ref _scopedInstances[slot]);
+                if (!dead && prev == null)
+                {
+                    Volatile.Write(ref _scopedInstances[slot], instance);
+                    if (own && instance is IDisposable owned)
+                        (_acquired ??= new List<IDisposable>(8)).Add(owned);
+                }
+            }
+
+            if (prev != null)
+            {
+                // Lost to a concurrent resolve, or the scope died while the factory ran:
+                // this instance was never published, so it is released here, exactly once —
+                // unless it IS the published object (a scoped factory returning a shared
+                // instance), which the winner now owns.
+                if (own && !ReferenceEquals(instance, prev))
+                    (instance as IDisposable)?.Dispose();
+                if (ReferenceEquals(prev, DisposedSlot))
+                    throw new ObjectDisposedException(nameof(ContainerScope));
+                return prev;
+            }
+
+            return instance;
         }
 
         public bool TryResolve<T>(out T instance) where T : class
@@ -218,8 +315,9 @@ namespace Strada.Core.DI
 
             if (typeId > _maxTypeId || _typeIdToIndex[typeId] < 0)
             {
-                instance = null;
-                return false;
+                int local = _locals?.IndexOf(typeId) ?? -1;
+                instance = local < 0 ? null : (T)ResolveLocal(local);
+                return local >= 0;
             }
 
             instance = (T)ResolveByIndex(_typeIdToIndex[typeId]);
@@ -236,17 +334,27 @@ namespace Strada.Core.DI
             return _parent.CreateScope();
         }
 
+        /// <summary>
+        /// A scope with registrations of its own (see <see cref="IScopeBuilder"/>), rooted at the
+        /// container like every scope created from a scope: this scope's registrations are not
+        /// inherited.
+        /// </summary>
+        public IContainerScope CreateScope(Action<IScopeBuilder> configure)
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(ContainerScope));
+            return _parent.CreateScope(configure);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool IsRegistered<T>() where T : class
         {
-            int typeId = TypeRegistry.GetId<T>();
-            return typeId <= _maxTypeId && _typeIdToIndex[typeId] >= 0;
+            return IsRegisteredId(TypeRegistry.GetId<T>());
         }
 
         public bool IsRegistered(Type type)
         {
-            int typeId = TypeRegistry.GetId(type);
-            return typeId <= _maxTypeId && _typeIdToIndex[typeId] >= 0;
+            return IsRegisteredId(TypeRegistry.GetId(type));
         }
 
         public void Dispose()
@@ -296,8 +404,12 @@ namespace Strada.Core.DI
             // could not be disposed again (DI-04).
             if (acquired != null)
             {
+                // An instance owned twice here (registered under two keys, or returned by a
+                // factory that forwards to another registration) is released once, at its first
+                // acquisition, so whatever was built on it later still goes first.
+                Container.DropRepeatOwnership(acquired, newestFirst: false);
                 for (int i = acquired.Count - 1; i >= 0; i--)
-                    DisposeIsolated(acquired[i]);
+                    if (acquired[i] != null) DisposeIsolated(acquired[i]);
             }
 
             _parent.UnregisterScope(this);
