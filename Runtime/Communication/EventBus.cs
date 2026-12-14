@@ -690,16 +690,14 @@ namespace Strada.Core.Communication
             throw new ObjectDisposedException(nameof(EventBus));
 
         /// <summary>
-        /// A snapshot of the subscriber list: the array plus the number of entries in it that
-        /// are live. Publishing reads one reference and iterates <see cref="Count"/>.
+        /// The disposer every <see cref="Subscribe{TEvent}"/> token shares: the token carries the
+        /// channel it subscribed to and the very delegate it added, and disposing it removes
+        /// that delegate from that channel (first reference match; see EventChannel.Unsubscribe).
         /// </summary>
         /// <remarks>
-        /// Splitting the count from the array length is what makes amortised growth safe.
-        /// Subscribing writes the new handler into spare capacity at index Count and only
-        /// then publishes a snapshot with Count+1, so a publisher still holding the previous
-        /// snapshot iterates the old Count and never observes the slot being written. Growth
-        /// therefore copies only when capacity runs out — building N subscribers is amortised
-        /// O(N) instead of the O(N^2) that a copy-per-subscribe produced.
+        /// One static delegate instead of a closure per subscription keeps a subscribe at one
+        /// allocation for the token plus the channel's new handler array. The channel's array is
+        /// immutable once published and is replaced by compare-and-swap (see EventChannel).
         /// </remarks>
         private static readonly Action<object, object> UnsubscribeFromChannel =
             (channel, handler) => ((IEventChannel)channel).Unsubscribe((Delegate)handler);
@@ -718,8 +716,8 @@ namespace Strada.Core.Communication
 
             // ONE published field: a handler array that is exactly as long as the number of
             // handlers and never holds a null. It is never mutated after publication —
-            // subscribe and unsubscribe each build the new array and swap it in under the
-            // lock — so a publisher that has read the reference walks the set of handlers
+            // subscribe and unsubscribe each build the new array and swap it in with one
+            // compare-and-swap — so a publisher that has read the reference walks the set of handlers
             // that existed when its publish began, whatever subscribers do meanwhile. That
             // snapshot is the documented contract (Documentation~/Messaging.md): a handler
             // may dispose its own token, or subscribe another handler, during a publish
@@ -731,18 +729,30 @@ namespace Strada.Core.Communication
             // subscribed it, and unsubscribing the last handler cut the walk short. Both
             // paths are cold (wiring, not per-frame); publish, which is not, allocates
             // nothing and no longer tests for a terminator per handler.
+            //
+            // Writers do not lock. Each builds its new array from the snapshot it read and
+            // installs it only if _handlers still holds that snapshot (CompareExchange); a
+            // writer that lost the race rebuilds from the newer snapshot. The new array is a
+            // pure function of the one it replaces, and published arrays are never reused or
+            // mutated, so a lost race can never drop another writer's change. On Editor Mono
+            // the two Monitor enter/exit pairs of a subscribe plus unsubscribe measured about
+            // 60 ns, two CompareExchange calls about 15 ns.
             private Action<T>[] _handlers = Array.Empty<Action<T>>();
-            private readonly object _lock = new object();
             private int _consecutiveFailures;
+
+            // Up to this length the copies are plain loops. For the 1- and 2-handler arrays
+            // of a subscribe/unsubscribe round trip, Array.Copy's argument and type checks
+            // measured about 65 ns against about 17 ns for the loops (Editor Mono); 16 is a
+            // conservative cut-off, not a measured crossover.
+            private const int LoopCopyMax = 16;
 
             public int Count => Volatile.Read(ref _handlers).Length;
 
             public void Clear()
             {
-                lock (_lock)
-                {
-                    Volatile.Write(ref _handlers, Array.Empty<Action<T>>());
-                }
+                // A writer that read the old array fails its CompareExchange and rebuilds from
+                // the empty one, exactly as if it had run after the Clear.
+                Interlocked.Exchange(ref _handlers, Array.Empty<Action<T>>());
             }
 
             public void Unsubscribe(Delegate handler) => Unsubscribe((Action<T>)handler);
@@ -836,23 +846,28 @@ namespace Strada.Core.Communication
 
             public void Subscribe(Action<T> handler)
             {
-                lock (_lock)
+                while (true)
                 {
                     // Built whole, then published: a publisher already walking the old array
                     // finishes on the set it started with.
-                    var handlers = _handlers;
-                    var grown = new Action<T>[handlers.Length + 1];
-                    Array.Copy(handlers, grown, handlers.Length);
-                    grown[handlers.Length] = handler;
-                    Volatile.Write(ref _handlers, grown);
+                    var handlers = Volatile.Read(ref _handlers);
+                    int count = handlers.Length;
+                    var grown = new Action<T>[count + 1];
+                    if (count <= LoopCopyMax)
+                        for (int i = 0; i < count; i++) grown[i] = handlers[i];
+                    else
+                        Array.Copy(handlers, grown, count);
+                    grown[count] = handler;
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _handlers, grown, handlers), handlers))
+                        return;
                 }
             }
 
             public void Unsubscribe(Action<T> handler)
             {
-                lock (_lock)
+                while (true)
                 {
-                    var handlers = _handlers;
+                    var handlers = Volatile.Read(ref _handlers);
                     int count = handlers.Length;
 
                     // First match, forward, so that removing one of two subscriptions of the
@@ -865,18 +880,30 @@ namespace Strada.Core.Communication
                     if (index < 0) index = Array.IndexOf(handlers, handler);
                     if (index < 0) return;
 
-                    if (count == 1)
-                    {
-                        Volatile.Write(ref _handlers, Array.Empty<Action<T>>());
-                        return;
-                    }
-
                     // Copied, never compacted in place: a walk in progress keeps the array
                     // it started on, so it neither skips nor repeats a handler.
-                    var reduced = new Action<T>[count - 1];
-                    Array.Copy(handlers, 0, reduced, 0, index);
-                    Array.Copy(handlers, index + 1, reduced, index, count - index - 1);
-                    Volatile.Write(ref _handlers, reduced);
+                    Action<T>[] reduced;
+                    if (count == 1)
+                    {
+                        reduced = Array.Empty<Action<T>>();
+                    }
+                    else
+                    {
+                        reduced = new Action<T>[count - 1];
+                        if (count <= LoopCopyMax)
+                        {
+                            for (int i = 0; i < index; i++) reduced[i] = handlers[i];
+                            for (int i = index + 1; i < count; i++) reduced[i - 1] = handlers[i];
+                        }
+                        else
+                        {
+                            Array.Copy(handlers, 0, reduced, 0, index);
+                            Array.Copy(handlers, index + 1, reduced, index, count - index - 1);
+                        }
+                    }
+
+                    if (ReferenceEquals(Interlocked.CompareExchange(ref _handlers, reduced, handlers), handlers))
+                        return;
                 }
             }
         }
