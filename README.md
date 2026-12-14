@@ -41,7 +41,7 @@ Strada combines enterprise-grade dependency injection with performance-critical 
 - **SparseSet Storage**: Cache-friendly component iteration (6-28ns per entity)
 - **Query System**: `ForEach<T1...T16>()` - up to 8 hand-written, 9-16 source-generated
 - **Safety**: `EntityCommandBuffer` for safe structural changes during iteration
-- **Parallel Jobs**: Burst-compiled jobs with 17x speedup over sequential
+- **Parallel Jobs**: Burst-compiled parallel jobs (the earlier "17x" figure compared a managed loop with a Burst job and is withdrawn; being re-measured)
 - **Entity Recycling**: Automatic index reuse with version tracking
 - **Source Generation**: Compile-time query generation for 9-16 components
 
@@ -211,7 +211,9 @@ health.Value = 75; // healthBar updates automatically
 
 ## Performance
 
-Measured against the frameworks Strada competes with, on one machine, in one interleaved run (2026-09-17 20:30). Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. Every candidate does the same work and a checksum after every sample must agree, so nobody is measured doing less. Manual `new()`, a C# event and plain arrays are the floor, not competitors. The suite was run three times; the direction of every row held in all three. Reproduce with `Tools/comparative-bench~/` (see its README); the full per-claim status is in `Documentation~/Benchmarks.md`.
+Measured against the frameworks Strada competes with, on one machine, in one interleaved run (2026-09-17 20:30). Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. Where a row has a checksum, it must agree across candidates after every sample (rows without one: see ¹). Manual `new()`, a C# event and plain arrays are the floor, not competitors. The suite was run three times; the direction of every row held in all three. Reproduce with `Tools/comparative-bench~/` (see its README); the full per-claim status is in `Documentation~/Benchmarks.md`.
+
+> **¹ Withdrawn pending re-measurement (December 2026 audit).** Three rows measured unequal work in Strada's favour: in *child scope* the competitors registered a type and built a child container inside the timed body while Strada did not; in *tag add/remove* Unity Entities was driven one entity at a time although the suite uses its batch API elsewhere; in *create 100k* the timed body also destroyed every entity. The build, scope and churn rows have no checksum yet. The corrected suite will replace these rows.
 
 ### Messaging
 
@@ -227,7 +229,7 @@ Measured against the frameworks Strada competes with, on one machine, in one int
 |---|---:|---:|---:|---:|---:|---:|
 | Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
 | Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
-| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | withdrawn, re-measuring ¹ |
 | Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
 | Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
@@ -235,13 +237,13 @@ Measured against the frameworks Strada competes with, on one machine, in one int
 
 | Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
 |---|---:|---:|---:|---:|
-| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
-| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | withdrawn, re-measuring ¹ |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | withdrawn, re-measuring ¹ |
 | Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
 | Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
 | Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-Editor/Mono numbers. The in-package suites (`Tests/Runtime/Performance`, `Tests/Benchmarks`) gate every change against the pre-correction baseline: no metric may regress by more than 25%, and the functional run asserts zero steady-state allocation on the hot paths (`Tests/Runtime/Allocation`).
+Editor/Mono numbers. The in-package suites (`Tests/Runtime/Performance`, `Tests/Benchmarks`) have fixed per-test bounds but no baseline comparison yet, so they catch only large regressions. The functional run asserts zero steady-state allocation for the paths `Tests/Runtime/Allocation` covers (entity create/destroy, publish/send/query, reactive propagation, scoped resolve, storage access); `ForEach`, pools, timers, command buffers and bindings are not covered yet.
 
 ---
 

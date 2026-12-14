@@ -41,7 +41,7 @@ Strada는 엔터프라이즈급 의존성 주입과 고성능 ECS를 결합하�
 - **SparseSet 저장소**: 캐시 친화적 컴포넌트 순회 (엔티티당 6-28ns)
 - **쿼리 시스템**: `ForEach<T1...T16>()` — 최대 8개까지 수작성, 9-16개는 소스 생성
 - **안전성**: `EntityCommandBuffer`를 통한 순회 중 안전한 구조 변경
-- **병렬 작업**: Burst 컴파일 작업으로 순차 처리 대비 17배 속도 향상
+- **병렬 작업**: Burst 컴파일 병렬 작업 (이전의 "17배" 수치는 관리 루프와 Burst 작업을 비교한 것이라 철회했으며 재측정 중)
 - **엔티티 재활용**: 버전 추적을 통한 자동 인덱스 재사용
 - **소스 생성**: 9-16개 컴포넌트에 대한 컴파일 타임 쿼리 생성
 
@@ -209,7 +209,9 @@ health.Value = 75; // healthBar가 자동으로 업데이트됩니다
 
 ## 성능
 
-Strada가 경쟁하는 프레임워크들과 같은 머신에서 한 번의 인터리브 실행으로 측정했습니다 (2026-09-17 20:30). Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 모든 후보가 같은 작업을 수행하며 샘플마다 체크섬이 일치해야 합니다. 수동 `new()`, C# event, 일반 배열은 경쟁자가 아니라 하한선입니다. 스위트를 세 번 실행했고 모든 행의 우열은 세 번 모두 같았습니다. `Tools/comparative-bench~/`(README 참고)로 재현할 수 있고, 항목별 상세는 `Documentation~/Benchmarks.md`에 있습니다.
+Strada가 경쟁하는 프레임워크들과 같은 머신에서 한 번의 인터리브 실행으로 측정했습니다 (2026-09-17 20:30). Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. 체크섬이 있는 행에서는 샘플마다 모든 후보의 값이 일치해야 합니다(체크섬이 없는 행은 ¹ 참고). 수동 `new()`, C# event, 일반 배열은 경쟁자가 아니라 하한선입니다. 스위트를 세 번 실행했고 모든 행의 우열은 세 번 모두 같았습니다. `Tools/comparative-bench~/`(README 참고)로 재현할 수 있고, 항목별 상세는 `Documentation~/Benchmarks.md`에 있습니다.
+
+> **¹ 재측정 전까지 철회 (2026년 12월 감사).** 세 행이 Strada에 유리하게 서로 다른 작업을 측정했습니다. *child scope*에서는 경쟁자만 측정 구간 안에서 타입 등록과 자식 컨테이너 생성을 했고, *tag add/remove*에서는 (스위트의 다른 곳에서는 배치 API를 쓰면서) Unity Entities를 엔티티 하나씩 처리하게 했으며, *create 100k*에서는 측정 구간에 모든 엔티티 파괴도 포함됐습니다. build, scope, churn 행에는 아직 체크섬이 없습니다. 수정된 스위트 결과로 교체할 예정입니다.
 
 ### 메시징
 
@@ -225,7 +227,7 @@ Strada가 경쟁하는 프레임워크들과 같은 머신에서 한 번의 인�
 |---|---:|---:|---:|---:|---:|---:|
 | Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
 | Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
-| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | 4.98x faster |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | withdrawn, re-measuring ¹ |
 | Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
 | Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
@@ -233,13 +235,13 @@ Strada가 경쟁하는 프레임워크들과 같은 머신에서 한 번의 인�
 
 | Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
 |---|---:|---:|---:|---:|
-| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | 12.12x faster |
-| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | 1.94x faster |
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | withdrawn, re-measuring ¹ |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | withdrawn, re-measuring ¹ |
 | Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
 | Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
 | Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-Editor/Mono 수치입니다. 패키지 내 스위트(`Tests/Runtime/Performance`, `Tests/Benchmarks`)는 모든 변경을 수정 전 베이스라인과 비교하여 25%를 넘는 성능 저하를 허용하지 않으며, 기능 테스트는 핫 패스에서 정상 상태 할당이 0임을 검증합니다(`Tests/Runtime/Allocation`).
+Editor/Mono 수치입니다. 패키지 내 스위트(`Tests/Runtime/Performance`, `Tests/Benchmarks`)에는 테스트별 고정 상한은 있지만 아직 베이스라인 비교가 없어 큰 성능 저하만 잡아내며, 기능 테스트는 핫 패스에서 정상 상태 할당이 0임을 검증합니다(`Tests/Runtime/Allocation`). `ForEach`, 풀, 타이머, 커맨드 버퍼, 바인딩은 아직 검증 대상이 아닙니다.
 
 ---
 
