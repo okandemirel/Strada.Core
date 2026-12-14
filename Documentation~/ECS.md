@@ -160,6 +160,21 @@ allocated once the manager's batch buffer has reached the batch size. With a
 `ReactiveEntityManager` attached, a batch destroy goes entity by entity so every `OnRemove`
 callback still runs.
 
+Creating entities together with their first components has its own form,
+`CreateEntities(entities, components1[, components2])`: the same world as `CreateEntities`
+followed by one `AddComponents` per value array, without the per-entity liveness checks the
+general batch add makes, because the entities were just created.
+
+The by-component forms remember, per storage, that every member is a live entity (checked once,
+then kept until the storage's membership changes). With that known, adding a component to an
+empty storage for every holder of another copies the holder's membership in blocks, and removing
+a component from every holder resets the storage without visiting each member.
+
+The per-entity work of the batches runs in Burst-compiled kernels called on the main thread.
+In the Editor they compile synchronously, so the first batch call of a session can pause while
+Burst compiles them (seconds; longer on a busy machine), and later calls run at full speed.
+Players are compiled ahead of time and do not pause.
+
 ```csharp
 // doc-sample: compiles
 using Strada.Core.ECS;
@@ -167,6 +182,7 @@ using Strada.Core.ECS.Core;
 using Unity.Collections;
 
 public struct Position : IComponent { public float X, Y, Z; }
+public struct Velocity : IComponent { public float X, Y, Z; }
 public struct Frozen : IComponent { }
 
 var entityManager = new EntityManager();
@@ -181,6 +197,10 @@ entityManager.RemoveComponents<Frozen>(entities);
 entityManager.AddComponentToAllWith<Position, Frozen>();   // every entity holding Position
 entityManager.RemoveComponentFromAll<Frozen>();
 entityManager.DestroyAllWith<Position>();                  // or DestroyEntities(entities)
+
+var velocities = new NativeArray<Velocity>(1000, Allocator.Temp);
+entityManager.CreateEntities(entities, positions, velocities);   // create and add both, in one batch
+velocities.Dispose();
 
 entities.Dispose();
 positions.Dispose();
@@ -656,6 +676,8 @@ void OnDestroy()
 // Entity operations
 Entity CreateEntity()
 void CreateEntities(NativeArray<Entity> entities)
+void CreateEntities<T1>(NativeArray<Entity> entities, NativeArray<T1> components1)
+void CreateEntities<T1, T2>(NativeArray<Entity> entities, NativeArray<T1> components1, NativeArray<T2> components2)
 void DestroyEntity(Entity entity)
 void DestroyEntities(NativeArray<Entity> entities)
 void DestroyAllWith<T>() where T : unmanaged, IComponent

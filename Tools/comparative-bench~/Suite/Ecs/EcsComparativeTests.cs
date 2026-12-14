@@ -17,7 +17,7 @@ namespace Strada.ComparativeBench.Ecs
         static IEcsAdapter[] Adapters() => new IEcsAdapter[] { new PlainArraysAdapter(), new StradaEcsAdapter(), new UnityEntitiesAdapter() };
 
         const string PerEntity = "per-entity on every ECS";
-        const string FastestCreate = "fastest path per ECS (Unity Entities: batch create + bulk component copy; Strada: batch create + batch component add from value arrays)";
+        const string FastestCreate = "fastest path per ECS (Unity Entities: batch create + bulk component copy; Strada: batch create with component value arrays)";
         const string FastestTag = "fastest path per ECS (Unity Entities: query batch; Strada: batch by component)";
 
         static readonly long Created = EcsState.Expected(Entities, 0);

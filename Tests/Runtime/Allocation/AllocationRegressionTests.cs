@@ -960,6 +960,8 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
                     em.AddComponents<BatchTag>(entities);
                     em.DestroyAllWith<BatchTag>();
                     em.CreateEntities(entities);
+                    em.DestroyEntities(entities);
+                    em.CreateEntities(entities, values);   // create with a value array
                     alive = em.EntityCount;
                 }
                 BenchmarkSink.Prime(Body);

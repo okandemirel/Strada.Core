@@ -18,6 +18,8 @@ namespace Strada.Core.ECS.Core
     public sealed class EntityManager : IDisposable
     {
         private const int InitialCapacity = 1024;
+        // Below this many entities CreateEntities loops over CreateEntity instead of calling the kernel.
+        private const int MinKernelBatch = 8;
 
         /// <summary>
         /// Upper bound on the entity index space. Capacity growth is clamped to this, and any
@@ -110,32 +112,89 @@ namespace Strada.Core.ECS.Core
                 throw new ArgumentException("Entity count overflow");
 
             EnsureCapacity(_nextEntityIndex + count);
-
-            for (int i = 0; i < count; i++)
+            if (count == 0) return;
+            if (count < MinKernelBatch)
             {
-                int index;
-                int version;
+                // A handful: the call into the kernel costs more than it saves.
+                for (int i = 0; i < count; i++) entities[i] = CreateEntity();
+                return;
+            }
 
-                if (_recycledIndices.Length > 0)
-                {
-                    index = _recycledIndices[_recycledIndices.Length - 1];
-                    _recycledIndices.RemoveAt(_recycledIndices.Length - 1);
-                    version = _versions[index] + 1;
-                }
-                else
-                {
-                    index = _nextEntityIndex++;
-                    // See CreateEntity: a fresh index can already carry a version left behind
-                    // by Clear(), and reusing 1 would alias a pre-Clear handle.
-                    version = _versions[index] + 1;
-                }
-
-                _versions[index] = version;
-                _active[index] = 1;
-                entities[i] = new Entity(index, version);
+            // The same entities as a CreateEntity per slot: free-list indices first, popped from
+            // the end, then fresh ones; each version is the slot's previous one plus one (see
+            // CreateEntity: a fresh index can already carry a version left behind by Clear(), and
+            // reusing 1 would alias a pre-Clear handle). One Burst pass instead of a checked
+            // indexer call per field per entity.
+            unsafe
+            {
+                int freeLength = _recycledIndices.Length;
+                int fromFree = Math.Min(count, freeLength);
+                int bad = BatchKernels.CreateEntities((int*)entities.GetUnsafePtr(), count,
+                    (int*)_recycledIndices.GetUnsafeReadOnlyPtr(), freeLength,
+                    (int*)_versions.GetUnsafePtr(), (byte*)_active.GetUnsafePtr(), _versions.Length, _nextEntityIndex);
+                // The kernel checks every index before it writes anything, so nothing has changed.
+                // A position inside the free-list part means the free list holds an index outside
+                // the table; at fromFree, the fresh range does not fit the table.
+                if (bad >= 0)
+                    throw new IndexOutOfRangeException(bad < fromFree
+                        ? $"CreateEntities: free-list index for slot {bad} is out of range of '{_versions.Length}' Length; the free list is corrupt."
+                        : $"CreateEntities: fresh indices from {_nextEntityIndex} for {count - fromFree} entities do not fit the entity table of '{_versions.Length}' Length.");
+                _recycledIndices.ResizeUninitialized(freeLength - fromFree);
+                _nextEntityIndex += count - fromFree;
             }
 
             _entityCount += count;
+        }
+
+        /// <summary>
+        /// Creates one entity per slot of <paramref name="entities"/> and gives entity i the
+        /// component <c>components1[i]</c>: the same world as <see cref="CreateEntities(NativeArray{Entity})"/>
+        /// followed by <see cref="AddComponents{T}(NativeArray{Entity}, NativeArray{T})"/>, without
+        /// the per-entity liveness checks the general batch add makes (these entities were just
+        /// created). The arrays must be the same length; when they are not, nothing is created.
+        /// </summary>
+        public void CreateEntities<T1>(NativeArray<Entity> entities, NativeArray<T1> components1)
+            where T1 : unmanaged, IComponent
+        {
+            CheckSameLength(entities, components1.Length, nameof(components1));
+            CreateEntities(entities);
+            if (entities.Length == 0) return;   // no entity, no storage, as AddComponents
+            unsafe { AddToCreated(entities, components1); }
+        }
+
+        /// <summary>
+        /// Creates one entity per slot of <paramref name="entities"/> and gives entity i the
+        /// components <c>components1[i]</c> and <c>components2[i]</c>: the same world as
+        /// <see cref="CreateEntities(NativeArray{Entity})"/> followed by
+        /// <see cref="AddComponents{T}(NativeArray{Entity}, NativeArray{T})"/> for each array, in
+        /// order; see <see cref="CreateEntities{T1}(NativeArray{Entity}, NativeArray{T1})"/>.
+        /// </summary>
+        public void CreateEntities<T1, T2>(NativeArray<Entity> entities, NativeArray<T1> components1, NativeArray<T2> components2)
+            where T1 : unmanaged, IComponent
+            where T2 : unmanaged, IComponent
+        {
+            CheckSameLength(entities, components1.Length, nameof(components1));
+            CheckSameLength(entities, components2.Length, nameof(components2));
+            CreateEntities(entities);
+            if (entities.Length == 0) return;
+            unsafe
+            {
+                AddToCreated(entities, components1);
+                AddToCreated(entities, components2);
+            }
+        }
+
+        private static void CheckSameLength(NativeArray<Entity> entities, int length, string name)
+        {
+            if (length != entities.Length)
+                throw new ArgumentException(
+                    $"{name} must hold one value per entity ({entities.Length}), got {length}.", name);
+        }
+
+        private unsafe void AddToCreated<T>(NativeArray<Entity> entities, NativeArray<T> components) where T : unmanaged, IComponent
+        {
+            _store.GetOrCreateStorage<T>().AddBatchCreated((Entity*)entities.GetUnsafeReadOnlyPtr(), entities.Length,
+                _versions.Length, (T*)components.GetUnsafeReadOnlyPtr());
         }
 
         /// <summary>
@@ -419,10 +478,17 @@ namespace Strada.Core.ECS.Core
 
         private unsafe void AddBatch<T>(NativeArray<Entity> entities, T* values, T single) where T : unmanaged, IComponent
         {
-            int* indices = LiveIndices(entities, out int live);
+            var handles = (Entity*)entities.GetUnsafeReadOnlyPtr();
             // No live entity, no storage: the per-entity loop would not have created one either.
-            if (live == 0) return;
-            _store.GetOrCreateStorage<T>().AddBatch(indices, entities.Length, values, single);
+            // Normally the first handle is live and this costs one check.
+            int first = 0;
+            while (first < entities.Length && !Exists(handles[first])) first++;
+            if (first == entities.Length) return;
+            // Liveness is checked again, per handle, inside the batch (the kernel reads the same
+            // version and active arrays), so no index list is built first.
+            _store.GetOrCreateStorage<T>().AddBatch(handles + first, entities.Length - first,
+                (int*)_versions.GetUnsafeReadOnlyPtr(), (byte*)_active.GetUnsafeReadOnlyPtr(), _versions.Length,
+                values != null ? values + first : null, single);
         }
 
         /// <summary>
@@ -445,17 +511,39 @@ namespace Strada.Core.ECS.Core
             unsafe
             {
                 // Reading the filter's membership while its jobs run is safe (jobs write component
-                // data, never membership). When the filter IS the target, its own dense array would
-                // be read while written, so it is copied; overwrites only, but copied all the same.
-                // Copied, live members only: a member on a retired index is skipped, as the
-                // per-entity loop would skip it. The copy also keeps the filter's dense array
-                // from being read while written when the filter IS the target.
+                // data, never membership). The members are block-copied first, so the batch never
+                // reads the filter's dense array while it writes the target's: when the filter IS
+                // the target they are the same array. A member on a retired index is skipped by
+                // the batch itself, as the per-entity loop over live entities would skip it.
+                // An empty target and a source whose members are all live, with exact sparse arrays on
+                // both sides: the loop's result is the source's membership, so it is copied in
+                // blocks. Known from the memo when nothing changed either storage's membership since
+                // the batch that established it; otherwise checked here, once, and remembered.
+                var target = _store.TryGetStorage<T>();
+                byte* active = (byte*)_active.GetUnsafeReadOnlyPtr();
+                if (!ReferenceEquals(target, source) && (target == null || target.Count == 0)
+                    && source.EnsureKnownExactAndAllLive(this, active, _active.Length))
+                {
+                    target ??= _store.GetOrCreateStorage<T>();   // there is a live member: the loop creates it too
+                    if (target.EnsureKnownExactAndAllLive(this, active, _active.Length))
+                    {
+                        target.CopyMembershipFrom(source, component);
+                        target.MarkExactAndAllLive(this);
+                        return;
+                    }
+                }
+
                 ref var set = ref source.GetSparseSetForSchedule();
                 int n = set.Count;
-                int* indices = BatchBuffer(n);
-                int live = LiveMembers(set.GetDenseEntityReadOnlyPtr(), n, indices);
-                if (live == 0) return;
-                _store.GetOrCreateStorage<T>().AddBatch(indices, live, null, component);
+                int* members = set.GetDenseEntityReadOnlyPtr();
+                int first = 0;
+                while (first < n && !IsActiveIndex(members[first])) first++;
+                if (first == n) return;   // no live member: no storage, as in the loop
+                // A block copy, not a filtered one: the batch skips a dead member itself.
+                int* indices = BatchBuffer(n - first);
+                UnsafeUtility.MemCpy(indices, members + first, (long)(n - first) * sizeof(int));
+                _store.GetOrCreateStorage<T>().AddBatchToMembers(indices, n - first,
+                    (byte*)_active.GetUnsafeReadOnlyPtr(), _active.Length, component);
             }
         }
 
@@ -489,8 +577,22 @@ namespace Strada.Core.ECS.Core
                 // Live members only, in the dense order of the snapshot, as the per-entity loop
                 // removes them: a component restored onto a retired index stays. When every
                 // member is live (the normal case) that is the whole storage, and Clear does it.
+                // Every member live and the sparse array exact, by the memo: no per-member work.
+                if (storage.IsKnownExactAndAllLive(this))
+                {
+                    storage.ClearExact();
+                    storage.MarkExactAndAllLive(this);
+                    return;
+                }
+
                 ref var set = ref storage.GetSparseSetForSchedule();
                 int n = set.Count;
+                // The normal case, every member live, in one pass. The first member is checked
+                // here so a storage with no live member does not wait for its jobs (M02-05);
+                // with one live member the loop would wait as well.
+                if (IsActiveIndex(set.GetDenseEntityReadOnlyPtr()[0])
+                    && storage.ClearIfAllLive((byte*)_active.GetUnsafeReadOnlyPtr(), _active.Length))
+                    return;
                 int* indices = BatchBuffer(n);
                 int live = LiveMembers(set.GetDenseEntityReadOnlyPtr(), n, indices);
                 if (live == n) storage.Clear();

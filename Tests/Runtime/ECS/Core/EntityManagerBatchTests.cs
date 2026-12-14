@@ -146,6 +146,329 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Core
             for (int i = 0; i < 50; i++) Assert.AreEqual(loop.CreateEntity(), batch.CreateEntity(), "recycling order after batches");
         }
 
+        /// <summary>The per-entity loop a by-component batch replaces: every live member of <typeparamref name="TWith"/>, in its dense order at the start.</summary>
+        private static List<Entity> LiveHolders<TWith>(EntityManager em) where TWith : unmanaged, IComponent
+        {
+            var result = new List<Entity>();
+            foreach (int index in Dense<TWith>(em))
+                if (em.ExistsIndex(index)) result.Add(em.GetEntity(index));
+            return result;
+        }
+
+        private static int[] VelValues(EntityManager em)
+        {
+            var dense = Dense<Vel>(em);
+            var result = new int[dense.Length];
+            var storage = em.Store.TryGetStorage<Vel>();
+            for (int i = 0; i < dense.Length; i++) result[i] = storage.Get(dense[i]).X;
+            return result;
+        }
+
+        private static int[] PosValuesByIndex(EntityManager em)
+        {
+            // By storage, not by handle: a member on a retired index has no live handle.
+            var dense = Dense<Pos>(em);
+            var result = new int[dense.Length];
+            var storage = em.Store.TryGetStorage<Pos>();
+            for (int i = 0; i < dense.Length; i++) result[i] = storage.Get(dense[i]).X;
+            return result;
+        }
+
+        [Test]
+        public void RandomCreateAndByComponentBatches_MatchThePerEntityLoop_IncludingDeadMembersAndGrowth()
+        {
+            // Every batch path the first differential does not drive: CreateEntities, the
+            // by-component add (also with the filter as its own target) and remove, interleaved
+            // with handle batches, destroys, and components restored onto retired indices (storage
+            // members whose entity is dead). Creation bursts push the entity table, the sparse
+            // arrays and the dense arrays past their initial capacities.
+            var rng = new System.Random(4321);
+            var loop = NewManager();
+            var batch = NewManager();
+            var handles = new List<Entity>();
+
+            for (int round = 0; round < 300; round++)
+            {
+                string when = $"round {round}";
+                int op = handles.Count == 0 ? 0 : rng.Next(13);
+                // Now and then the whole world: a Clear, or a CaptureState/RestoreState round trip.
+                if (handles.Count > 0 && rng.Next(25) == 0) op = 13 + rng.Next(2);
+                int k = rng.Next(1000);
+                switch (op)
+                {
+                    case 0:
+                    {
+                        // Plain, with one value array, or with two: the loop is CreateEntity per slot,
+                        // then an AddComponent per entity per array, in array order.
+                        int n = rng.Next(8) == 0 ? rng.Next(200, 1600) : rng.Next(0, 40);
+                        int arrays = rng.Next(3);
+                        var created = new NativeArray<Entity>(n, Allocator.Temp);
+                        var pos = new NativeArray<Pos>(n, Allocator.Temp);
+                        var vel = new NativeArray<Vel>(n, Allocator.Temp);
+                        for (int i = 0; i < n; i++) { pos[i] = new Pos { X = rng.Next(1000) }; vel[i] = new Vel { X = rng.Next(1000) }; }
+                        if (arrays == 0) batch.CreateEntities(created);
+                        else if (arrays == 1) batch.CreateEntities(created, pos);
+                        else batch.CreateEntities(created, pos, vel);
+                        var made = new Entity[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            made[i] = loop.CreateEntity();
+                            Assert.AreEqual(made[i], created[i], $"{when} CreateEntities slot {i}");
+                            handles.Add(made[i]);
+                        }
+                        if (arrays >= 1) for (int i = 0; i < n; i++) loop.AddComponent(made[i], pos[i]);
+                        if (arrays == 2) for (int i = 0; i < n; i++) loop.AddComponent(made[i], vel[i]);
+                        created.Dispose(); pos.Dispose(); vel.Dispose();
+                        when += $" CreateEntities({n}, {arrays} value arrays)"; break;
+                    }
+                    case 1:
+                        foreach (var e in LiveHolders<Pos>(loop)) loop.AddComponent<Tag>(e);
+                        batch.AddComponentToAllWith<Pos, Tag>();
+                        when += " AddComponentToAllWith<Pos, Tag>"; break;
+                    case 2:
+                        foreach (var e in LiveHolders<Tag>(loop)) loop.AddComponent(e, new Vel { X = k });
+                        batch.AddComponentToAllWith<Tag, Vel>(new Vel { X = k });
+                        when += " AddComponentToAllWith<Tag, Vel>"; break;
+                    case 3:
+                        foreach (var e in LiveHolders<Vel>(loop)) loop.AddComponent(e, new Pos { X = k });
+                        batch.AddComponentToAllWith<Vel, Pos>(new Pos { X = k });
+                        when += " AddComponentToAllWith<Vel, Pos>"; break;
+                    case 4:
+                        foreach (var e in LiveHolders<Pos>(loop)) loop.AddComponent(e, new Pos { X = k });
+                        batch.AddComponentToAllWith<Pos, Pos>(new Pos { X = k });
+                        when += " AddComponentToAllWith<Pos, Pos>"; break;
+                    case 5:
+                        foreach (var e in LiveHolders<Tag>(loop)) loop.RemoveComponent<Tag>(e);
+                        batch.RemoveComponentFromAll<Tag>();
+                        when += " RemoveComponentFromAll<Tag>"; break;
+                    case 6:
+                        foreach (var e in LiveHolders<Pos>(loop)) loop.RemoveComponent<Pos>(e);
+                        batch.RemoveComponentFromAll<Pos>();
+                        when += " RemoveComponentFromAll<Pos>"; break;
+                    case 7:
+                    case 8:
+                    case 9:
+                    case 10:
+                    {
+                        // Handle batches, sometimes large, with stale handles, repeats and Null.
+                        int n = rng.Next(4) == 0 ? rng.Next(100, 900) : rng.Next(1, 40);
+                        var pick = new Entity[n];
+                        for (int i = 0; i < n; i++)
+                        {
+                            int r = rng.Next(100);
+                            pick[i] = r < 5 ? Entity.Null : r < 15 && i > 0 ? pick[i - 1] : handles[rng.Next(handles.Count)];
+                        }
+                        var arr = Native(pick);
+                        if (op == 7)
+                        {
+                            var values = new Pos[n];
+                            for (int i = 0; i < n; i++) values[i] = new Pos { X = rng.Next(1000) };
+                            for (int i = 0; i < n; i++) loop.AddComponent(pick[i], values[i]);
+                            batch.AddComponents(arr, Native(values));
+                            when += " AddComponents(values)";
+                        }
+                        else if (op == 8)
+                        {
+                            for (int i = 0; i < n; i++) loop.AddComponent(pick[i], new Vel { X = k });
+                            batch.AddComponents(arr, new Vel { X = k });
+                            when += " AddComponents(value)";
+                        }
+                        else if (op == 9)
+                        {
+                            for (int i = 0; i < n; i++) loop.AddComponent<Tag>(pick[i]);
+                            batch.AddComponents<Tag>(arr);
+                            when += " AddComponents(tag)";
+                        }
+                        else
+                        {
+                            for (int i = 0; i < n; i++) loop.DestroyEntity(pick[i]);
+                            batch.DestroyEntities(arr);
+                            when += " DestroyEntities";
+                        }
+                        break;
+                    }
+                    case 11:
+                    {
+                        // A component restored onto a retired index: a member with no live entity.
+                        var h = handles[rng.Next(handles.Count)];
+                        if (loop.ExistsIndex(h.Index)) { when += " (no retired index picked)"; break; }
+                        var type = rng.Next(2) == 0 ? typeof(Pos) : typeof(Tag);
+                        object value = type == typeof(Pos) ? (object)new Pos { X = k } : new Tag();
+                        Assert.IsTrue(loop.Store.RestoreComponentBoxed(h.Index, type, value, out var e1), e1);
+                        Assert.IsTrue(batch.Store.RestoreComponentBoxed(h.Index, type, value, out var e2), e2);
+                        when += $" restore {type.Name} onto retired {h.Index}"; break;
+                    }
+                    case 13:
+                        loop.Clear();
+                        batch.Clear();
+                        when += " Clear"; break;
+                    case 14:
+                    {
+                        foreach (var em in new[] { loop, batch })
+                        {
+                            em.CaptureState(out int next, out int[] activeIndices, out int[] versions);
+                            em.RestoreState(next, activeIndices, versions);
+                        }
+                        when += " CaptureState/RestoreState"; break;
+                    }
+                    default:
+                        foreach (var e in LiveHolders<Vel>(loop)) loop.RemoveComponent<Vel>(e);
+                        batch.RemoveComponentFromAll<Vel>();
+                        when += " RemoveComponentFromAll<Vel>"; break;
+                }
+                Assert.AreEqual(loop.EntityCount, batch.EntityCount, when + ": entity count");
+                CollectionAssert.AreEqual(Dense<Pos>(loop), Dense<Pos>(batch), when + ": Pos dense order");
+                CollectionAssert.AreEqual(Dense<Vel>(loop), Dense<Vel>(batch), when + ": Vel dense order");
+                CollectionAssert.AreEqual(Dense<Tag>(loop), Dense<Tag>(batch), when + ": Tag dense order");
+                CollectionAssert.AreEqual(PosValuesByIndex(loop), PosValuesByIndex(batch), when + ": Pos values");
+                CollectionAssert.AreEqual(VelValues(loop), VelValues(batch), when + ": Vel values");
+                var listE = new List<int>(); var listA = new List<int>();
+                loop.GetAllEntities(listE); batch.GetAllEntities(listA);
+                CollectionAssert.AreEqual(listE, listA, when + ": live indices");
+                // Membership by index, members and non-members alike: a stale sparse entry left
+                // behind would show here as a non-member that Contains reports.
+                int top = 0;
+                foreach (var h in handles) if (h.Index > top) top = h.Index;
+                for (int index = 0; index <= top + 2; index++)
+                {
+                    Assert.AreEqual(Holds<Pos>(loop, index), Holds<Pos>(batch, index), $"{when}: Pos membership of index {index}");
+                    Assert.AreEqual(Holds<Vel>(loop, index), Holds<Vel>(batch, index), $"{when}: Vel membership of index {index}");
+                    Assert.AreEqual(Holds<Tag>(loop, index), Holds<Tag>(batch, index), $"{when}: Tag membership of index {index}");
+                }
+                foreach (var h in handles)
+                {
+                    Assert.AreEqual(loop.HasComponent<Pos>(h), batch.HasComponent<Pos>(h), $"{when}: HasComponent<Pos>({h})");
+                    Assert.AreEqual(loop.HasComponent<Tag>(h), batch.HasComponent<Tag>(h), $"{when}: HasComponent<Tag>({h})");
+                }
+            }
+
+            for (int i = 0; i < 50; i++) Assert.AreEqual(loop.CreateEntity(), batch.CreateEntity(), "recycling order after batches");
+        }
+
+        private static bool Holds<T>(EntityManager em, int index) where T : unmanaged, IComponent
+        {
+            var storage = em.Store.TryGetStorage<T>();
+            return storage != null && storage.Contains(index);
+        }
+
+        [Test]
+        public void AddComponentToAllWith_AfterTheBlockCopyPath_StillSkipsAMemberRestoredOntoARetiredIndex()
+        {
+            // The first two batches establish "every Pos member is live" (and use the block copy);
+            // the restore onto a retired index afterwards must invalidate that, or the third batch
+            // copies the dead member into the tag storage.
+            var em = NewManager();
+            var es = new Entity[20];
+            for (int i = 0; i < es.Length; i++) { es[i] = em.CreateEntity(); if (i != 7) em.AddComponent(es[i], new Pos { X = i }); }
+            em.AddComponentToAllWith<Pos, Tag>();
+            em.RemoveComponentFromAll<Tag>();
+            Assert.AreEqual(0, em.Store.TryGetStorage<Tag>().Count);
+
+            em.DestroyEntity(es[7]);   // held no Pos: the Pos storage does not change
+            Assert.IsTrue(em.Store.RestoreComponentBoxed(es[7].Index, typeof(Pos), new Pos { X = 70 }, out var error), error);
+
+            em.AddComponentToAllWith<Pos, Tag>();
+
+            Assert.AreEqual(19, em.Store.TryGetStorage<Tag>().Count, "only the live holders are tagged");
+            var recycled = em.CreateEntity();
+            Assert.AreEqual(es[7].Index, recycled.Index, "fixture: the dead index is recycled");
+            Assert.IsFalse(em.HasComponent<Tag>(recycled), "the recycled entity inherited a tag");
+        }
+
+        [Test]
+        public void AddComponentToAllWith_LargeBatch_SkipsADeadMember_AndKeepsAddingAfterIt()
+        {
+            // Large enough for the kernel path, with the dead member in the middle of the dense
+            // order, so the kernel itself meets it after a long run. (A dead member also rules out
+            // the block copy.)
+            var em = NewManager();
+            var es = new Entity[200];
+            for (int i = 0; i < es.Length; i++) es[i] = em.CreateEntity();
+            for (int i = 0; i < 120; i++) em.AddComponent(es[i], new Pos { X = i });
+            em.DestroyEntity(es[120]);
+            Assert.IsTrue(em.Store.RestoreComponentBoxed(es[120].Index, typeof(Pos), new Pos { X = 1 }, out var error), error);
+            for (int i = 121; i < es.Length; i++) em.AddComponent(es[i], new Pos { X = i });
+
+            em.AddComponentToAllWith<Pos, Tag>();
+
+            Assert.AreEqual(199, em.Store.TryGetStorage<Tag>().Count);
+            Assert.IsFalse(em.Store.TryGetStorage<Tag>().Contains(es[120].Index), "the dead member was tagged");
+            for (int i = 0; i < es.Length; i++) if (i != 120) Assert.IsTrue(em.HasComponent<Tag>(es[i]), $"entity {i}");
+        }
+
+        [Test]
+        public void RemoveComponentFromAll_AfterTheBlockCopyPath_StillLeavesAMemberRestoredOntoARetiredIndex()
+        {
+            var em = NewManager();
+            var es = new Entity[20];
+            for (int i = 0; i < es.Length; i++) { es[i] = em.CreateEntity(); em.AddComponent(es[i], new Pos { X = i }); }
+            var spare = em.CreateEntity();
+            em.AddComponentToAllWith<Pos, Tag>();   // the tag storage is now known to be all live
+            em.DestroyEntity(spare);                // held no tag: the tag storage does not change
+            Assert.IsTrue(em.Store.RestoreComponentBoxed(spare.Index, typeof(Tag), new Tag(), out var error), error);
+
+            em.RemoveComponentFromAll<Tag>();
+
+            Assert.AreEqual(1, em.Store.TryGetStorage<Tag>().Count, "the dead member stays, as in the per-entity loop");
+            Assert.IsTrue(em.Store.TryGetStorage<Tag>().Contains(spare.Index));
+            for (int i = 0; i < es.Length; i++) Assert.IsFalse(em.HasComponent<Tag>(es[i]), $"entity {i}");
+        }
+
+        [Test]
+        public void CreateEntitiesWithComponents_LengthMismatch_Throws_AndCreatesNothing()
+        {
+            var em = NewManager();
+            var entities = Native(new Entity[3]);
+            var three = Native(new[] { new Pos { X = 1 }, new Pos { X = 2 }, new Pos { X = 3 } });
+            var two = Native(new[] { new Vel(), new Vel() });
+
+            Assert.Throws<ArgumentException>(() => em.CreateEntities(entities, Native(new[] { new Pos() })));
+            Assert.Throws<ArgumentException>(() => em.CreateEntities(entities, three, two));
+
+            Assert.AreEqual(0, em.EntityCount);
+            Assert.IsNull(em.Store.TryGetStorage<Pos>(), "no storage either");
+            Assert.AreEqual(new Entity(1, 1), em.CreateEntity(), "the index space is untouched");
+        }
+
+        [Test]
+        public void CreateEntitiesWithComponents_TheSameTypeTwice_TheSecondArrayWins_AsTheLoopDoes()
+        {
+            var em = NewManager();
+            // Large enough for the kernel path (a batch of a handful takes the plain loop).
+            const int N = 100;
+            var entities = Native(new Entity[N]);
+            var a = new Pos[N]; var b = new Pos[N];
+            for (int i = 0; i < N; i++) { a[i] = new Pos { X = i + 1 }; b[i] = new Pos { X = (i + 1) * 10 }; }
+            var first = Native(a);
+            var second = Native(b);
+
+            em.CreateEntities(entities, first, second);
+
+            Assert.AreEqual(N, em.Store.TryGetStorage<Pos>().Count);
+            for (int i = 0; i < N; i++) Assert.AreEqual((i + 1) * 10, em.GetComponent<Pos>(entities[i]).X);
+        }
+
+        [Test]
+        public void CreateEntities_FromAFreeListLongerThanTheBatch_PopsFromTheEndAsCreateEntityDoes()
+        {
+            var loop = NewManager();
+            var batch = NewManager();
+            var es = new Entity[40];
+            foreach (var em in new[] { loop, batch })
+            {
+                for (int i = 0; i < es.Length; i++) es[i] = em.CreateEntity();
+                for (int i = 0; i < es.Length; i += 3) em.DestroyEntity(es[i]);
+            }
+            // 14 indices on the free list; a batch of 10 is past the small-batch loop, so the
+            // kernel pops them, from the end, as CreateEntity would.
+            var created = new NativeArray<Entity>(10, Allocator.Temp);
+            batch.CreateEntities(created);
+            for (int i = 0; i < created.Length; i++) Assert.AreEqual(loop.CreateEntity(), created[i], $"slot {i}");
+            created.Dispose();
+            Assert.AreEqual(loop.EntityCount, batch.EntityCount);
+            for (int i = 0; i < 20; i++) Assert.AreEqual(loop.CreateEntity(), batch.CreateEntity(), "the rest of the free list, then fresh indices");
+        }
+
         // ── Add ─────────────────────────────────────────────────────────────────────────
 
         [Test]
