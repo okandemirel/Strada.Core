@@ -106,10 +106,13 @@ namespace Strada.Core.Editor.Graph
             {
                 _statusLabel.text = "Container not available - Enter Play Mode";
                 _cycleWarningBanner.style.display = DisplayStyle.None;
+                _builtSignature = -1;
+                _lastRefreshTime = EditorApplication.timeSinceStartup;
                 return;
             }
 
             _graphView.PopulateFromProvider();
+            _builtSignature = CurrentSignature();
             _lastRefreshTime = EditorApplication.timeSinceStartup;
         }
 
@@ -202,13 +205,26 @@ namespace Strada.Core.Editor.Graph
             }
         }
 
+        // What the graph was last built from. In Play Mode the graph is rebuilt only when
+        // this changes: rebuilding it every second threw away selection, highlights and
+        // dragged positions, and the unavailable path re-polled on every editor tick (M07-04).
+        private int _builtSignature = int.MinValue;
+
+        private static int CurrentSignature()
+        {
+            var provider = ContainerDataProvider.Instance;
+            if (!provider.IsAvailable) return -1;
+            return provider.GetData()?.RegistrationCount ?? -1;
+        }
+
         private void Update()
         {
-            if (Application.isPlaying &&
-                EditorApplication.timeSinceStartup - _lastRefreshTime > _refreshInterval)
-            {
-                RefreshGraph();
-            }
+            if (!Application.isPlaying ||
+                EditorApplication.timeSinceStartup - _lastRefreshTime <= _refreshInterval)
+                return;
+
+            _lastRefreshTime = EditorApplication.timeSinceStartup;
+            if (CurrentSignature() != _builtSignature) RefreshGraph();
         }
     }
 }

@@ -1,5 +1,7 @@
+using System;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
+using UnityEngine;
 
 namespace Strada.Core.Editor.Windows
 {
@@ -36,5 +38,20 @@ namespace Strada.Core.Editor.Windows
             var entity = entityManager.GetEntity(index);
             return entity == Entity.Null ? 0 : entity.Version;
         }
+
+        /// <summary>
+        /// The value the uint field writes back after the user typed <paramref name="value"/>.
+        /// Clamped in long: Mathf.Max has no long overload, so it rounded through float and
+        /// lost every bit past the 24th (M05-01).
+        /// </summary>
+        internal static uint ToUInt(long value) => (uint)Math.Clamp(value, 0L, uint.MaxValue);
+
+        /// <summary>
+        /// The quaternion a Euler-angle field writes back: the original, bit for bit, unless
+        /// the angles were edited. Re-deriving it from its own Euler angles changed it, and
+        /// turned a default (0,0,0,0) into identity (M05-01).
+        /// </summary>
+        internal static Quaternion FromEulerEdit(Quaternion original, Vector3 shownEuler, Vector3 editedEuler)
+            => editedEuler == shownEuler ? original : Quaternion.Euler(editedEuler);
     }
 }

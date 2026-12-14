@@ -242,25 +242,8 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             context.AddCreatedFile(fullPath);
         }
 
-        private static bool IsInsideAssetsFolder(string fullPath)
-        {
-            string assetsRoot;
-            try
-            {
-                assetsRoot = Path.GetFullPath(Application.dataPath);
-            }
-            catch (Exception)
-            {
-                return false;
-            }
-
-            assetsRoot = assetsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                         + Path.DirectorySeparatorChar;
-
-            // Ordinal plus a trailing separator: without the separator "AssetsEvil/" would
-            // prefix-match the Assets root, and containment must not be culture sensitive.
-            return fullPath.StartsWith(assetsRoot, StringComparison.Ordinal);
-        }
+        // One containment check for the whole generator (M06-01).
+        private static bool IsInsideAssetsFolder(string fullPath) => StradaModuleGenerator.IsInsideAssetsFolder(fullPath);
 
         /// <summary>
         /// Escapes a value for embedding in a JSON string literal, so a name containing a quote

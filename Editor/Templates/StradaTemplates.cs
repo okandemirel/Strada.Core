@@ -444,27 +444,7 @@ namespace Strada.Core.Editor.Templates
         /// project's Assets folder.
         /// </summary>
         private static bool IsInsideAssetsFolder(string path)
-        {
-            string fullPath;
-            string assetsRoot;
-            try
-            {
-                fullPath = Path.GetFullPath(path);
-                assetsRoot = Path.GetFullPath(Application.dataPath);
-            }
-            catch (Exception)
-            {
-                // Malformed path (invalid characters, too long) is not containable, so reject it.
-                return false;
-            }
-
-            assetsRoot = assetsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                         + Path.DirectorySeparatorChar;
-
-            // A trailing separator is required: without it "AssetsEvil/x.cs" prefix-matches
-            // "Assets". Ordinal, because path containment must never be culture sensitive.
-            return fullPath.StartsWith(assetsRoot, StringComparison.Ordinal);
-        }
+            => Strada.Core.Editor.ModuleGenerator.StradaModuleGenerator.IsInsideAssetsFolder(path);
 
         /// <summary>
         /// Gets the appropriate file name for a template type.
