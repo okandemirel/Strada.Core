@@ -81,10 +81,37 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   factory resolves each constructor parameter through the integer type-id map rather than two
   `Type`-keyed dictionary lookups. A generic `Register<T>()` records the service's type id at
   registration time, where it is a static field read.
-- **Constructor factories tier up instead of compiling at build.** `TieredFactory` invokes the
-  constructor reflectively for its first few calls and compiles an expression tree only once a
-  type proves hot, so a hundred-type container no longer compiles a hundred expression trees
-  before anything is resolved.
+- **Constructor factories tier up instead of compiling at build.** A type registration's
+  factory invokes the constructor reflectively for its first few calls and moves to a compiled
+  call only once the type proves hot, so a hundred-type container no longer compiles a hundred
+  expression trees before anything is resolved. The compiled call is made **once per type per
+  process** (after the fourth completed construction of the type, in any container; a
+  constructor that keeps failing never earns one) and shared by every container, each passing
+  it its own dependency indices. Concurrent first compiles of one type wait for one another
+  rather than compiling copies. A container used to compile its own
+  copy at the fourth resolve, so every container built paid an expression compile for each
+  type it resolved a few times. The cache lives as long as the type's other per-type data
+  (`ConstructorPlan`), i.e. for the process. Where code can be emitted (Editor, Mono players)
+  the call is written as IL through a `DynamicMethod`, which costs a fraction of
+  `Expression.Compile`'s time and garbage; IL2CPP, and any runtime that refuses to emit, keep
+  the expression path.
+- **Behaviour change: a constructor that throws now always surfaces as
+  `TargetInvocationException`**, with the constructor's original exception as `InnerException`.
+  Before, this was true only for a type's first few constructions in a container (the
+  reflective ones, and every singleton); once a transient had been resolved often enough in
+  one container to get its compiled factory, the original exception came through unwrapped.
+  Code that catches the constructor's own exception type around `Resolve` should catch
+  `TargetInvocationException` and inspect `InnerException`.
+- **Container build indexes registrations by type id.** `ContainerBuilder` keeps its
+  registrations in a list instead of a `Type`-keyed dictionary, and the container's own
+  type-id table makes the last registration of a key win, in the first one's position, as
+  before. A type's id, registration checks and constructor plan sit behind one process-wide
+  lookup (`TypeMeta`) that `Register` already makes, so `Build()` hashes no `Type`. The
+  self registration no longer copies the registration dictionary, validation walks the
+  container's index tables instead of hashing each dependency's `Type`, and each
+  registration's factory is made by a method of its own kind, so a plain type registration
+  allocates its constructor call and that call's delegate, not a closure per lifetime.
+  Validation still runs inside `Build()`, before any factory exists.
 - **Generated factories are found by dictionary lookup.** `DirectFactoryTable` replaces the
   `GetMethod` + `MakeGenericMethod` + `Invoke` probe that ran for every registration, and a
   lock-free count makes the lookup free when no generator ran.

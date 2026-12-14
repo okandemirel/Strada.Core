@@ -68,8 +68,9 @@ Validation runs when `ContainerBuilder.ValidateOnBuild` is true:
 - A builder can set the property either way. The benchmark uses this to measure a "release"
   row inside the Editor next to the "validated" row.
 
-There is one validation path, `ContainerBuilder`'s graph walk. It checks every type
-registration, whichever factory builds it. With validation off, a missing dependency is
+There is one validation path, the graph walk `ContainerBuilder.Build()` runs before any
+factory is made (inside the container's construction, over its type-id index tables). It
+checks every type registration, whichever factory builds it. With validation off, a missing dependency is
 reported at the first resolve: by the container's own factory with the same message as at
 build, by a generated factory as "Type 'X' is not registered".
 

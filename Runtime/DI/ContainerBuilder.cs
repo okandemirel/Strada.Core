@@ -6,7 +6,20 @@ namespace Strada.Core.DI
 {
     public sealed class ContainerBuilder : IContainerBuilder
     {
-        private readonly Dictionary<Type, Registration> _registrations = new();
+        // In registration order; a later registration of a type replaces an earlier one when
+        // the container indexes them by type id (Container's constructor), in the earlier
+        // one's position. A Type-keyed dictionary did that here, at a hash and compare through
+        // the default Type comparer per registration, plus its rehashes as it grew: more than
+        // everything else a hundred-type registration pass did.
+        private readonly List<Registration> _registrations = new();
+
+        private void Add(Registration registration)
+        {
+            // Every overload knows the id already (a static field, or the one TypeMeta lookup
+            // its checks make), except the rare ones that register by an unchecked Type.
+            if (registration.TypeId == 0) registration.TypeId = TypeRegistry.GetId(registration.ServiceType);
+            _registrations.Add(registration);
+        }
 
 #if UNITY_EDITOR || DEVELOPMENT_BUILD || STRADA_VALIDATE
         private const bool ValidateOnBuildDefault = true;
@@ -34,11 +47,12 @@ namespace Strada.Core.DI
             where TInterface : class
             where TImplementation : class, TInterface
         {
-            ValidateType(typeof(TImplementation));
+            var meta = ValidateType(typeof(TImplementation));
             var registration = Registration.FromType(typeof(TInterface), typeof(TImplementation), lifetime);
+            registration.ImplementationMeta = meta;
             // Free here, a hash lookup inside Build(): TypeId<T> is a static field.
             registration.TypeId = TypeRegistry.GetId<TInterface>();
-            _registrations[typeof(TInterface)] = registration;
+            Add(registration);
             return this;
         }
 
@@ -49,10 +63,11 @@ namespace Strada.Core.DI
         /// <param name="lifetime">The lifetime of the service.</param>
         public ContainerBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton) where T : class
         {
-            ValidateType(typeof(T));
+            var meta = ValidateType(typeof(T));
             var registration = Registration.FromType(typeof(T), typeof(T), lifetime);
+            registration.ImplementationMeta = meta;
             registration.TypeId = TypeRegistry.GetId<T>();
-            _registrations[typeof(T)] = registration;
+            Add(registration);
             return this;
         }
 
@@ -65,20 +80,26 @@ namespace Strada.Core.DI
         {
             if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
             if (implementationType == null) throw new ArgumentNullException(nameof(implementationType));
-            // One facts lookup covers both types in the common case where a concrete type is
-            // registered as itself; a second hash of the same key is the sort of cost a
-            // hundred-type build pays a hundred times.
-            var implFacts = FactsOf(implementationType);
+            // One lookup covers both types in the common case where a concrete type is
+            // registered as itself, and it also yields the type id and, from the second build
+            // on, the constructor plan: a hash of the same key per question is the sort of
+            // cost a hundred-type build pays a hundred times.
+            var implMeta = TypeRegistry.MetaOf(implementationType);
+            var serviceMeta = implMeta;
             if (!ReferenceEquals(serviceType, implementationType))
             {
-                RejectOpenGeneric(serviceType);
+                serviceMeta = TypeRegistry.MetaOf(serviceType);
+                if (serviceMeta.IsOpen) ThrowOpenGeneric(serviceType);
                 if (!serviceType.IsAssignableFrom(implementationType))
                     throw new ArgumentException($"'{implementationType.Name}' does not implement '{serviceType.Name}'");
             }
-            if ((implFacts & TypeFact.Open) != 0) ThrowOpenGeneric(implementationType);
-            if ((implFacts & TypeFact.AbstractOrInterface) != 0)
+            if (implMeta.IsOpen) ThrowOpenGeneric(implementationType);
+            if (implMeta.IsAbstractOrInterface)
                 throw new ArgumentException($"Cannot register abstract type or interface '{implementationType.Name}'");
-            _registrations[serviceType] = Registration.FromType(serviceType, implementationType, lifetime);
+            var registration = Registration.FromType(serviceType, implementationType, lifetime);
+            registration.ImplementationMeta = implMeta;
+            registration.TypeId = serviceMeta.RegistryId;
+            Add(registration);
             return this;
         }
 
@@ -96,8 +117,10 @@ namespace Strada.Core.DI
             if (implementationType == null) throw new ArgumentNullException(nameof(implementationType));
             if (!serviceType.IsAssignableFrom(implementationType))
                 throw new ArgumentException($"'{implementationType.Name}' does not implement '{serviceType.Name}'");
-            ValidateType(implementationType);
-            _registrations[serviceType] = Registration.FromType(serviceType, implementationType, lifetime, injectMembers: true);
+            var meta = ValidateType(implementationType);
+            var registration = Registration.FromType(serviceType, implementationType, lifetime, injectMembers: true);
+            registration.ImplementationMeta = meta;
+            Add(registration);
             return this;
         }
 
@@ -126,7 +149,7 @@ namespace Strada.Core.DI
             if (!aliasKey.IsAssignableFrom(targetKey))
                 throw new ArgumentException($"'{targetKey.Name}' is not a '{aliasKey.Name}'");
             if (aliasKey == targetKey) return this;
-            _registrations[aliasKey] = Registration.FromAlias(aliasKey, targetKey);
+            Add(Registration.FromAlias(aliasKey, targetKey));
             return this;
         }
 
@@ -144,7 +167,7 @@ namespace Strada.Core.DI
 
             var registration = Registration.FromFactory(typeof(T), container => factory(container), lifetime);
             registration.TypeId = TypeRegistry.GetId<T>();
-            _registrations[typeof(T)] = registration;
+            Add(registration);
             return this;
         }
 
@@ -160,7 +183,7 @@ namespace Strada.Core.DI
 
             var registration = Registration.FromInstance(typeof(T), instance);
             registration.TypeId = TypeRegistry.GetId<T>();
-            _registrations[typeof(T)] = registration;
+            Add(registration);
             return this;
         }
 
@@ -177,7 +200,7 @@ namespace Strada.Core.DI
 
             var registration = Registration.FromInstance(typeof(T), instance, disposeWithContainer: false);
             registration.TypeId = TypeRegistry.GetId<T>();
-            _registrations[typeof(T)] = registration;
+            Add(registration);
             return this;
         }
 
@@ -199,7 +222,7 @@ namespace Strada.Core.DI
             if (!serviceType.IsInstanceOfType(instance))
                 throw new ArgumentException($"Instance of '{instance.GetType().Name}' is not a '{serviceType.Name}'");
 
-            _registrations[serviceType] = Registration.FromInstance(serviceType, instance);
+            Add(Registration.FromInstance(serviceType, instance));
             return this;
         }
 
@@ -218,85 +241,27 @@ namespace Strada.Core.DI
             // the whole fix.
             lock (_buildLock)
             {
-                if (ValidateOnBuild)
-                {
-                    DetectCircularDependencies();
-                    DetectCaptiveDependencies();
-                }
-                return new Container(_registrations, autoRegisterSelf: true);
+                // The validation (constructor cycles, unregistered constructor parameters,
+                // captive dependencies) runs inside the container's construction, before any
+                // factory is made, over the index tables the container builds anyway: walking
+                // the builder's Type-keyed dictionary hashed every dependency's Type again.
+                return new Container(_registrations, autoRegisterSelf: true, validate: ValidateOnBuild);
             }
         }
 
         private readonly object _buildLock = new object();
 
-        /// <summary>
-        /// Rejects Singleton -> Scoped constructor edges before they become a confusing runtime failure.
-        /// </summary>
-        /// <remarks>
-        /// A singleton is built by the root container, which has no scope, so the scoped dependency
-        /// resolves through the root's throwing factory and the caller sees "Cannot resolve scoped
-        /// type from root container. Use CreateScope() first." on a type they resolved from a scope.
-        /// The graph can never resolve, so failing at Build() with the real reason is strictly better.
-        /// </remarks>
-        private void DetectCaptiveDependencies()
-        {
-            // Nothing to catch without a scoped registration; skip the constructor walk.
-            bool anyScoped = false;
-            foreach (var kvp in _registrations) if (kvp.Value.Lifetime == Lifetime.Scoped) { anyScoped = true; break; }
-            if (!anyScoped) return;
-
-            foreach (var kvp in _registrations)
-            {
-                var registration = kvp.Value;
-
-                if (registration.Lifetime != Lifetime.Singleton ||
-                    registration.Factory != null ||
-                    registration.Instance != null ||
-                    registration.AliasOf != null)
-                    continue;
-
-                var plan = registration.Plan ??= Container.ConstructorPlan.For(registration.ImplementationType);
-                foreach (var param in plan.Parameters)
-                {
-                    if (_registrations.TryGetValue(param.ParameterType, out var depReg) &&
-                        Container.ResolveAlias(_registrations, depReg).Lifetime == Lifetime.Scoped)
-                    {
-                        throw new InvalidOperationException(
-                            $"Captive dependency: Singleton '{kvp.Key.Name}' cannot depend on Scoped " +
-                            $"'{param.ParameterType.Name}'. Register the dependent as Scoped, or the dependency as Singleton.");
-                    }
-                }
-            }
-        }
-
         // Type.IsAbstract / IsInterface / IsGenericTypeDefinition / ContainsGenericParameters
         // are reflection calls, each a few hundred nanoseconds on Mono; a hundred-type build
-        // asked them four times per registration. Answered once per type, then cached.
-        [Flags]
-        private enum TypeFact : byte { None = 0, Open = 1, AbstractOrInterface = 2 }
-
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, TypeFact> TypeFacts =
-            new System.Collections.Concurrent.ConcurrentDictionary<Type, TypeFact>();
-
-        private static TypeFact FactsOf(Type type)
+        // asked them four times per registration. Answered once per type (TypeMeta), then
+        // cached with the type's id and constructor plan.
+        private static TypeMeta ValidateType(Type type)
         {
-            if (TypeFacts.TryGetValue(type, out var facts)) return facts;
-            facts = TypeFact.None;
-            // ContainsGenericParameters without an IsGenericType guard: an array of an open
-            // generic (List<>[]) and a bare generic parameter are open too, and neither is
-            // IsGenericType, so guarding on it let them through to a later, worse failure.
-            if (type.IsGenericTypeDefinition || type.ContainsGenericParameters) facts |= TypeFact.Open;
-            if (type.IsAbstract || type.IsInterface) facts |= TypeFact.AbstractOrInterface;
-            TypeFacts.TryAdd(type, facts);
-            return facts;
-        }
-
-        private static void ValidateType(Type type)
-        {
-            var facts = FactsOf(type);
-            if ((facts & TypeFact.Open) != 0) ThrowOpenGeneric(type);
-            if ((facts & TypeFact.AbstractOrInterface) != 0)
+            var meta = TypeRegistry.MetaOf(type);
+            if (meta.IsOpen) ThrowOpenGeneric(type);
+            if (meta.IsAbstractOrInterface)
                 throw new ArgumentException($"Cannot register abstract type or interface '{type.Name}'");
+            return meta;
         }
 
         private static void ThrowOpenGeneric(Type type) =>
@@ -307,63 +272,7 @@ namespace Strada.Core.DI
         // about something else.
         private static void RejectOpenGeneric(Type type)
         {
-            if ((FactsOf(type) & TypeFact.Open) != 0) ThrowOpenGeneric(type);
-        }
-
-        private void DetectCircularDependencies()
-        {
-            // Marks live on the registrations themselves: the two HashSet<Type>s this used to
-            // keep cost five hash operations per type, a third of a hundred-type build.
-            try
-            {
-                foreach (var kvp in _registrations)
-                {
-                    var registration = kvp.Value;
-                    if (registration.Factory != null || registration.Instance != null || registration.AliasOf != null)
-                        continue;
-                    if (registration.VisitState == 0)
-                        DetectCycle(kvp.Key, registration);
-                }
-            }
-            finally
-            {
-                foreach (var kvp in _registrations) kvp.Value.VisitState = 0;
-            }
-        }
-
-        private void DetectCycle(Type serviceType, Registration registration)
-        {
-            if (registration.VisitState == 2)
-                return;
-
-            if (registration.VisitState == 1)
-                throw new InvalidOperationException($"Circular dependency detected involving type '{serviceType.Name}'");
-
-            registration.VisitState = 1;
-
-            var plan = registration.Plan ??= Container.ConstructorPlan.For(registration.ImplementationType);
-            var parameters = plan.Parameters;
-
-            foreach (var param in parameters)
-            {
-                var paramType = param.ParameterType;
-
-                // The one build-time "not registered" check, for every type registration
-                // whichever factory will build it: a generated factory used to skip it, so its
-                // type built cleanly and failed at the first resolve (M01-07). IContainer is
-                // the container's own self registration, added when it is constructed.
-                if (!_registrations.TryGetValue(paramType, out var depReg))
-                {
-                    if (paramType == typeof(IContainer)) continue;
-                    throw Container.MissingDependency(paramType, registration.ImplementationType);
-                }
-
-                depReg = Container.ResolveAlias(_registrations, depReg);
-                if (depReg.Factory == null && depReg.Instance == null)
-                    DetectCycle(depReg.ServiceType, depReg);
-            }
-
-            registration.VisitState = 2;
+            if (TypeRegistry.MetaOf(type).IsOpen) ThrowOpenGeneric(type);
         }
 
         IContainerBuilder IContainerBuilder.Register<TInterface, TImplementation>(Lifetime lifetime)
