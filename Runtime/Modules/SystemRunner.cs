@@ -87,6 +87,12 @@ namespace Strada.Core.Modules
             /// </summary>
             public bool InitFailed;
 
+            /// <summary>
+            /// Set for a system this runner created itself (the container did not build it), so
+            /// its [Inject] members are filled when it initializes.
+            /// </summary>
+            public bool InjectMembers;
+
             public SystemInstance(ISystem system, int order, string name)
             {
                 System = system;
@@ -94,6 +100,7 @@ namespace Strada.Core.Modules
                 Name = name;
                 Faulted = false;
                 InitFailed = false;
+                InjectMembers = false;
             }
         }
 
@@ -150,10 +157,10 @@ namespace Strada.Core.Modules
             // null entry — which OnValidate only strips in the Editor — dereferenced here.
             foreach (var entry in config.GetEnabledSystems())
             {
-                var system = CreateSystem(entry);
+                var system = CreateSystem(entry, out bool createdHere);
                 if (system != null)
                 {
-                    AddSystem(system, entry.Phase, entry.Order, entry.DisplayName);
+                    AddSystem(system, entry.Phase, entry.Order, entry.DisplayName, injectMembers: createdHere);
                 }
             }
         }
@@ -189,6 +196,9 @@ namespace Strada.Core.Modules
         /// <param name="order">The execution order within the phase.</param>
         /// <param name="name">Optional display name for debugging.</param>
         public void AddSystem(ISystem system, UpdatePhase phase = UpdatePhase.Update, int order = 0, string name = null)
+            => AddSystem(system, phase, order, name, injectMembers: false);
+
+        private void AddSystem(ISystem system, UpdatePhase phase, int order, string name, bool injectMembers)
         {
             if (system == null) throw new ArgumentNullException(nameof(system));
             // Without this a system added after Dispose() is injected, initialized and inserted
@@ -201,7 +211,7 @@ namespace Strada.Core.Modules
             {
                 StradaLog.LogWarning("Adding system after initialization. System will be initialized immediately.", LogModule.Modules);
                 InjectSystem(system);
-                initFailed = !InitializeIsolated(system, name ?? system.GetType().Name);
+                initFailed = !InitializeIsolated(system, name ?? system.GetType().Name, injectMembers);
             }
 
             // C# does not range-check enum casts and Unity deserializes enums as raw ints without
@@ -216,7 +226,7 @@ namespace Strada.Core.Modules
                 phaseIndex = (int)UpdatePhase.Update;
             }
 
-            var instance = new SystemInstance(system, order, name ?? system.GetType().Name) { InitFailed = initFailed };
+            var instance = new SystemInstance(system, order, name ?? system.GetType().Name) { InitFailed = initFailed, InjectMembers = injectMembers };
             _allSystems.Add(instance);
 
             if (_walking > 0)
@@ -285,17 +295,24 @@ namespace Strada.Core.Modules
         {
             for (int i = 0; i < systems.Count; i++)
             {
-                if (InitializeIsolated(systems[i].System, systems[i].Name)) continue;
+                if (InitializeIsolated(systems[i].System, systems[i].Name, systems[i].InjectMembers)) continue;
                 var failed = systems[i];
                 failed.InitFailed = true;
                 systems[i] = failed;
             }
         }
 
-        private bool InitializeIsolated(ISystem system, string name)
+        private bool InitializeIsolated(ISystem system, string name, bool injectMembers)
         {
             try
             {
+                // A system this runner created has its [Inject] members filled first, as the
+                // container fills those of a system it builds. Without it a ViewSyncSystem from a
+                // module's Systems list ran every frame with no registry, and any documented
+                // [Inject] system ran with its dependencies null (M04-05). An unregistered
+                // dependency fails the system the way a throwing Initialize does.
+                if (injectMembers && _container != null)
+                    InjectionProcessor.Inject(system, _container);
                 system.Initialize();
                 return true;
             }
@@ -426,9 +443,11 @@ namespace Strada.Core.Modules
             var owner = _container as Container;
             for (int i = _allSystems.Count - 1; i >= 0; i--)
             {
-                owner?.ReleaseOwnership(_allSystems[i].System);
+                bool released = owner != null && owner.ReleaseOwnership(_allSystems[i].System);
                 try
                 {
+                    // Whoever disposes a container-built object runs its [DeConstruct] first.
+                    if (released) LifecycleProcessor.InvokeDeConstruct(_allSystems[i].System);
                     _allSystems[i].System.Dispose();
                 }
                 catch (Exception ex)
@@ -480,8 +499,9 @@ namespace Strada.Core.Modules
             if (_disposed) throw new ObjectDisposedException(nameof(SystemRunner));
         }
 
-        private ISystem CreateSystem(SystemEntry entry)
+        private ISystem CreateSystem(SystemEntry entry, out bool createdHere)
         {
+            createdHere = false;
             var systemType = entry.GetSystemType();
             if (systemType == null)
             {
@@ -497,6 +517,7 @@ namespace Strada.Core.Modules
             if (!typeof(ISystem).IsAssignableFrom(systemType))
                 throw new InvalidOperationException($"Type {systemType.Name} does not implement ISystem");
 
+            createdHere = true;
             return Activator.CreateInstance(systemType) as ISystem;
         }
 

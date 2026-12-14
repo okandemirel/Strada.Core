@@ -29,11 +29,8 @@ timerService.After(2.0f, () => Debug.Log("2 seconds passed!"));
 // Repeating timer (fires every interval)
 timerService.Every(1.0f, () => Debug.Log("Tick!"));
 
-// Update in your game loop
-void Update()
-{
-    timerService.Update(Time.deltaTime);
-}
+// GameBootstrapper ticks the container's TimerService every frame: do not call Update on it.
+// Only a TimerService you create yourself needs Update (see Integration below).
 ```
 
 ---
@@ -188,51 +185,55 @@ timerService.CancelAll();
 
 ## Integration
 
-### Registration with DI
+### Getting the TimerService
+
+`GameBootstrapper` creates one `TimerService`, registers it in the container, ticks it once
+per frame (before the `Update` phase of the systems) and disposes it at shutdown. Resolve it;
+do not register it again. A module that registers `TimerService` is ignored with a warning,
+because the container would otherwise serve an instance nobody ticks.
 
 ```csharp
-// In ModuleConfig
-protected override void Configure(IModuleBuilder builder)
+// doc-sample: compiles
+using Strada.Core.Bootstrap;
+using Strada.Core.DI.Attributes;
+using Strada.Core.Patterns;
+using Strada.Core.Services;
+
+// In a controller or service: constructor or [Inject] injection
+public class WaveController : Controller
 {
-    builder.RegisterService<TimerService>();
+    private TimerService _timers;
+
+    [Inject]
+    public void InjectTimers(TimerService timers) => _timers = timers;
+
+    protected override void OnInitialize() => _timers.Every(30f, SpawnWave);
+
+    private void SpawnWave() { }
 }
+
+// Anywhere else, once the bootstrapper is ready
+var timers = GameBootstrapper.Services.Get<TimerService>();
+timers.After(2f, () => UnityEngine.Debug.Log("two seconds later"));
 ```
 
 ### Updating Timers
 
-TimerService must be updated each frame:
+Do not call `Update` on the framework's `TimerService`: the bootstrapper already ticks it every
+frame, and an `Update` call on it is ignored with a warning (it used to run every timer at double
+speed). A `TimerService` you create yourself, outside the bootstrapper, is yours to tick:
 
 ```csharp
-// Option 1: In MonoBehaviour
-public class GameManager : MonoBehaviour
+// doc-sample: compiles
+using Strada.Core.Services;
+
+public class StandaloneTimers : UnityEngine.MonoBehaviour
 {
-    private TimerService _timerService;
+    private readonly TimerService _timers = new TimerService();
 
-    void Start()
-    {
-        _timerService = GameBootstrapper.Services.Get<TimerService>();
-    }
+    void Update() => _timers.Update(UnityEngine.Time.deltaTime);
 
-    void Update()
-    {
-        _timerService.Update(Time.deltaTime);
-    }
-}
-
-// Option 2: In ECS System
-public class TimerSystem : SystemBase
-{
-    private TimerService _timerService;
-
-    protected override void OnInitialize()
-    {
-        _timerService = GameBootstrapper.Services.Get<TimerService>();
-    }
-
-    protected override void OnUpdate(float deltaTime)
-    {
-        _timerService.Update(deltaTime);
-    }
+    void OnDestroy() => _timers.Dispose();
 }
 ```
 

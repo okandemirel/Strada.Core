@@ -20,6 +20,15 @@ namespace Strada.Core.DotnetTests.Templates
     {
         const string Marker = "// doc-sample: compiles";
 
+        // Every document here has at least one marked sample. The DI, TimerService, Sync and
+        // StateMachine guides joined in the December 2026 audit (Faz 1 acceptance); most of
+        // their samples are still fragments that only read in context and are not marked.
+        static readonly string[] Documents =
+        {
+            "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md",
+            "Documentation~/DI.md", "Documentation~/TimerService.md", "Documentation~/Sync.md", "Documentation~/StateMachine.md",
+        };
+
         static string RepoRoot()
         {
             var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -30,7 +39,7 @@ namespace Strada.Core.DotnetTests.Templates
 
         static IEnumerable<TestCaseData> Samples()
         {
-            foreach (var relative in new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md" })
+            foreach (var relative in Documents)
             {
                 var text = File.ReadAllText(Path.Combine(RepoRoot(), relative));
                 int n = 0;
@@ -48,7 +57,7 @@ namespace Strada.Core.DotnetTests.Templates
         public void EveryDocumentHasAtLeastOneMarkedSample()
         {
             var files = Samples().Select(c => (string)c.Arguments[0]).Distinct().ToList();
-            Assert.That(files, Is.SupersetOf(new[] { "README.md", "Documentation~/Messaging.md", "Documentation~/Modules.md", "Documentation~/Migration-LegacyModules.md" }));
+            Assert.That(files, Is.SupersetOf(Documents));
         }
 
         [TestCaseSource(nameof(Samples))]
@@ -64,7 +73,9 @@ namespace Strada.Core.DotnetTests.Templates
             for (int i = 0; i < lines.Length; i++)
             {
                 var line = lines[i];
-                if (line.StartsWith("using ", StringComparison.Ordinal) && line.TrimEnd().EndsWith(";")) { usings.Add(line); continue; }
+                // `using var x = ...;` is a statement, not a directive.
+                if (line.StartsWith("using ", StringComparison.Ordinal) && !line.StartsWith("using var ", StringComparison.Ordinal)
+                    && line.TrimEnd().EndsWith(";")) { usings.Add(line); continue; }
                 // An attribute at column 0 belongs to the type declaration that follows it.
                 if (line.StartsWith("[", StringComparison.Ordinal) && line.TrimEnd().EndsWith("]")) { pendingAttributes.Add(line); continue; }
                 // A type declaration at column 0 runs to the matching closing brace at column 0

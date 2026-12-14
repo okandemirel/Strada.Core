@@ -24,7 +24,7 @@ namespace Strada.Core.DotnetTests.Generators
 namespace Strada.Core.DI.Attributes
 {
     [System.AttributeUsage(System.AttributeTargets.Class)]
-    public sealed class AutoRegisterAttribute : System.Attribute { }
+    public sealed class AutoRegisterAttribute : System.Attribute { public System.Type As { get; set; } public bool RegisterSelf { get; set; } }
 }";
 
         static (ImmutableArrayView diagnostics, string generated) Run(string source)
@@ -144,6 +144,62 @@ public interface IDep { }
             Assert.That(generated, Does.Contain("Service"));
         }
 
+        // --- M08-04: the generator takes the constructor the container takes -----------------
+
+        [Test]
+        public void TheGreediestSuppliableConstructor_IsUsed_WhenAGreedierOneTakesAValue()
+        {
+            // Review round 2, #5: as at 4f6872f, and as the container now chooses too.
+            var (diagnostics, generated) = Run(@"
+using Strada.Core.DI.Attributes;
+public class Dep { }
+[AutoRegister] public class Configured { public Configured(Dep dep) { } public Configured(Dep dep, int capacity) { } }");
+
+            Assert.That(diagnostics.Ids, Is.Empty);
+            Assert.That(generated, Does.Contain("new global::Configured(c.Resolve<global::Dep>())"));
+        }
+
+        [Test]
+        public void ACopyConstructor_ThatIsTheOnlySuppliableOne_IsUsed_AndTheContainerReportsTheCycle()
+        {
+            // The generator and the container pick the same constructor. That it is a copy
+            // constructor is a cycle, which the container reports (ContainerBuildValidationTests).
+            var (diagnostics, generated) = Run(@"
+using Strada.Core.DI.Attributes;
+[AutoRegister] public class A { public A(int n, string s) { } public A(A copy) { } }");
+
+            Assert.That(diagnostics.Ids, Is.Empty);
+            Assert.That(generated, Does.Contain("new global::A(c.Resolve<global::A>())"));
+        }
+
+        [Test]
+        public void AmongEquallyGreedyConstructors_TheFirstSuppliableOne_IsUsed()
+        {
+            var (diagnostics, generated) = Run(@"
+using Strada.Core.DI.Attributes;
+public interface IDep { }
+[AutoRegister] public class Service { public Service(int count) { } public Service(IDep dep) { } }");
+
+            Assert.That(diagnostics.Ids, Is.Empty);
+            Assert.That(generated, Does.Contain("new global::Service(c.Resolve<global::IDep>())"));
+        }
+
+        // --- M08-05: a factory is registered under the implementation type only -------------
+
+        [Test]
+        public void AConcreteAsType_GetsNoFactoryOfItsOwn()
+        {
+            var (diagnostics, generated) = Run(@"
+using Strada.Core.DI.Attributes;
+public class Shape { }
+[AutoRegister(As = typeof(Shape))] public class Fancy : Shape { }");
+
+            Assert.That(diagnostics.Ids, Is.Empty);
+            Assert.That(generated, Does.Contain("DirectFactory<global::Fancy>.Register("));
+            Assert.That(generated, Does.Not.Contain("DirectFactory<global::Shape>"),
+                "a factory under Shape made every Register<Shape>() build a Fancy");
+        }
+
         // --- B4: the output compiles in an assembly with no engine references -----------------
 
         // What the generated file references from Strada.Core, stubbed: the real types cannot be
@@ -163,6 +219,15 @@ namespace Strada.Core.DI
     {
         public static void Register(System.Func<IContainer, T> factory) { }
         public static void Clear() { }
+    }
+    public sealed class ContainerBuilder : IContainerBuilder
+    {
+        public ContainerBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton) where T : class => this;
+        public ContainerBuilder Register<TInterface, TImplementation>(Lifetime lifetime = Lifetime.Singleton)
+            where TInterface : class where TImplementation : class, TInterface => this;
+        public ContainerBuilder RegisterAlias<TAlias, TTarget>() where TAlias : class where TTarget : class, TAlias => this;
+        IContainerBuilder IContainerBuilder.Register<T>(Lifetime lifetime) => this;
+        IContainerBuilder IContainerBuilder.Register<TInterface, TImplementation>(Lifetime lifetime) => this;
     }
 }
 namespace Strada.Core.DI.Attributes
@@ -210,6 +275,22 @@ namespace UnityEngine
                 .ToList();
             var generated = string.Join("\n---\n", output.SyntaxTrees.Skip(trees.Count).Select(t => t.ToString()));
             return (errors, generated);
+        }
+
+        // Review round 1, item 4: RegisterAll registered a RegisterSelf type twice, so the
+        // interface and the concrete type resolved two different singletons.
+        [Test]
+        public void RegisterSelf_IsEmittedAsOneRegistrationAndAnAlias_ForAContainerBuilder()
+        {
+            var (errors, generated) = Compile(withEngine: false, @"
+public interface IBoard { }
+[Strada.Core.DI.Attributes.AutoRegister(As = typeof(IBoard), RegisterSelf = true)] public class Board : IBoard { }
+[Strada.Core.DI.Attributes.AutoRegister(As = typeof(IBoard), RegisterSelf = true)] public class OtherBoard : IBoard { }");
+
+            Assert.That(errors, Is.Empty, "two RegisterSelf types in one RegisterAll compile");
+            Assert.That(generated, Does.Contain("builder as ContainerBuilder;"));
+            Assert.That(generated, Does.Contain(".Register<global::Board>("));
+            Assert.That(generated, Does.Contain(".RegisterAlias<global::IBoard, global::Board>();"));
         }
 
         [Test]

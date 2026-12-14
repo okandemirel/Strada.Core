@@ -344,6 +344,17 @@ namespace Strada.Core.DI.AutoBinding
                     return;
                 }
 
+                if (entry.RegisterSelf && builder is ContainerBuilder containerBuilder)
+                {
+                    // One registration under the concrete type, and the declared service as
+                    // another name for it: two registrations gave each key its own singleton,
+                    // so state diverged and both were disposed (M01-08).
+                    RegisterOneGeneric.MakeGenericMethod(entry.ImplementationType)
+                        .Invoke(builder, args);
+                    containerBuilder.RegisterAlias(entry.ServiceType, entry.ImplementationType);
+                    return;
+                }
+
                 RegisterTwoGeneric.MakeGenericMethod(entry.ServiceType, entry.ImplementationType)
                     .Invoke(builder, args);
 

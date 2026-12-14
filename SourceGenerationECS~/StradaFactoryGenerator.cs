@@ -301,10 +301,16 @@ namespace Strada.SourceGeneration
             if (publicConstructors.Count == 0)
                 return ExtractionResult.Failure(NoPublicConstructorRule, location, displayName);
 
-            // Every parameter becomes c.Resolve<T>(), and IContainer.Resolve<T> is constrained to
-            // `where T : class`. A struct, primitive or enum parameter would emit code that does
-            // not compile (CS0452), so take the largest constructor that the container can
-            // actually satisfy rather than blindly taking the largest one.
+            // The container's rule, so the generated factory and the container's own factory
+            // build the type through the same constructor (M08-04): the greediest public
+            // constructor whose every parameter the container can supply, a reference type
+            // passed by value; among equally greedy ones the first declared (OrderByDescending
+            // is stable, and symbol.Constructors is in declaration order, as reflection's
+            // GetConstructors is). Every parameter becomes c.Resolve<T>(), constrained to
+            // `where T : class`, so a struct, primitive or enum parameter would not compile
+            // (CS0452), and `new Foo(c.Resolve<T>())` cannot pass a value by ref/in/out. When
+            // no constructor qualifies, that is reported and no factory is emitted. A copy
+            // constructor chosen this way is a cycle, which the container reports.
             IMethodSymbol? constructor = null;
             IParameterSymbol? unresolvable = null;
             IParameterSymbol? byRef = null;
@@ -318,7 +324,6 @@ namespace Strada.SourceGeneration
                     continue;
                 }
 
-                // `new Foo(c.Resolve<T>())` cannot pass a resolved value by ref/in/out.
                 var byRefParameter = candidate.Parameters.FirstOrDefault(p => p.RefKind != RefKind.None);
                 if (byRefParameter != null)
                 {
@@ -460,6 +465,8 @@ namespace Strada.SourceGeneration
             if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static void RegisterAll(IContainerBuilder builder)");
             sb.AppendLine("        {");
+            if (services.Any(s => s.RegisterSelf && !string.IsNullOrEmpty(s.InterfaceType)))
+                sb.AppendLine($"            var {AliasBuilder} = builder as ContainerBuilder;");
 
             foreach (var service in services)
             {
@@ -470,14 +477,25 @@ namespace Strada.SourceGeneration
                     _ => "Lifetime.Transient"
                 };
 
-                if (!string.IsNullOrEmpty(service.InterfaceType))
+                if (!string.IsNullOrEmpty(service.InterfaceType) && service.RegisterSelf)
+                {
+                    // One registration under the type and the `As` key as another name for it.
+                    // Registering the type under both keys made two singletons (M01-08). Any
+                    // other IContainerBuilder has no alias, and keeps the two registrations.
+                    sb.AppendLine($"            if ({AliasBuilder} != null)");
+                    sb.AppendLine("            {");
+                    sb.AppendLine($"                {AliasBuilder}.Register<{service.TypeName}>({lifetime});");
+                    sb.AppendLine($"                {AliasBuilder}.RegisterAlias<{service.InterfaceType}, {service.TypeName}>();");
+                    sb.AppendLine("            }");
+                    sb.AppendLine("            else");
+                    sb.AppendLine("            {");
+                    sb.AppendLine($"                builder.Register<{service.InterfaceType}, {service.TypeName}>({lifetime});");
+                    sb.AppendLine($"                builder.Register<{service.TypeName}>({lifetime});");
+                    sb.AppendLine("            }");
+                }
+                else if (!string.IsNullOrEmpty(service.InterfaceType))
                 {
                     sb.AppendLine($"            builder.Register<{service.InterfaceType}, {service.TypeName}>({lifetime});");
-
-                    if (service.RegisterSelf)
-                    {
-                        sb.AppendLine($"            builder.Register<{service.TypeName}>({lifetime});");
-                    }
                 }
                 else
                 {
@@ -489,6 +507,9 @@ namespace Strada.SourceGeneration
             sb.AppendLine("    }");
             sb.AppendLine();
         }
+
+        // RegisterAll's builder as a ContainerBuilder, for the RegisterSelf branch; null for any other.
+        private const string AliasBuilder = "containerBuilder";
 
         private static void GenerateInitializer(StringBuilder sb, List<ServiceInfo> services, bool runtimeInitialize)
         {
@@ -509,12 +530,11 @@ namespace Strada.SourceGeneration
             foreach (var service in services)
             {
                 var factoryName = GetFactoryName(service);
+                // Under the implementation type only: the container selects a generated factory
+                // by the implementation it was asked to build. One under the `As` type was dead
+                // for an interface, and for a concrete base class it made every Register of that
+                // base construct the derived class instead (M08-05).
                 sb.AppendLine($"            DirectFactory<{service.TypeName}>.Register({factoryName}.Create);");
-
-                if (!string.IsNullOrEmpty(service.InterfaceType))
-                {
-                    sb.AppendLine($"            DirectFactory<{service.InterfaceType}>.Register({factoryName}.Create);");
-                }
             }
 
             sb.AppendLine("        }");
@@ -526,10 +546,6 @@ namespace Strada.SourceGeneration
             foreach (var service in services)
             {
                 sb.AppendLine($"            DirectFactory<{service.TypeName}>.Clear();");
-                if (!string.IsNullOrEmpty(service.InterfaceType))
-                {
-                    sb.AppendLine($"            DirectFactory<{service.InterfaceType}>.Clear();");
-                }
             }
 
             sb.AppendLine("        }");

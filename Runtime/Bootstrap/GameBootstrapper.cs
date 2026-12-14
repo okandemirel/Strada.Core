@@ -181,7 +181,7 @@ namespace Strada.Core.Bootstrap
             if (!_isInitialized) return;
             // Initialization ahead of Update, as World.Update runs its scheduler (M04-03).
             _systemRunner?.InitializationUpdate(Time.deltaTime);
-            _timerService?.Update(Time.deltaTime);
+            _timerService?.Tick(Time.deltaTime);
             _systemRunner?.Update(Time.deltaTime);
         }
 
@@ -285,7 +285,9 @@ namespace Strada.Core.Bootstrap
             _moduleBuilder = new ModuleBuilder(builder);
             var moduleBuilder = _moduleBuilder;
 
-            _timerService = new TimerService();
+            // The bootstrapper ticks it every frame (Update below); an Update call on it from
+            // anywhere else is ignored rather than doubling every timer's speed (M01-04).
+            _timerService = new TimerService { FrameworkOwned = true };
             // ONE PatternManager for the run, owned here and reachable from every module's
             // Initialize(IServiceLocator) so controllers and services registered by modules
             // get their Initialize, Tick and Dispose. Modules used to have nowhere to put
@@ -306,6 +308,11 @@ namespace Strada.Core.Bootstrap
             builder.RegisterBorrowedInstance(_patternManager);
             builder.RegisterBorrowedInstance(_world);
             builder.RegisterBorrowedInstance(_world.EntityManager);
+            // A module that registers TimerService again made the container serve a second
+            // one nobody ticks, so its timers never fired (M01-04); that registration is
+            // ignored with a warning. The other keys stay overridable: a module may decorate
+            // IEventBus, for one, and gets what it registers.
+            moduleBuilder.ReserveFrameworkKeys(typeof(TimerService));
             // The same locator modules receive and GameBootstrapper.Services returns.
             builder.RegisterFactory<IServiceLocator>(c => new ServiceLocator(c), Lifetime.Singleton);
 

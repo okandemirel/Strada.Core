@@ -13,6 +13,10 @@ namespace Strada.Core.DI
         private readonly IContainerScope _innerScope;
         private readonly Func<Type, CancellationToken, ValueTask<object>>[] _asyncFactories;
         private readonly object[] _asyncInstances;
+        // The async-factory slots in the order their instances were published, so teardown can
+        // release them last-acquired first (M10-15). Sized once; a slot is published at most once.
+        private readonly int[] _acquisitionOrder;
+        private int _acquiredCount;
         private readonly int[] _typeIdToAsyncIndex;
         private readonly int _maxAsyncTypeId;
 
@@ -41,6 +45,7 @@ namespace Strada.Core.DI
             _innerScope = innerScope;
             _asyncFactories = asyncFactories ?? Array.Empty<Func<Type, CancellationToken, ValueTask<object>>>();
             _asyncInstances = new object[_asyncFactories.Length];
+            _acquisitionOrder = new int[_asyncFactories.Length];
             _typeIdToAsyncIndex = typeIdToAsyncIndex ?? Array.Empty<int>();
             _maxAsyncTypeId = maxAsyncTypeId;
 
@@ -163,7 +168,13 @@ namespace Strada.Core.DI
                     lock (_publishLock)
                     {
                         dead = IsDisposed;
-                        if (!dead) Volatile.Write(ref _asyncInstances[asyncIndex], created);
+                        if (!dead)
+                        {
+                            Volatile.Write(ref _asyncInstances[asyncIndex], created);
+                            // A null result is not cached, and the factory runs again on the
+                            // next resolve: only an instance takes a place in the order.
+                            if (created != null) _acquisitionOrder[_acquiredCount++] = asyncIndex;
+                        }
                     }
                     if (dead)
                     {
@@ -279,9 +290,7 @@ namespace Strada.Core.DI
                     instances = Array.Empty<object>();
                     return false;
                 }
-                instances = new object[_asyncInstances.Length];
-                for (int i = 0; i < _asyncInstances.Length; i++)
-                    instances[i] = Interlocked.Exchange(ref _asyncInstances[i], null);
+                instances = TakeInstancesLastAcquiredFirst();
                 return true;
             }
         }
@@ -289,14 +298,25 @@ namespace Strada.Core.DI
         private void DisposeAsyncFactoryInstances()
         {
             object[] instances;
-            lock (_publishLock)
-            {
-                instances = new object[_asyncInstances.Length];
-                for (int i = 0; i < _asyncInstances.Length; i++)
-                    instances[i] = Interlocked.Exchange(ref _asyncInstances[i], null);
-            }
+            lock (_publishLock) instances = TakeInstancesLastAcquiredFirst();
             for (int i = 0; i < instances.Length; i++)
                 Release(instances[i]);
+        }
+
+        /// <summary>
+        /// Empties the cache and returns what it held in the reverse of the order it was
+        /// acquired: an instance acquired after another may use it while it is released, so it
+        /// goes first. Slot order is registration order, which released a connection
+        /// registered first before the component that flushes through it (M10-15). Called
+        /// under <see cref="_publishLock"/>.
+        /// </summary>
+        private object[] TakeInstancesLastAcquiredFirst()
+        {
+            var instances = new object[_acquiredCount];
+            for (int i = 0; i < instances.Length; i++)
+                instances[i] = Interlocked.Exchange(ref _asyncInstances[_acquisitionOrder[_acquiredCount - 1 - i]], null);
+            _acquiredCount = 0;
+            return instances;
         }
 
         /// <summary>

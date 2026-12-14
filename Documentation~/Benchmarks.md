@@ -498,7 +498,9 @@ below held in all three.
 - **Behind on two rows, both at build time.** Building a 100-registration container costs
   124 µs against Reflex's 79 µs, and building plus resolving each type once costs 2.7 µs
   per type against 1.8 µs. Strada validates the whole graph at build — cycles, captive
-  dependencies, and an unregistered constructor parameter — and prepares a factory per
+  dependencies, and an unregistered constructor parameter — in the Editor and in Development
+  builds; a release build skips it unless `STRADA_VALIDATE` is defined
+  (`ContainerBuilder.ValidateOnBuild`, [Decisions](Decisions.md)). It prepares a factory per
   registration; Reflex defers more of that to the first resolve. The difference is about
   45 µs, once, per container. The in-package build benchmark fell from 6.40 ms to 0.22 ms over this work
   (tiered factory compilation, one constructor plan shared by all three build passes,

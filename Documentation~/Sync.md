@@ -211,6 +211,9 @@ Observable value that notifies subscribers on change.
 ### Basic Usage
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Sync;
+
 // Create with initial value
 var score = new ReactiveProperty<int>(0);
 var playerName = new ReactiveProperty<string>("Player1");

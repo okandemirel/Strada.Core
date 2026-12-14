@@ -8,6 +8,22 @@ namespace Strada.Core.DI
     {
         private readonly Dictionary<Type, Registration> _registrations = new();
 
+#if UNITY_EDITOR || DEVELOPMENT_BUILD || STRADA_VALIDATE
+        private const bool ValidateOnBuildDefault = true;
+#else
+        private const bool ValidateOnBuildDefault = false;
+#endif
+
+        /// <summary>
+        /// Whether <see cref="Build"/> validates the whole graph: every constructor parameter is
+        /// registered, there is no constructor cycle, and no singleton depends on a scoped
+        /// service. True in the Editor and in Development builds; false in a release build
+        /// unless the scripting define <c>STRADA_VALIDATE</c> is set. With it off a broken graph
+        /// still fails, at the first resolve that reaches the broken part, except that a
+        /// constructor cycle then overflows the stack. See Documentation~/Decisions.md.
+        /// </summary>
+        public bool ValidateOnBuild { get; set; } = ValidateOnBuildDefault;
+
         /// <summary>
         /// Registers a service with an interface and implementation type.
         /// </summary>
@@ -86,6 +102,35 @@ namespace Strada.Core.DI
         }
 
         /// <summary>
+        /// Registers <paramref name="aliasKey"/> as another name for the registration under
+        /// <paramref name="targetKey"/>: both keys resolve the same instance, which is built
+        /// and disposed once. Used for RegisterSelf, with the concrete type as the target, so a
+        /// later registration of that key still yields an object of the alias's type.
+        /// </summary>
+        /// <summary>
+        /// Registers <typeparamref name="TAlias"/> as another name for the registration under
+        /// <typeparamref name="TTarget"/>: both keys resolve the same instance, which is built
+        /// and disposed once. Register <typeparamref name="TTarget"/> itself as well. This is
+        /// how an [AutoRegister(As = ..., RegisterSelf = true)] type is registered: registering
+        /// the type under both keys made two singletons of it.
+        /// </summary>
+        public ContainerBuilder RegisterAlias<TAlias, TTarget>()
+            where TAlias : class
+            where TTarget : class, TAlias
+            => RegisterAlias(typeof(TAlias), typeof(TTarget));
+
+        internal ContainerBuilder RegisterAlias(Type aliasKey, Type targetKey)
+        {
+            if (aliasKey == null) throw new ArgumentNullException(nameof(aliasKey));
+            if (targetKey == null) throw new ArgumentNullException(nameof(targetKey));
+            if (!aliasKey.IsAssignableFrom(targetKey))
+                throw new ArgumentException($"'{targetKey.Name}' is not a '{aliasKey.Name}'");
+            if (aliasKey == targetKey) return this;
+            _registrations[aliasKey] = Registration.FromAlias(aliasKey, targetKey);
+            return this;
+        }
+
+        /// <summary>
         /// Registers a service using a factory delegate.
         /// </summary>
         /// <typeparam name="T">The service type.</typeparam>
@@ -159,10 +204,11 @@ namespace Strada.Core.DI
         }
 
         /// <summary>
-        /// Builds the container and validates dependencies.
+        /// Builds the container, validating the graph first when <see cref="ValidateOnBuild"/> is set.
         /// </summary>
         /// <returns>The built IContainer.</returns>
-        /// <exception cref="InvalidOperationException">Thrown if circular dependencies are detected.</exception>
+        /// <exception cref="InvalidOperationException">Thrown, when validating, for an unregistered
+        /// constructor parameter, a circular dependency or a captive dependency.</exception>
         public IContainer Build()
         {
             // Serialised against another Build() on this builder. The cycle walk marks the
@@ -172,8 +218,11 @@ namespace Strada.Core.DI
             // the whole fix.
             lock (_buildLock)
             {
-                DetectCircularDependencies();
-                DetectCaptiveDependencies();
+                if (ValidateOnBuild)
+                {
+                    DetectCircularDependencies();
+                    DetectCaptiveDependencies();
+                }
                 return new Container(_registrations, autoRegisterSelf: true);
             }
         }
@@ -202,14 +251,15 @@ namespace Strada.Core.DI
 
                 if (registration.Lifetime != Lifetime.Singleton ||
                     registration.Factory != null ||
-                    registration.Instance != null)
+                    registration.Instance != null ||
+                    registration.AliasOf != null)
                     continue;
 
                 var plan = registration.Plan ??= Container.ConstructorPlan.For(registration.ImplementationType);
                 foreach (var param in plan.Parameters)
                 {
                     if (_registrations.TryGetValue(param.ParameterType, out var depReg) &&
-                        depReg.Lifetime == Lifetime.Scoped)
+                        Container.ResolveAlias(_registrations, depReg).Lifetime == Lifetime.Scoped)
                     {
                         throw new InvalidOperationException(
                             $"Captive dependency: Singleton '{kvp.Key.Name}' cannot depend on Scoped " +
@@ -269,7 +319,7 @@ namespace Strada.Core.DI
                 foreach (var kvp in _registrations)
                 {
                     var registration = kvp.Value;
-                    if (registration.Factory != null || registration.Instance != null)
+                    if (registration.Factory != null || registration.Instance != null || registration.AliasOf != null)
                         continue;
                     if (registration.VisitState == 0)
                         DetectCycle(kvp.Key, registration);
@@ -298,12 +348,19 @@ namespace Strada.Core.DI
             {
                 var paramType = param.ParameterType;
 
-                if (_registrations.TryGetValue(paramType, out var depReg) &&
-                    depReg.Factory == null &&
-                    depReg.Instance == null)
+                // The one build-time "not registered" check, for every type registration
+                // whichever factory will build it: a generated factory used to skip it, so its
+                // type built cleanly and failed at the first resolve (M01-07). IContainer is
+                // the container's own self registration, added when it is constructed.
+                if (!_registrations.TryGetValue(paramType, out var depReg))
                 {
-                    DetectCycle(paramType, depReg);
+                    if (paramType == typeof(IContainer)) continue;
+                    throw Container.MissingDependency(paramType, registration.ImplementationType);
                 }
+
+                depReg = Container.ResolveAlias(_registrations, depReg);
+                if (depReg.Factory == null && depReg.Instance == null)
+                    DetectCycle(depReg.ServiceType, depReg);
             }
 
             registration.VisitState = 2;

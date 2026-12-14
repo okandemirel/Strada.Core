@@ -16,6 +16,7 @@ Strada provides a type-safe finite state machine with conditional transitions.
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.StateMachine;
 
 // 1. Define states
@@ -28,6 +29,9 @@ public class IdleState : StateBase
 
 public class WalkState : StateBase { /* ... */ }
 public class AttackState : StateBase { /* ... */ }
+
+public class PlayerInput { public bool IsMoving, IsAttacking; }
+var input = new PlayerInput();
 
 // 2. Create state machine
 var fsm = new StateMachine<IState>();
@@ -181,21 +185,24 @@ fsm.AddTransition<WalkState, IdleState>(() => input.magnitude < 0.1f);
 From any state (highest priority):
 
 ```csharp
-// Can attack from any state
-fsm.AddAnyTransition<AttackState>(() => input.AttackPressed);
-
-// Die from any state
+// Die from any state (added first, so it is checked first)
 fsm.AddAnyTransition<DeadState>(() => health <= 0);
 
 // Pause from any state
 fsm.AddAnyTransition<PausedState>(() => isPaused);
+
+// Can attack from any state
+fsm.AddAnyTransition<AttackState>(() => input.AttackPressed);
 ```
 
 ### Transition Priority
 
-1. Any-state transitions checked first
-2. Then state-specific transitions
-3. First matching transition wins
+1. Any-state transitions are checked first, in the order they were added.
+2. Then the current state's own transitions.
+3. The first transition whose condition is true wins. An any-state transition whose target is
+   already the current state also wins: the machine stays where it is, and nothing after it
+   is checked that frame. So `DeadState` holds for as long as `health <= 0`, even while
+   another any-state condition is true.
 
 ```csharp
 // Death always wins (checked first as any-transition)
@@ -223,6 +230,14 @@ if (fsm.CurrentStateType == typeof(IdleState))
 // Get current state instance
 IState current = fsm.CurrentState;
 ```
+
+### Changing State from a Callback
+
+`SetState` and `Stop` may be called from `OnEnter`, `OnExit` or an `OnStateChanged` listener.
+The request runs once the transition in progress has finished, so listeners see every change
+in the order it happened, and `next` is never null. If a callback makes several requests, the
+last one wins. If two states keep sending the machine to each other from `OnEnter`, the
+machine logs an error after 64 changes in a row and stops the chain.
 
 ### State Change Events
 

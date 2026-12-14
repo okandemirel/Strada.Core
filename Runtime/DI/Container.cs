@@ -31,7 +31,9 @@ namespace Strada.Core.DI
     /// </example>
     public sealed class Container : IContainer, IIndexResolver
     {
-        private readonly Stack<IDisposable> _disposalStack = new Stack<IDisposable>();
+        // Everything this container disposes: IDisposable instances, and instances with a
+        // [DeConstruct] method, which need not be IDisposable (see DisposeOwned).
+        private readonly Stack<object> _disposalStack = new Stack<object>();
         private readonly object _lock = new object();
         private readonly Func<IIndexResolver, object>[] _factories;
         private readonly Func<IIndexResolver, object>[] _scopedFactories;
@@ -270,11 +272,11 @@ namespace Strada.Core.DI
             lock (_lock)
             {
                 var owned = _disposalStack.ToArray(); // top first
-                int at = Array.FindIndex(owned, o => ReferenceEquals(o, instance));
-                if (at < 0) return false;
+                if (Array.FindIndex(owned, o => ReferenceEquals(o, instance)) < 0) return false;
+                // Every entry: one object can be owned under two keys (see Dispose).
                 _disposalStack.Clear();
                 for (int i = owned.Length - 1; i >= 0; i--)
-                    if (i != at) _disposalStack.Push(owned[i]);
+                    if (!ReferenceEquals(owned[i], instance)) _disposalStack.Push(owned[i]);
                 return true;
             }
         }
@@ -283,7 +285,7 @@ namespace Strada.Core.DI
         {
             if (_disposed) return;
 
-            IDisposable[] pending;
+            object[] pending;
             lock (_lock)
             {
                 if (_disposed) return;
@@ -293,9 +295,21 @@ namespace Strada.Core.DI
                 // outside _lock. User Dispose() implementations are arbitrary code; running them
                 // under the container-wide lock lets any service that resolves — or that waits on
                 // a thread which resolves — deadlock the whole container.
-                pending = new IDisposable[_disposalStack.Count];
+                pending = new object[_disposalStack.Count];
                 for (int i = 0; i < pending.Length; i++)
                     pending[i] = _disposalStack.Pop();
+            }
+
+            // One object can be on the stack more than once: an instance registered under two
+            // keys, or a singleton factory that returns another singleton. It is released once,
+            // at its deepest position, where it was first owned: everything built on it was
+            // owned later, so it is still released after all of that. Decided here, at
+            // teardown, so resolving pays nothing for it.
+            if (pending.Length > 1)
+            {
+                var seen = new HashSet<object>(Pooling.ReferenceEqualityComparer<object>.Instance);
+                for (int i = pending.Length - 1; i >= 0; i--)
+                    if (!seen.Add(pending[i])) pending[i] = null;
             }
 
             // Scoped instances go first: they may hold references to the singletons below.
@@ -305,7 +319,7 @@ namespace Strada.Core.DI
             {
                 try
                 {
-                    pending[i].Dispose();
+                    if (pending[i] != null) DisposeOwned(pending[i]);
                 }
                 // FRAMEWORK DESIGN: broad catch is required here. Container disposal
                 // must continue draining the stack even if one service's Dispose throws —
@@ -328,6 +342,21 @@ namespace Strada.Core.DI
             for (int i = 0; i < _singletons.Length; i++)
                 _singletons[i] = null;
         }
+
+        // Runs an owned instance's [DeConstruct] methods, then its Dispose (M01-06). Whoever
+        // takes an instance over with ReleaseOwnership does the same.
+        private static void DisposeOwned(object instance)
+        {
+            LifecycleProcessor.InvokeDeConstruct(instance);
+            (instance as IDisposable)?.Dispose();
+        }
+
+        // Whether this container must keep an instance it owns, to dispose it or to run its
+        // [DeConstruct] methods. Asked once per owned instance, when it is published; a type
+        // registration's plan already knows, so only a factory's or an instance's type is looked up.
+        private static bool NeedsDisposal(object instance, ConstructorPlan plan) =>
+            instance is IDisposable ||
+            (plan != null ? plan.HasDeConstruct : instance != null && LifecycleProcessor.HasDeConstruct(instance.GetType()));
 
         /// <summary>
         /// Clears the source-generated <see cref="DirectFactory{T}"/> delegate for every type this
@@ -408,6 +437,15 @@ namespace Strada.Core.DI
                 if (typeId > maxId) maxId = typeId;
             }
             _registeredCount = index;
+
+            // RegisterSelf's second key is another name for the first registration: its type id
+            // leads to that registration's index, so both keys share one factory and one
+            // singleton slot, in this container and in every scope of it (M01-08).
+            for (int i = 0; i < index; i++)
+            {
+                if (byIndex[i].AliasOf == null) continue;
+                map[byIndex[i].TypeId] = map[ResolveAlias(registrations, byIndex[i]).TypeId];
+            }
             return map;
         }
 
@@ -438,12 +476,26 @@ namespace Strada.Core.DI
                 // live instance; it is pushed onto the disposal stack once, here, unless the
                 // caller registered it as one it keeps ownership of.
                 bool containerOwnsInstance = reg.Instance == null;
+                // The constructor plan of a type registration, which also answers the lifecycle
+                // questions for it; null for factory and instance registrations.
+                ConstructorPlan typePlan = null;
+
+                if (reg.AliasOf != null)
+                {
+                    // Unreachable by type id: BuildTypeIdMap pointed the alias's key at its
+                    // target's index. This slot only has to be harmless.
+                    var targetIndex = typeIdMap[ResolveAlias(registrations, reg).TypeId];
+                    _lifetimes[index] = Lifetime.Transient;
+                    _factories[index] = resolver => resolver.ResolveByIndex(targetIndex);
+                    continue;
+                }
 
                 if (reg.Instance != null)
                 {
-                    if (reg.DisposeWithContainer && reg.Instance is IDisposable d)
+                    // The container's own self registration is skipped: it never disposes itself.
+                    if (reg.DisposeWithContainer && !ReferenceEquals(reg.Instance, this) && NeedsDisposal(reg.Instance, null))
                     {
-                        lock (_lock) _disposalStack.Push(d);
+                        lock (_lock) _disposalStack.Push(reg.Instance);
                     }
                     rawFactory = _ => reg.Instance;
                 }
@@ -486,8 +538,8 @@ namespace Strada.Core.DI
                 {
                     // The generated factory is looked up by the IMPLEMENTATION the user
                     // registered, not by the service key. The generated initializer registers
-                    // DirectFactory<Concrete> for every [AutoRegister] class and additionally
-                    // DirectFactory<Interface> for its declared interface; keying on the
+                    // DirectFactory<Concrete> for every [AutoRegister] class (it used to register
+                    // DirectFactory<Interface> for its declared `As` type too); keying on the
                     // interface meant Register<IService, ServiceB>() still produced ServiceA
                     // whenever ServiceA's generated factory had claimed IService first, so an
                     // explicit override, an alternative implementation or a test double was
@@ -497,56 +549,59 @@ namespace Strada.Core.DI
                     var directFactory = TryGetDirectFactory(implementationType);
                     rawFactory = directFactory ?? new TieredFactory(reg, registrations, typeIdMap, byIndex).Invoke;
 
-                    if (reg.InjectMembers)
+                    // One plan per type per process; it also says whether the type has
+                    // [PostConstruct] methods, so a type without any pays nothing here.
+                    var plan = typePlan = reg.Plan ??= ConstructorPlan.For(implementationType);
+                    // Decided here, once: a registration that asks for member injection but whose
+                    // type has no [Inject] member resolves exactly as a plain one.
+                    bool injectMembers = reg.InjectMembers && InjectionProcessor.HasInjectableMembers(implementationType);
+                    bool postConstruct = plan.HasPostConstruct;
+                    var construct = rawFactory;
+                    var constructedType = implementationType;
+                    // One key per registration, not the Type: two containers that both register
+                    // the same type must be able to resolve each other's instance from inside a
+                    // construction without being mistaken for a cycle. The user-factory guard
+                    // keys on the delegate for the same reason.
+                    var guardKey = new object();
+
+                    if (injectMembers || postConstruct)
                     {
                         // Neither the generated factory nor the compiled constructor call
-                        // touches [Inject] members. The pattern base classes (Controller,
-                        // Service) receive their container, World and EventBus through an
-                        // [Inject] method, so without this step a controller registered
-                        // through a module resolved with every framework property null.
-                        var construct = rawFactory;
-                        var injectedType = implementationType;
-                        // One key per registration, not the Type: two containers that both
-                        // register the same type must be able to resolve each other's
-                        // instance from inside an injection without being mistaken for a
-                        // cycle. The user-factory guard keys on the delegate for the same
-                        // reason.
-                        var injectionKey = new object();
+                        // touches [Inject] members or [PostConstruct] methods. The pattern base
+                        // classes (Controller, Service) receive their container, World and
+                        // EventBus through an [Inject] method, so without this step a controller
+                        // registered through a module resolved with every framework property
+                        // null; and [PostConstruct] was never called at all (M01-06). It runs
+                        // after member injection, so it sees every dependency.
+                        //
+                        // The cycle guard stays for good here: an [Inject] member of the type's
+                        // own service (or a ring of them) re-enters this factory before the
+                        // singleton is published, and build-time detection does not see members.
                         rawFactory = resolver =>
                         {
-                            // Build-time cycle detection only sees constructor parameters. An
-                            // [Inject] member of the type's own service (or a ring of them)
-                            // would re-enter this factory before the singleton is published
-                            // and recurse until the stack ran out; the same thread-static
-                            // list the user-factory guard uses catches it here.
-                            var active = t_activeFactories;
-                            if (active == null)
-                            {
-                                active = new List<object>(4);
-                                t_activeFactories = active;
-                            }
-                            for (int i = 0; i < active.Count; i++)
-                            {
-                                if (ReferenceEquals(active[i], injectionKey))
-                                    ThrowInjectionCycle(injectedType);
-                            }
-
-                            active.Add(injectionKey);
+                            var active = EnterConstruction(guardKey, constructedType);
                             object instance = null;
+                            bool opening = false;
                             try
                             {
                                 instance = construct(resolver);
-                                InjectionProcessor.Inject(instance, resolver as IContainer ?? this);
+                                if (injectMembers) InjectionProcessor.Inject(instance, resolver as IContainer ?? this);
+                                opening = postConstruct;
+                                if (postConstruct) LifecycleProcessor.InvokePostConstruct(instance);
                                 return instance;
                             }
                             catch
                             {
-                                // The constructor ran but the object never reached the
-                                // caller or the disposal stack: release what it acquired.
-                                if (instance is IDisposable half)
+                                // The constructor ran but the object never reached the caller or
+                                // the disposal stack: release what it acquired. Once a
+                                // [PostConstruct] has started, a base one may have opened
+                                // something, so its [DeConstruct] methods run too.
+                                try
                                 {
-                                    try { half.Dispose(); } catch { /* the original failure is the one to report */ }
+                                    if (opening) DisposeOwned(instance);
+                                    else (instance as IDisposable)?.Dispose();
                                 }
+                                catch { /* the original failure is the one to report */ }
                                 throw;
                             }
                             finally
@@ -554,6 +609,29 @@ namespace Strada.Core.DI
                                 active.RemoveAt(active.Count - 1);
                             }
                         };
+                    }
+                    else
+                    {
+                        // A constructor cycle is caught at Build() only when the builder
+                        // validates (ValidateOnBuild); without it the first resolve recursed
+                        // until the stack overflowed, which nothing can catch. The first
+                        // construction is guarded instead. A constructor graph that completed
+                        // once cannot cycle, so after the first success the guard swaps itself
+                        // out of every slot that holds it and later resolves pay nothing; a
+                        // failure leaves it in place.
+                        Func<IIndexResolver, object> guarded = null;
+                        guarded = resolver =>
+                        {
+                            var active = EnterConstruction(guardKey, constructedType);
+                            object instance;
+                            try { instance = construct(resolver); }
+                            finally { active.RemoveAt(active.Count - 1); }
+                            if (ReferenceEquals(rawFactory, guarded)) rawFactory = construct;
+                            if (ReferenceEquals(_factories[index], guarded)) _factories[index] = construct;
+                            if (ReferenceEquals(_scopedFactories[index], guarded)) _scopedFactories[index] = construct;
+                            return instance;
+                        };
+                        rawFactory = guarded;
                     }
                 }
 
@@ -597,24 +675,27 @@ namespace Strada.Core.DI
                                 published = instance;
                                 // Skipped for RegisterInstance: that object is already on the
                                 // stack from build time, and pushing it again disposed it twice.
-                                if (containerOwnsInstance && instance is IDisposable owned)
-                                    _disposalStack.Push(owned);
+                                if (containerOwnsInstance && NeedsDisposal(instance, typePlan))
+                                    _disposalStack.Push(instance);
                             }
                         }
 
+                        // A candidate that is never published is released the way an owned one
+                        // is at teardown: its [DeConstruct] methods, then Dispose. Only Dispose
+                        // ran, so a [PostConstruct] that opened something was never matched.
                         if (dead)
                         {
-                            if (containerOwnsInstance && instance is IDisposable late)
+                            if (containerOwnsInstance && instance != null)
                             {
-                                try { late.Dispose(); } catch (Exception e) { UnityEngine.Debug.LogException(e); }
+                                try { DisposeOwned(instance); } catch (Exception e) { UnityEngine.Debug.LogException(e); }
                             }
                             ThrowDisposed();
                         }
                         // The loser releases only an object of its own making. For a
                         // RegisterInstance'd service both racers hold the SAME object, and
                         // disposing the "duplicate" disposed the published instance.
-                        if (containerOwnsInstance && duplicate is IDisposable d && !ReferenceEquals(duplicate, published))
-                            d.Dispose();
+                        if (containerOwnsInstance && duplicate != null && !ReferenceEquals(duplicate, published))
+                            DisposeOwned(duplicate);
 
                         return published;
                     };
@@ -681,11 +762,31 @@ namespace Strada.Core.DI
             }
         }
 
+        // Marks a registration as under construction on this thread, through the same
+        // thread-static list the user-factory guard uses; throws if it already is. The caller
+        // removes the last entry when the construction ends.
+        private static List<object> EnterConstruction(object key, Type constructedType)
+        {
+            var active = t_activeFactories;
+            if (active == null)
+            {
+                active = new List<object>(4);
+                t_activeFactories = active;
+            }
+            for (int i = 0; i < active.Count; i++)
+            {
+                if (ReferenceEquals(active[i], key))
+                    ThrowConstructionCycle(constructedType);
+            }
+            active.Add(key);
+            return active;
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static void ThrowInjectionCycle(Type implementationType) =>
+        private static void ThrowConstructionCycle(Type implementationType) =>
             throw new InvalidOperationException(
-                $"Circular dependency detected: '{implementationType.Name}' is resolved again through one of its own " +
-                "[Inject] members while it is still being constructed. Member injection cannot depend on the type itself.");
+                $"Circular dependency detected: '{implementationType.Name}' is resolved again while it is still being " +
+                "constructed, through a constructor parameter or an [Inject] member.");
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void ThrowFactoryCycle(Type serviceType) =>
@@ -722,6 +823,10 @@ namespace Strada.Core.DI
             private readonly Dictionary<int, int> _typeIdMap;
             private Func<IIndexResolver, object> _compiled;
             private int _calls;
+            // A constructor parameter with no registration. ContainerBuilder's validation
+            // rejects it at Build(); with validation off (ValidateOnBuild) the same error is
+            // thrown here, at the first resolve.
+            private readonly Type _missing;
 
             public TieredFactory(Registration reg, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap, Registration[] byIndex)
             {
@@ -744,7 +849,10 @@ namespace Strada.Core.DI
                     // carries id int.MaxValue, which is never a key here, so it still lands
                     // on the same "not registered" message.
                     if (!typeIdMap.TryGetValue(plan.ParameterTypeIds[i], out int depIndex))
-                        throw new InvalidOperationException($"Dependency '{parameters[i].ParameterType.Name}' not registered for '{implType.Name}'");
+                    {
+                        _missing = parameters[i].ParameterType;
+                        return;
+                    }
                     var depReg = byIndex[depIndex];
                     if (depReg.Instance != null)
                     {
@@ -759,6 +867,7 @@ namespace Strada.Core.DI
             {
                 var compiled = Volatile.Read(ref _compiled);
                 if (compiled != null) return compiled(resolver);
+                if (_missing != null) throw MissingDependency(_missing, _implType);
                 if (Interlocked.Increment(ref _calls) >= CompileAfter)
                 {
                     compiled = CompileFactory(_implType, _regs, _typeIdMap);
@@ -771,6 +880,22 @@ namespace Strada.Core.DI
                     args[i] = _paramIndex[i] < 0 ? _constants[i] : resolver.ResolveByIndex(_paramIndex[i]);
                 return _ctor.Invoke(args);
             }
+        }
+
+        /// <summary>The one "not registered" error, for the build-time validation and the first-resolve check alike.</summary>
+        internal static InvalidOperationException MissingDependency(Type dependency, Type implementation) =>
+            new InvalidOperationException($"Dependency '{dependency.Name}' not registered for '{implementation.Name}'");
+
+        /// <summary>The registration an alias (RegisterSelf's second key) stands for.</summary>
+        internal static Registration ResolveAlias(Dictionary<Type, Registration> registrations, Registration registration)
+        {
+            for (int hops = 0; registration.AliasOf != null; hops++)
+            {
+                if (hops > registrations.Count || !registrations.TryGetValue(registration.AliasOf, out var target))
+                    throw new InvalidOperationException($"'{registration.ServiceType.Name}' is registered as another name for '{registration.AliasOf.Name}', which is not registered");
+                registration = target;
+            }
+            return registration;
         }
 
         private static Func<IIndexResolver, object> CompileFactory(Type implType, Dictionary<Type, Registration> regs, Dictionary<int, int> typeIdMap)
@@ -788,7 +913,7 @@ namespace Strada.Core.DI
             {
                 var pType = parameters[i].ParameterType;
                 if (!regs.TryGetValue(pType, out var depReg))
-                    throw new InvalidOperationException($"Dependency '{pType.Name}' not registered for '{implType.Name}'");
+                    throw MissingDependency(pType, implType);
                 args[i] = BuildDependencyExpr(pType, depReg, typeIdMap, resolverParam);
             }
             return Expression.Lambda<Func<IIndexResolver, object>>(Expression.New(ctor, args), resolverParam).Compile();
@@ -807,10 +932,16 @@ namespace Strada.Core.DI
             /// <summary>TypeRegistry id of each parameter type (int.MaxValue for a value type), so a build does not look them up again.</summary>
             public readonly int[] ParameterTypeIds;
             public readonly bool TrackTransientDisposal;
+            /// <summary>Whether the type (or a base class) has a [PostConstruct] method to run after construction.</summary>
+            public readonly bool HasPostConstruct;
+            /// <summary>Whether the type (or a base class) has a [DeConstruct] method to run before it is disposed.</summary>
+            public readonly bool HasDeConstruct;
 
-            private ConstructorPlan(ConstructorInfo constructor, ParameterInfo[] parameters, bool track)
+            private ConstructorPlan(Type type, ConstructorInfo constructor, ParameterInfo[] parameters, bool track)
             {
                 Constructor = constructor; Parameters = parameters; TrackTransientDisposal = track;
+                HasPostConstruct = LifecycleProcessor.HasPostConstruct(type);
+                HasDeConstruct = LifecycleProcessor.HasDeConstruct(type);
                 ParameterTypeIds = new int[parameters.Length];
                 for (int i = 0; i < parameters.Length; i++)
                     ParameterTypeIds[i] = TypeRegistry.GetId(parameters[i].ParameterType);
@@ -823,7 +954,7 @@ namespace Strada.Core.DI
             {
                 if (Cache.TryGetValue(type, out var plan)) return plan;
                 var ctor = FindBestConstructor(type);
-                plan = new ConstructorPlan(ctor, ctor.GetParameters(),
+                plan = new ConstructorPlan(type, ctor, ctor.GetParameters(),
                     type.IsDefined(typeof(Strada.Core.DI.Attributes.TrackTransientDisposalAttribute), inherit: true));
                 Cache.TryAdd(type, plan);
                 return plan;
@@ -843,6 +974,15 @@ namespace Strada.Core.DI
             return tracks;
         }
 
+        /// <summary>
+        /// The greediest public constructor whose every parameter the container can supply (a
+        /// reference type, passed by value); among equally greedy ones, the first declared. With
+        /// none suppliable, the greediest, so its unsupplied parameter is what gets reported.
+        /// The source generator applies the same rule, so a generated factory and this
+        /// container build a type through the same constructor (M08-04). A copy constructor
+        /// chosen this way is a cycle, which the build-time check or the first-construction
+        /// guard reports.
+        /// </summary>
         private static ConstructorInfo FindBestConstructor(Type type)
         {
             var ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
@@ -851,19 +991,32 @@ namespace Strada.Core.DI
 
             if (ctors.Length == 1) return ctors[0];
 
-            ConstructorInfo best = ctors[0];
-            int bestCount = best.GetParameters().Length;
+            ConstructorInfo best = null, greediest = null;
+            int bestCount = -1, greediestCount = -1;
 
-            for (int i = 1; i < ctors.Length; i++)
+            for (int i = 0; i < ctors.Length; i++)
             {
-                int count = ctors[i].GetParameters().Length;
-                if (count > bestCount)
+                var parameters = ctors[i].GetParameters();
+                if (parameters.Length > greediestCount)
+                {
+                    greediest = ctors[i];
+                    greediestCount = parameters.Length;
+                }
+
+                if (parameters.Length <= bestCount) continue;
+                bool suppliable = true;
+                for (int p = 0; p < parameters.Length && suppliable; p++)
+                {
+                    var parameterType = parameters[p].ParameterType;
+                    suppliable = !parameterType.IsByRef && !parameterType.IsPointer && !parameterType.IsValueType;
+                }
+                if (suppliable)
                 {
                     best = ctors[i];
-                    bestCount = count;
+                    bestCount = parameters.Length;
                 }
             }
-            return best;
+            return best ?? greediest;
         }
 
         private static readonly MethodInfo ResolveByIndexMethod =

@@ -24,6 +24,17 @@ namespace Strada.Core.DI
             InjectMethods(target, info.Methods, container);
         }
 
+        /// <summary>
+        /// Whether the type has any [Inject] field, property or method. The container asks once
+        /// per registration at Build(), so a registration that asks for member injection of a
+        /// type with none resolves exactly like a plain one.
+        /// </summary>
+        internal static bool HasInjectableMembers(Type type)
+        {
+            var info = GetOrCreateInfo(type);
+            return info.Methods.Length + info.Properties.Length + info.Fields.Length > 0;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static void InjectInto<T>(T target, IContainer container) where T : class
             => Inject(target, container);
@@ -35,6 +46,23 @@ namespace Strada.Core.DI
         private static TypeInjectionInfo GetOrCreateInfo(Type type)
         {
             return _cache.GetOrAdd(type, BuildInjectionInfoFactory);
+        }
+
+        /// <summary>Every member a type declares itself, of any visibility; walked per level of <see cref="HierarchyDerivedFirst"/>.</summary>
+        internal const BindingFlags DeclaredMemberFlags = BindingFlags.Instance | BindingFlags.Public |
+                                                          BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+
+        /// <summary>
+        /// The type and its base classes up to, not including, object: the type first. Reflection
+        /// does not return a base class's private members for a derived type, so attribute-driven
+        /// members are found by walking these with <see cref="DeclaredMemberFlags"/>.
+        /// </summary>
+        internal static List<Type> HierarchyDerivedFirst(Type type)
+        {
+            var hierarchy = new List<Type>(4);
+            for (var current = type; current != null && current != typeof(object); current = current.BaseType)
+                hierarchy.Add(current);
+            return hierarchy;
         }
 
         private static TypeInjectionInfo BuildInjectionInfo(Type type)
@@ -53,12 +81,9 @@ namespace Strada.Core.DI
             // *private* base-class members for a derived type — only protected and internal ones.
             // Without the walk, changing an [Inject] member on a base class from protected to
             // private silently stops it being injected.
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public |
-                                       BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            const BindingFlags flags = DeclaredMemberFlags;
 
-            var hierarchy = new List<Type>(4);
-            for (var current = type; current != null && current != typeof(object); current = current.BaseType)
-                hierarchy.Add(current);
+            var hierarchy = HierarchyDerivedFirst(type);
 
             HashSet<MethodInfo> seenMethods = null;
             HashSet<MethodInfo> seenPropertySetters = null;

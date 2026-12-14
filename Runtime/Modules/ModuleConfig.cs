@@ -122,7 +122,12 @@ namespace Strada.Core.Modules
 
                 if (interfaceType != null && implType != null)
                 {
-                    builder.Register(interfaceType, implType, service.Lifetime);
+                    // The same path as RegisterService in code, so a Service subclass gets its
+                    // [Inject] members (M04-04). A builder of another kind keeps the plain path.
+                    if (builder is ModuleBuilder moduleBuilder)
+                        moduleBuilder.RegisterService(interfaceType, implType, service.Lifetime);
+                    else
+                        builder.Register(interfaceType, implType, service.Lifetime);
                 }
             }
 

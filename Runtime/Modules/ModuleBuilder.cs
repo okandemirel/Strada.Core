@@ -40,6 +40,7 @@ namespace Strada.Core.Modules
             where TInterface : class
             where TImplementation : class, TInterface
         {
+            if (IsFrameworkKey(typeof(TInterface))) return this;
             _containerBuilder.Register<TInterface, TImplementation>(lifetime);
             ForgetPattern(typeof(TInterface));
             return this;
@@ -48,6 +49,7 @@ namespace Strada.Core.Modules
         /// <inheritdoc/>
         public IModuleBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton) where T : class
         {
+            if (IsFrameworkKey(typeof(T))) return this;
             _containerBuilder.Register<T>(lifetime);
             ForgetPattern(typeof(T));
             return this;
@@ -60,6 +62,7 @@ namespace Strada.Core.Modules
             {
                 throw new ArgumentNullException(interfaceType == null ? nameof(interfaceType) : nameof(implementationType));
             }
+            if (IsFrameworkKey(interfaceType)) return this;
 
             if (interfaceType == implementationType)
             {
@@ -79,6 +82,7 @@ namespace Strada.Core.Modules
         /// <inheritdoc/>
         public IModuleBuilder RegisterInstance<T>(T instance) where T : class
         {
+            if (IsFrameworkKey(typeof(T))) return this;
             _containerBuilder.RegisterInstance(instance);
             ForgetPattern(typeof(T));
             return this;
@@ -92,6 +96,7 @@ namespace Strada.Core.Modules
         public IModuleBuilder RegisterInstance(Type serviceType, object instance)
         {
             if (serviceType == null) throw new ArgumentNullException(nameof(serviceType));
+            if (IsFrameworkKey(serviceType)) return this;
             _runtimeTypedInstances ??= new HashSet<Type>();
             if (!_runtimeTypedInstances.Add(serviceType))
                 throw new InvalidOperationException(
@@ -114,6 +119,7 @@ namespace Strada.Core.Modules
             // and once that first scope was disposed every new scope failed with
             // ObjectDisposedException. One small wrapper per resolve is the price of a factory
             // that sees its own scope (DI-01).
+            if (IsFrameworkKey(typeof(T))) return this;
             _containerBuilder.RegisterFactory<T>(container =>
                 factory(new ServiceLocator(container)), lifetime);
             ForgetPattern(typeof(T));
@@ -176,6 +182,7 @@ namespace Strada.Core.Modules
         /// <inheritdoc/>
         public IModuleBuilder RegisterController<T>() where T : class
         {
+            if (IsFrameworkKey(typeof(T))) return this;
             _containerBuilder.RegisterWithMemberInjection(typeof(T), typeof(T), Lifetime.Singleton);
             RecordPattern(typeof(T), typeof(T), isController: true);
             return this;
@@ -186,6 +193,7 @@ namespace Strada.Core.Modules
             where TInterface : class
             where TImplementation : class, TInterface
         {
+            if (IsFrameworkKey(typeof(TInterface))) return this;
             _containerBuilder.RegisterWithMemberInjection(typeof(TInterface), typeof(TImplementation), Lifetime.Singleton);
             RecordPattern(typeof(TInterface), typeof(TImplementation), isController: false);
             return this;
@@ -194,9 +202,52 @@ namespace Strada.Core.Modules
         /// <inheritdoc/>
         public IModuleBuilder RegisterService<T>() where T : class
         {
+            if (IsFrameworkKey(typeof(T))) return this;
             _containerBuilder.RegisterWithMemberInjection(typeof(T), typeof(T), Lifetime.Singleton);
             RecordPattern(typeof(T), typeof(T), isController: false);
             return this;
+        }
+
+        /// <summary>
+        /// A service from a module's Inspector list: registered like <see cref="RegisterService{T}"/>
+        /// (member injection, and a singleton service is enrolled in the PatternManager), with
+        /// the lifetime the entry chose. A plain Register left a Service subclass with its
+        /// Container and EventBus null, so its Subscribe and Publish did nothing (M04-04).
+        /// </summary>
+        internal IModuleBuilder RegisterService(Type interfaceType, Type implementationType, Lifetime lifetime)
+        {
+            if (interfaceType == null) throw new ArgumentNullException(nameof(interfaceType));
+            if (implementationType == null) throw new ArgumentNullException(nameof(implementationType));
+            if (IsFrameworkKey(interfaceType)) return this;
+            _containerBuilder.RegisterWithMemberInjection(interfaceType, implementationType, lifetime);
+            if (lifetime == Lifetime.Singleton)
+                RecordPattern(interfaceType, implementationType, isController: false);
+            else
+                ForgetPattern(interfaceType);
+            return this;
+        }
+
+        // Keys whose object the bootstrapper creates, drives and disposes itself.
+        private HashSet<Type> _frameworkKeys;
+
+        /// <summary>
+        /// Marks keys a module may not register: the container would serve the module's object
+        /// while the bootstrapper ticks and wires its own, so timers registered on the module's
+        /// TimerService never fired (M01-04). Such a registration is ignored with a warning.
+        /// </summary>
+        internal void ReserveFrameworkKeys(params Type[] keys)
+        {
+            _frameworkKeys ??= new HashSet<Type>();
+            foreach (var key in keys) _frameworkKeys.Add(key);
+        }
+
+        private bool IsFrameworkKey(Type key)
+        {
+            if (_frameworkKeys == null || !_frameworkKeys.Contains(key)) return false;
+            UnityEngine.Debug.LogWarning(
+                $"[Strada] '{key.Name}' is provided by the framework: GameBootstrapper creates, drives and disposes it. " +
+                "This module's registration of it is ignored; resolve it instead.");
+            return true;
         }
 
         /// <inheritdoc/>

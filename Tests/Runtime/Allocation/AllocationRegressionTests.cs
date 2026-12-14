@@ -4,6 +4,7 @@ using Strada.Core.DI;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
 using Strada.Core.ECS.Reactive;
+using Strada.Core.Modules;
 using Strada.Core.Sync;
 using Strada.Core.Tests.Tests.Runtime.Performance;
 using UnityEngine.TestTools.Constraints;
@@ -142,6 +143,88 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
             BenchmarkSink.Prime(Body);
 
             Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
+        }
+
+        // --- Review round 1 #8, round 2 #4: an Inspector transient pays nothing for the registration path ---
+
+        public interface IInjected { }
+        public sealed class Injectable { }
+
+        public sealed class InjectedByMethod : IInjected
+        {
+            public Injectable Dependency;
+            [Strada.Core.DI.Attributes.Inject] public void Construct(Injectable dependency) => Dependency = dependency;
+            [Strada.Core.DI.Attributes.Inject] public Injectable ByProperty { get; private set; }
+            [Strada.Core.DI.Attributes.Inject] private Injectable _byField;
+            public bool AllInjected => Dependency != null && ByProperty != null && _byField != null;
+        }
+
+        public interface IPlain { }
+        public sealed class Plain : IPlain { }
+
+        public sealed class InspectorTransientsModule : Strada.Core.Modules.ModuleConfig
+        {
+            public void Declare()
+            {
+                _services.Add(new ServiceEntry(typeof(IInjected), typeof(InjectedByMethod), Lifetime.Transient));
+                _services.Add(new ServiceEntry(typeof(IPlain), typeof(Plain), Lifetime.Transient));
+            }
+        }
+
+        // Allocations made by body on this thread, counted the way Is.AllocatingGCMemory counts them.
+        private static int CountAllocations(System.Action body)
+        {
+            var recorder = UnityEngine.Profiling.Recorder.Get("GC.Alloc");
+            recorder.enabled = false;
+            recorder.FilterToCurrentThread();
+            recorder.enabled = true;
+            try { body(); }
+            finally { recorder.enabled = false; }
+            int count = recorder.sampleBlockCount;
+            recorder.CollectFromAllThreads();
+            return count;
+        }
+
+        [Test]
+        public void AnInspectorTransient_AllocatesOnlyWhatItsObjectAndItsInjectionCost()
+        {
+            var module = UnityEngine.ScriptableObject.CreateInstance<InspectorTransientsModule>();
+            try
+            {
+                module.Declare();
+                var builder = new ContainerBuilder();
+                builder.Register<Injectable>();
+                module.Install(new Strada.Core.Modules.ModuleBuilder(builder));
+                using var container = builder.Build();
+
+                const int resolves = 16;
+                void Plain() { for (int i = 0; i < resolves; i++) BenchmarkSink.Consume(container.Resolve<IPlain>()); }
+                void Injected() { for (int i = 0; i < resolves; i++) BenchmarkSink.Consume(container.Resolve<IInjected>()); }
+                // The same object and the same reflection injection RegisterService runs at
+                // 4f6872f, done by hand: what member injection costs on its own.
+                void ByHand()
+                {
+                    for (int i = 0; i < resolves; i++)
+                    {
+                        var target = new InjectedByMethod();
+                        InjectionProcessor.Inject(target, container);
+                        BenchmarkSink.Consume(target);
+                    }
+                }
+                BenchmarkSink.Prime(Plain);
+                BenchmarkSink.Prime(Injected);
+                BenchmarkSink.Prime(ByHand);
+
+                Assert.That(((InjectedByMethod)container.Resolve<IInjected>()).AllInjected, NUnit.Framework.Is.True, "every [Inject] member was filled");
+                Assert.That(CountAllocations(Plain), NUnit.Framework.Is.EqualTo(resolves),
+                    "a type with no [Inject] member: one object per resolve, nothing else");
+                Assert.That(CountAllocations(Injected), NUnit.Framework.Is.EqualTo(CountAllocations(ByHand)),
+                    "a type with [Inject] members: the registration adds nothing to the injection itself");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(module);
+            }
         }
     }
 }

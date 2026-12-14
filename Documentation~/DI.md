@@ -20,7 +20,14 @@ Strada's DI system provides a high-performance, expression tree compiled contain
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.DI;
+
+public interface IPlayerService { }
+public class PlayerService : IPlayerService { }
+public interface IInputService { }
+public class InputService : IInputService { }
+public class EnemyController { }
 
 // 1. Create builder
 var builder = new ContainerBuilder();
@@ -129,9 +136,14 @@ public class PlayerService : IPlayerService { }
 [AutoRegisterSingleton(As = typeof(IWeaponService), Priority = 10)]
 public class WeaponService : IWeaponService { }
 
-// Also register as self (both IService and ServiceImpl)
+// Also register as self: IService and ServiceImpl resolve the same instance,
+// which is built once and disposed once
 [AutoRegisterSingleton(As = typeof(IService), RegisterSelf = true)]
 public class ServiceImpl : IService { }
+
+// By hand, the same thing is a registration and another name for it:
+// builder.Register<ServiceImpl>();
+// builder.RegisterAlias<IService, ServiceImpl>();
 ```
 
 ### Using Auto-Binding
@@ -341,9 +353,69 @@ builder.RegisterInstance<IGameSettings>(Resources.Load<GameSettings>("Settings")
 
 ---
 
+## Lifecycle Hooks
+
+`[PostConstruct]` and `[DeConstruct]` (namespace `Strada.Core.DI.Attributes`) mark
+parameterless methods, of any visibility, on the type or a base class.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.DI.Attributes;
+
+public interface IStorage { void Mount(); void Flush(); }
+
+public sealed class SaveService : IDisposable
+{
+    private readonly IStorage _storage;
+
+    public SaveService(IStorage storage) => _storage = storage;
+
+    // After the constructor (and member injection, where the registration asks for it),
+    // once per instance.
+    [PostConstruct] private void Open() => _storage.Mount();
+
+    // Once, before Dispose, when the owner of the instance disposes it.
+    [DeConstruct] private void Close() => _storage.Flush();
+
+    public void Dispose() { }
+}
+```
+
+- `[PostConstruct]` runs for every instance the container constructs (a `Register`
+  registration, whether a generated factory or the container's own factory builds it). It
+  does not run for `RegisterInstance` objects or for objects a `RegisterFactory` delegate
+  returns.
+- `[DeConstruct]` runs when the container disposes an instance it owns: a singleton, a
+  `RegisterFactory` singleton, or a `RegisterInstance` object. A controller, service or system
+  the bootstrapper's runners dispose gets it from them. The type need not be `IDisposable`.
+  Scoped instances and tracked transients are not covered yet.
+
+---
+
+## Build-Time Validation
+
+`Build()` validates the whole graph: every constructor parameter is registered, no
+constructor cycle exists, and no singleton depends on a scoped service. It does this in the
+Editor and in Development builds. A release build skips it, unless the scripting define
+`STRADA_VALIDATE` is set. Without validation a broken graph fails at the first resolve that
+reaches the broken part, except that a constructor cycle then overflows the stack.
+
+`ContainerBuilder.ValidateOnBuild` holds that default and can be changed per builder:
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.DI;
+
+var builder = new ContainerBuilder { ValidateOnBuild = true };
+```
+
+The reasons are in [Decisions](Decisions.md).
+
+---
+
 ## Circular Dependency Detection
 
-The builder detects circular dependencies at build time:
+When validation is on, the builder detects circular dependencies at build time:
 
 ```csharp
 // This will throw at Build() time
@@ -386,7 +458,7 @@ The DI container is hardened for thread-safe operation:
 - **Container disposal** is guarded by a `volatile _disposed` flag
 - **ContainerScope disposal** uses lock-based synchronization
 - **InjectionProcessor** uses `ConcurrentDictionary` for reflection cache
-- **LifecycleProcessor** uses lock synchronization and try-catch around lifecycle method invocations
+- **LifecycleProcessor** uses `ConcurrentDictionary` for its reflection cache and try-catch around lifecycle method invocations
 - **AutoBindingScanner** validates types with `IsAssignableFrom` before registration and uses exception-safe logging
 
 ### Type ID System

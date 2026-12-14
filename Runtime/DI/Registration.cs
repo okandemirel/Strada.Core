@@ -42,6 +42,11 @@ namespace Strada.Core.DI
         // Type-keyed hash lookup costs about 180ns on Mono — more than the work it guards.
         internal Container.ConstructorPlan Plan;
 
+        // Set on RegisterSelf's second key: the service key of the registration this one is
+        // another name for. Such a registration builds nothing of its own; both keys share the
+        // target's factory and singleton slot (M01-08).
+        internal Type AliasOf;
+
         // TypeRegistry id of ServiceType, 0 when not yet known. The generic Register<T>
         // overloads read it from a static field for free; the Type-taking overloads pay the
         // dictionary lookup they would otherwise have paid inside Build().
@@ -67,6 +72,11 @@ namespace Strada.Core.DI
         public static Registration FromFactory(Type serviceType, Func<IContainer, object> factory, Lifetime lifetime)
         {
             return new Registration(serviceType, null, lifetime, factory, null);
+        }
+
+        public static Registration FromAlias(Type serviceType, Type targetServiceType)
+        {
+            return new Registration(serviceType, null, Lifetime.Transient, null, null) { AliasOf = targetServiceType };
         }
 
         public static Registration FromInstance(Type serviceType, object instance, bool disposeWithContainer = true)

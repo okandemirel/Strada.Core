@@ -370,10 +370,15 @@ namespace Strada.Core.Patterns
         private void DisposeComponent(object component)
         {
             if (!(component is IDisposable disposable)) return;
-            // One disposal owner: the container that constructed it no longer disposes it.
-            ReleaseOwnership?.Invoke(component);
+            // One disposal owner: the container that constructed it no longer disposes it, so
+            // its [DeConstruct] methods are run here, before Dispose, as the container would.
+            bool released = ReleaseOwnership?.Invoke(component) == true;
 
-            try { disposable.Dispose(); }
+            try
+            {
+                if (released) Strada.Core.DI.LifecycleProcessor.InvokeDeConstruct(component);
+                disposable.Dispose();
+            }
             catch (Exception ex) { LogComponentException(component, "Dispose", ex); }
         }
     }
