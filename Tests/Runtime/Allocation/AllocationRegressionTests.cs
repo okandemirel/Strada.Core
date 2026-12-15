@@ -155,6 +155,77 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
             Assert.That(Body, UnityConstraints.Is.Not.AllocatingGCMemory());
         }
 
+        // --- A runtime without compiled dynamic code (IL2CPP): reflection is the steady state ---
+
+        public sealed class ReflectedLeaf { }
+        public sealed class ReflectedMiddle { public ReflectedMiddle(ReflectedLeaf leaf) { } }
+        public sealed class ReflectedTop { public ReflectedTop(ReflectedMiddle middle, ReflectedLeaf leaf) { } }
+        public sealed class ReflectedScopeLocal { public ReflectedScopeLocal(ReflectedLeaf leaf) { } }
+
+        [Test]
+        public void WithoutCompiledDynamicCode_ATransientResolve_AllocatesWhatReflectionItselfDoes()
+        {
+            // Where nothing is compiled, every resolve goes through ConstructorInfo.Invoke for
+            // good. The container's own part of that must cost nothing: the resolve allocates
+            // what the same constructor calls do by hand with argument arrays made once, i.e.
+            // the objects (plus whatever Invoke itself allocates on this runtime), and no
+            // argument array per object.
+            var plan = typeof(Container).GetNestedType("ConstructorPlan", System.Reflection.BindingFlags.NonPublic);
+            var simulate = plan.GetField("SimulateNoDynamicCodeForTests", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            simulate.SetValue(null, true);
+            try
+            {
+                var builder = new ContainerBuilder();
+                builder.Register<ReflectedLeaf>(Lifetime.Transient);
+                builder.Register<ReflectedMiddle>(Lifetime.Transient);
+                builder.Register<ReflectedTop>(Lifetime.Transient);
+                using var container = builder.Build();
+                using var scope = container.CreateScope(s => s.Register<ReflectedScopeLocal>(Lifetime.Transient));
+
+                const int resolves = 16;
+                var top = typeof(ReflectedTop).GetConstructors()[0];
+                var middle = typeof(ReflectedMiddle).GetConstructors()[0];
+                var leaf = typeof(ReflectedLeaf).GetConstructors()[0];
+                var local = typeof(ReflectedScopeLocal).GetConstructors()[0];
+                var topArgs = new object[2];
+                var middleArgs = new object[1];
+                var localArgs = new object[1];
+                void Resolved() { for (int i = 0; i < resolves; i++) BenchmarkSink.Consume(container.Resolve<ReflectedTop>()); }
+                void ByHand()
+                {
+                    for (int i = 0; i < resolves; i++)
+                    {
+                        middleArgs[0] = leaf.Invoke(null);
+                        topArgs[0] = middle.Invoke(middleArgs);
+                        topArgs[1] = leaf.Invoke(null);
+                        BenchmarkSink.Consume(top.Invoke(topArgs));
+                    }
+                }
+                void ScopeResolved() { for (int i = 0; i < resolves; i++) BenchmarkSink.Consume(scope.Resolve<ReflectedScopeLocal>()); }
+                void ScopeByHand()
+                {
+                    for (int i = 0; i < resolves; i++)
+                    {
+                        localArgs[0] = leaf.Invoke(null);
+                        BenchmarkSink.Consume(local.Invoke(localArgs));
+                    }
+                }
+                BenchmarkSink.Prime(Resolved);
+                BenchmarkSink.Prime(ByHand);
+                BenchmarkSink.Prime(ScopeResolved);
+                BenchmarkSink.Prime(ScopeByHand);
+
+                // A release player's recorder sees nothing: there this gate cannot judge.
+                if (CountAllocations(ByHand) < 4 * resolves)
+                    Assert.Ignore("the GC.Alloc recorder does not see allocations on this runtime");
+                Assert.That(CountAllocations(Resolved), NUnit.Framework.Is.EqualTo(CountAllocations(ByHand)),
+                    "a container resolve on reflection: the objects and nothing per call besides");
+                Assert.That(CountAllocations(ScopeResolved), NUnit.Framework.Is.EqualTo(CountAllocations(ScopeByHand)),
+                    "a scope registration on reflection: the same");
+            }
+            finally { simulate.SetValue(null, false); }
+        }
+
         // --- Review round 1 #8, round 2 #4: an Inspector transient pays nothing for the registration path ---
 
         public interface IInjected { }

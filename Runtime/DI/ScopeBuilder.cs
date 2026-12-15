@@ -113,7 +113,8 @@ namespace Strada.Core.DI
     /// Builds <typeparamref name="T"/> for scope registrations, through the same constructor the
     /// container would pick (<see cref="Container.ConstructorPlan"/>) or the generated factory
     /// when there is one. One per type per process: reflection for the first few constructions,
-    /// then a compiled constructor call, as the container's own tiered factory does.
+    /// then a compiled constructor call, as the container's own tiered factory does (reflection
+    /// throughout where the runtime does not compile dynamic code).
     /// </summary>
     internal sealed class ScopeTypeFactory<T> where T : class
     {
@@ -125,6 +126,7 @@ namespace Strada.Core.DI
         private Container.ConstructorPlan _plan;
         private Func<ContainerScope, object> _compiled;
         private int _calls;
+        private object[] _args;
 
         private ScopeTypeFactory() { }
 
@@ -164,7 +166,9 @@ namespace Strada.Core.DI
         {
             var compiled = Volatile.Read(ref _compiled);
             if (compiled != null) return compiled(scope);
-            if (Interlocked.Increment(ref _calls) >= CompileAfter)
+            // A runtime that would only interpret the expression (IL2CPP) stays on reflection:
+            // see Container.ConstructorPlan.CompilesCalls.
+            if (Container.ConstructorPlan.CompilesCalls && Interlocked.Increment(ref _calls) >= CompileAfter)
             {
                 compiled = Compile(plan);
                 Volatile.Write(ref _compiled, compiled);
@@ -173,10 +177,16 @@ namespace Strada.Core.DI
 
             var parameters = plan.Parameters;
             if (parameters.Length == 0) return plan.Constructor.Invoke(null);
-            var args = new object[parameters.Length];
+            // One spare argument array per type, taken out of the field for the call so that a
+            // concurrent or re-entered construction uses its own (as the container's TypeFactory
+            // does); dropped if the construction throws.
+            var args = Interlocked.Exchange(ref _args, null) ?? new object[parameters.Length];
             for (int i = 0; i < args.Length; i++)
                 args[i] = scope.ResolveDependency(plan.ParameterTypeIds[i], parameters[i].ParameterType, typeof(T));
-            return plan.Constructor.Invoke(args);
+            var instance = plan.Constructor.Invoke(args);
+            for (int i = 0; i < args.Length; i++) args[i] = null;
+            Volatile.Write(ref _args, args);
+            return instance;
         }
 
         private static readonly MethodInfo ResolveDependencyMethod =
@@ -186,16 +196,25 @@ namespace Strada.Core.DI
         {
             var scope = Expression.Parameter(typeof(ContainerScope), "scope");
             var parameters = plan.Parameters;
-            var args = new Expression[parameters.Length];
+            var args = new ParameterExpression[parameters.Length];
+            var body = new Expression[parameters.Length + 1];
             for (int i = 0; i < args.Length; i++)
             {
                 var type = parameters[i].ParameterType;
-                args[i] = Expression.Convert(
+                args[i] = Expression.Variable(type);
+                body[i] = Expression.Assign(args[i], Expression.Convert(
                     Expression.Call(scope, ResolveDependencyMethod,
                         Expression.Constant(plan.ParameterTypeIds[i]), Expression.Constant(type, typeof(Type)), Expression.Constant(typeof(T), typeof(Type))),
-                    type);
+                    type));
             }
-            return Expression.Lambda<Func<ContainerScope, object>>(Expression.New(plan.Constructor, args), scope).Compile();
+            // As the container's compiled call does: the arguments first, then the constructor
+            // alone inside the try, its exception wrapped as ConstructorInfo.Invoke wraps it, so
+            // a scope type's exceptions look the same before and after its call is compiled.
+            var thrown = Expression.Parameter(typeof(Exception), "e");
+            body[args.Length] = Expression.TryCatch(
+                Expression.Convert(Expression.New(plan.Constructor, args), typeof(object)),
+                Expression.Catch(thrown, Expression.Throw(Expression.New(Container.ConstructorPlan.WrapConstructorException, thrown), typeof(object))));
+            return Expression.Lambda<Func<ContainerScope, object>>(Expression.Block(typeof(object), args, body), scope).Compile();
         }
     }
 }

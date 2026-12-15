@@ -1181,7 +1181,9 @@ namespace Strada.Core.DI
         /// once the type has been built often enough, in any container, to have one. Build()
         /// used to compile an expression tree per registration up front, and later per
         /// container at the fourth resolve; both cost tens of microseconds per type on Mono.
-        /// The dependency check still happens here, at build time.
+        /// A runtime that does not compile dynamic code (IL2CPP) stays on reflection: see
+        /// <see cref="ConstructorPlan.CompilesCalls"/>. The dependency check still happens here,
+        /// at build time.
         /// </summary>
         /// <remarks>
         /// It also guards its own first construction against a constructor cycle, which
@@ -1204,6 +1206,8 @@ namespace Strada.Core.DI
             // The compiled call, once the guard is down and the type has one: the whole
             // steady-state path is this field and the call.
             private Func<IIndexResolver, ActivatorArgs, object> _fast;
+            // The reflection call's argument array, between constructions (see Construct).
+            private object[] _args;
 
             // Fills its run of depIndices (Parameters.Length entries from depOffset).
             public TypeFactory(Type implType, ConstructorPlan plan, int[] typeIdToIndex, int maxTypeId, Registration[] byIndex,
@@ -1264,22 +1268,35 @@ namespace Strada.Core.DI
                 var activator = _plan.Activator;
                 if (activator != null)
                 {
-                    if (!_guarded) _fast = activator;
+                    if (!_guarded) { _fast = activator; _args = null; }
                     return activator(resolver, this);
                 }
-                var ctor = _plan.Constructor;
                 int count = _plan.Parameters.Length;
-                object[] args = null;
-                if (count != 0)
+                object instance;
+                if (count == 0)
                 {
-                    args = new object[count];
+                    instance = _plan.Constructor.Invoke(null);
+                }
+                else
+                {
+                    // The argument array is this registration's own, reused while no other
+                    // construction holds it: taken out of the field for the call, so a
+                    // construction on another thread, or one re-entered from inside this one,
+                    // finds the field empty and uses a new array instead of sharing this one.
+                    // Where no call is ever compiled (IL2CPP) this is the steady-state path,
+                    // and it allocates nothing but the object. A construction that throws
+                    // drops its array: the next one makes another.
+                    var args = Interlocked.Exchange(ref _args, null) ?? new object[count];
                     for (int i = 0; i < count; i++)
                     {
                         int index = Indices[Offset + i];
                         args[i] = index < 0 ? Constants[i] : resolver.ResolveByIndex(index);
                     }
+                    instance = _plan.Constructor.Invoke(args);
+                    // Not kept alive by the spare array.
+                    for (int i = 0; i < count; i++) args[i] = null;
+                    Volatile.Write(ref _args, args);
                 }
-                var instance = ctor.Invoke(args);
                 // Counted once the construction completed: a constructor that keeps failing
                 // (a cycle, a throwing body) never earns a compiled call.
                 _plan.CountConstruction();
@@ -1370,12 +1387,45 @@ namespace Strada.Core.DI
                 get => Volatile.Read(ref _activator);
             }
 
-            /// <summary>Completed constructions of this type through reflection, in any container.</summary>
+            /// <summary>Completed constructions of this type through reflection, in any container (not counted where nothing is compiled).</summary>
             internal int Constructions => Volatile.Read(ref _constructions);
             /// <summary>How many times this type's call was compiled: once at most.</summary>
             internal int Compilations => Volatile.Read(ref _compilations);
-            /// <summary>Test switch: compile through the expression path (IL2CPP's) where IL could be emitted.</summary>
+            /// <summary>Test switch: compile through the expression path where IL could be emitted.</summary>
             internal static bool ForceExpressionActivatorForTests;
+
+            /// <summary>
+            /// Whether this runtime compiles code generated at run time to native code. Without
+            /// that (IL2CPP, and any AOT-only runtime) an expression tree is not compiled but
+            /// interpreted (System.Linq.Expressions.Interpreter), and an interpreted constructor
+            /// call costs several times the ConstructorInfo.Invoke it would replace: measured in
+            /// a macOS IL2CPP player, about 1 µs per object against 0.18 µs. Such a runtime keeps
+            /// every type on reflection and never pays for the compile either.
+            /// </summary>
+            internal static readonly bool RuntimeCompilesDynamicCode = DetectCompiledDynamicCode();
+
+            /// <summary>Test switch: behave as a runtime without compiled dynamic code (IL2CPP) does.</summary>
+            internal static bool SimulateNoDynamicCodeForTests;
+
+            /// <summary>Whether a type that is built often enough gets a compiled constructor call.</summary>
+            internal static bool CompilesCalls
+            {
+                [MethodImpl(MethodImplOptions.AggressiveInlining)]
+                get => RuntimeCompilesDynamicCode && !SimulateNoDynamicCodeForTests;
+            }
+
+            private static bool DetectCompiledDynamicCode()
+            {
+#if ENABLE_IL2CPP
+                // IL2CPP reports no dynamic code too; the define also covers a profile that
+                // would claim otherwise, since IL2CPP has no JIT to run emitted code on.
+                return false;
+#else
+                // Read at run time, not only by define: a Mono runtime built without a JIT
+                // (full AOT, interpreter only) reports here what the define cannot know.
+                return RuntimeFeature.IsDynamicCodeSupported && RuntimeFeature.IsDynamicCodeCompiled;
+#endif
+            }
             /// <summary>Test hook, run inside each compile: lets a test widen the window two compiles could race in.</summary>
             internal static Action CompilingForTests;
 
@@ -1385,6 +1435,8 @@ namespace Strada.Core.DI
             /// </summary>
             public Func<IIndexResolver, ActivatorArgs, object> CountConstruction()
             {
+                // Nothing to earn where nothing is compiled: reflection is the call for good.
+                if (!CompilesCalls) return null;
                 if (Interlocked.Increment(ref _constructions) < CompileAfter) return null;
                 var compiled = Volatile.Read(ref _activator);
                 if (compiled != null) return compiled;
@@ -1494,7 +1546,7 @@ namespace Strada.Core.DI
             // new TargetInvocationException(inner): what ConstructorInfo.Invoke throws for a
             // constructor that throws, so a type's exceptions look the same before and after
             // its call is compiled.
-            private static readonly ConstructorInfo WrapConstructorException =
+            internal static readonly ConstructorInfo WrapConstructorException =
                 typeof(TargetInvocationException).GetConstructor(new[] { typeof(Exception) });
 
             private Func<IIndexResolver, ActivatorArgs, object> CompileActivatorExpression()
