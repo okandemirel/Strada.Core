@@ -171,9 +171,17 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             // hits a fresh pool (100 prewarmed, the rest instantiated). Despawn runs on a fresh
             // pool right after its first spawn, so every sample pays the free stack's growth past
             // the prewarmed 100. Respawn takes every view back out of the pool.
+            // A fresh pool gets fresh roots: ViewPool.Dispose destroys its views with
+            // Object.Destroy, which waits for the end of a frame that never comes inside this
+            // test, so on shared roots every disposed pool's views piled up under poolRoot
+            // (10,000 children by Respawn) and each SetParent out of it cost ~7x the clean one.
             void FreshPool()
             {
                 pool.Dispose();
+                Object.DestroyImmediate(poolRoot.gameObject);
+                Object.DestroyImmediate(activeRoot.gameObject);
+                poolRoot = new GameObject("PoolRoot").transform;
+                activeRoot = new GameObject("ActiveRoot").transform;
                 pool = new ViewPool<BenchmarkView>(
                     _prefab, _container, _entityManager, _registry,
                     poolRoot, activeRoot, initialSize: 100);

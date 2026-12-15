@@ -190,17 +190,51 @@ namespace Strada.Core.Communication
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Publish<TEvent>(ref TEvent message) where TEvent : struct
         {
-            if (_disposed) ThrowDisposed();
+            // An observed publish takes its own path, out of line, so this one carries no
+            // exception-handling frame. The observer is read without a barrier: IL2CPP compiles
+            // every volatile read to a load plus a full fence (dmb ish on ARM64), and the four
+            // this path used to take cost the one-subscriber publish its lead over MessagePipe.
+            // The observer is editor tooling attached from the main thread; another thread may
+            // see a newly attached (or detached) observer late, but a reference read is never torn.
+            if (_observer != null)
+            {
+                PublishObserved(ref message);
+                return;
+            }
 
             var id = EventTypeId<TEvent>.Id;
             var channels = Volatile.Read(ref _eventChannels);
             // Slot id holds either null or an EventChannel<TEvent> — ids are unique per event
             // type and Subscribe is the only writer — so the reference is reinterpreted
-            // rather than type-checked (castclass) on every publish. An id past the end of
-            // this bus's array means nobody ever subscribed to the type here, which is a
-            // channel of no handlers, not a reason to skip the observer: returning early
-            // hid those publishes from IMessageObserver while an event whose id happened to
-            // fit was reported.
+            // rather than type-checked (castclass) on every publish.
+            if (id < channels.Length)
+            {
+                var channel = Unity.Collections.LowLevel.Unsafe.UnsafeUtility.As<object, EventChannel<TEvent>>(ref channels[id]);
+                // A channel means a live bus, so the disposed flag is not read here: Dispose
+                // empties every slot (Clear), and Subscribe re-checks the flag under _lock
+                // before it fills one.
+                if (channel != null)
+                {
+                    channel.Publish(ref message);
+                    return;
+                }
+            }
+
+            // No channel (an id past the end of the array means nobody ever subscribed to the
+            // type here): nothing to deliver, but a disposed bus still refuses the publish.
+            if (_disposed) ThrowDisposed();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void PublishObserved<TEvent>(ref TEvent message) where TEvent : struct
+        {
+            if (_disposed) ThrowDisposed();
+
+            var id = EventTypeId<TEvent>.Id;
+            var channels = Volatile.Read(ref _eventChannels);
+            // A type without a channel is a channel of no handlers, not a reason to skip the
+            // observer: returning early hid those publishes from IMessageObserver while an
+            // event whose id happened to fit was reported.
             var channel = id < channels.Length
                 ? Unity.Collections.LowLevel.Unsafe.UnsafeUtility.As<object, EventChannel<TEvent>>(ref channels[id])
                 : null;
@@ -340,6 +374,11 @@ namespace Strada.Core.Communication
             if (channel == null)
             lock (_lock)
             {
+                // Checked again under the lock Dispose sets the flag under: a Subscribe that
+                // passed the check above while another thread disposed must not put a channel
+                // back into a slot Dispose emptied. Publish's fast path relies on a disposed
+                // bus having no channel.
+                if (_disposed) ThrowDisposed();
                 EnsureCapacity(ref _eventChannels, id);
                 channel = _eventChannels[id] as EventChannel<TEvent>;
                 if (channel == null)
@@ -378,8 +417,14 @@ namespace Strada.Core.Communication
             return channel?.Count ?? 0;
         }
 
+        // Test seam, set through reflection only: runs as Clear begins, before it takes _lock,
+        // so a test can hold Dispose at that point and check that a second thread cannot get
+        // past Dispose while the slots still hold channels.
+        private Action _clearStartingForTests;
+
         public void Clear()
         {
+            _clearStartingForTests?.Invoke();
             lock (_lock)
             {
                 Array.Clear(_signalHandlers, 0, _signalHandlers.Length);
@@ -398,15 +443,16 @@ namespace Strada.Core.Communication
 
         public void Dispose()
         {
-            // The check and the set have to be atomic together, otherwise two threads
-            // disposing concurrently both fall through into Clear().
+            // The check, the set and the Clear are one critical section (the lock is reentrant,
+            // Clear takes it again). With Clear after the lock, a second Dispose could see the
+            // flag and return while the slots still held channels, and Publish's fast path,
+            // which does not read the flag, would deliver on a disposed bus.
             lock (_lock)
             {
                 if (_disposed) return;
                 _disposed = true;
+                Clear();
             }
-
-            Clear();
         }
 
         public async ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken cancellationToken = default) where TSignal : struct
