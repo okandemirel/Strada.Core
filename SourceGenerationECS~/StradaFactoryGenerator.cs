@@ -293,47 +293,10 @@ namespace Strada.SourceGeneration
                 }
             }
 
-            var publicConstructors = symbol.Constructors
-                .Where(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsStatic)
-                .OrderByDescending(c => c.Parameters.Length)
-                .ToList();
-
-            if (publicConstructors.Count == 0)
+            if (!symbol.Constructors.Any(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsStatic))
                 return ExtractionResult.Failure(NoPublicConstructorRule, location, displayName);
 
-            // The container's rule, so the generated factory and the container's own factory
-            // build the type through the same constructor (M08-04): the greediest public
-            // constructor whose every parameter the container can supply, a reference type
-            // passed by value; among equally greedy ones the first declared (OrderByDescending
-            // is stable, and symbol.Constructors is in declaration order, as reflection's
-            // GetConstructors is). Every parameter becomes c.Resolve<T>(), constrained to
-            // `where T : class`, so a struct, primitive or enum parameter would not compile
-            // (CS0452), and `new Foo(c.Resolve<T>())` cannot pass a value by ref/in/out. When
-            // no constructor qualifies, that is reported and no factory is emitted. A copy
-            // constructor chosen this way is a cycle, which the container reports.
-            IMethodSymbol? constructor = null;
-            IParameterSymbol? unresolvable = null;
-            IParameterSymbol? byRef = null;
-
-            foreach (var candidate in publicConstructors)
-            {
-                var valueTypeParameter = candidate.Parameters.FirstOrDefault(p => !p.Type.IsReferenceType);
-                if (valueTypeParameter != null)
-                {
-                    unresolvable ??= valueTypeParameter;
-                    continue;
-                }
-
-                var byRefParameter = candidate.Parameters.FirstOrDefault(p => p.RefKind != RefKind.None);
-                if (byRefParameter != null)
-                {
-                    byRef ??= byRefParameter;
-                    continue;
-                }
-
-                constructor = candidate;
-                break;
-            }
+            var constructor = SelectConstructor(symbol, out var unresolvable, out var byRef);
 
             if (constructor == null)
             {
@@ -357,6 +320,50 @@ namespace Strada.SourceGeneration
                 interfaceType,
                 priority,
                 registerSelf));
+        }
+
+        /// <summary>
+        /// The container's constructor rule (Container.FindBestConstructor), so the generated code
+        /// and the container's own factory build a type through the same constructor (M08-04):
+        /// the greediest public constructor whose every parameter the container can supply, a
+        /// reference type passed by value; among equally greedy ones the first declared
+        /// (OrderByDescending is stable, and symbol.Constructors is in declaration order, as
+        /// reflection's GetConstructors is). Null when none qualifies, with the first
+        /// value-type and the first by-ref parameter met on the way, for the diagnostic. Every
+        /// parameter becomes a reference resolved from the container, so a struct, primitive or
+        /// enum parameter could not be supplied, and a ref/in/out one cannot be passed. A copy
+        /// constructor chosen this way is a cycle, which the container reports. The container
+        /// does not look at [Inject] on a constructor, and neither does this.
+        /// </summary>
+        internal static IMethodSymbol? SelectConstructor(INamedTypeSymbol symbol, out IParameterSymbol? unresolvable, out IParameterSymbol? byRef)
+        {
+            unresolvable = null;
+            byRef = null;
+            var publicConstructors = symbol.Constructors
+                .Where(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsStatic)
+                .OrderByDescending(c => c.Parameters.Length)
+                .ToList();
+
+            foreach (var candidate in publicConstructors)
+            {
+                var valueTypeParameter = candidate.Parameters.FirstOrDefault(p => !p.Type.IsReferenceType);
+                if (valueTypeParameter != null)
+                {
+                    unresolvable ??= valueTypeParameter;
+                    continue;
+                }
+
+                var byRefParameter = candidate.Parameters.FirstOrDefault(p => p.RefKind != RefKind.None);
+                if (byRefParameter != null)
+                {
+                    byRef ??= byRefParameter;
+                    continue;
+                }
+
+                return candidate;
+            }
+
+            return null;
         }
 
         private static bool IsGenericOrNestedInGeneric(INamedTypeSymbol symbol)
@@ -578,7 +585,7 @@ namespace Strada.SourceGeneration
 
         // string.GetHashCode is randomised per process on .NET Core, which would make the generated
         // file differ between compilations of identical input. FNV-1a is stable.
-        private static uint StableHash(string value)
+        internal static uint StableHash(string value)
         {
             unchecked
             {

@@ -41,6 +41,8 @@
     <Compile Include="../../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="SourceGenerationECS/StradaFactoryGenerator.cs" />
     <!-- The Burst AOT job registration generator (M02-07). -->
     <Compile Include="../../SourceGenerationECS~/JobRegistrationGenerator.cs" Link="SourceGenerationECS/JobRegistrationGenerator.cs" />
+    <!-- Constructor calls for plainly registered types (Faz 12). -->
+    <Compile Include="../../SourceGenerationECS~/RegistrationConstructorGenerator.cs" Link="SourceGenerationECS/RegistrationConstructorGenerator.cs" />
     <!-- Tests -->
     <Compile Include="**/*Tests.cs" />
     <Compile Include="Support/*.cs" />
