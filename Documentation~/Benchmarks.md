@@ -454,8 +454,8 @@ not covered yet, and `ComponentBinding.Sync` currently boxes on every call.
 Measured by `Tools/comparative-bench~/` — Strada and the frameworks it competes with in one
 Unity project, three interleaved runs in the Editor on commit `d03d448` (2026-12-16 18:33),
 and three runs of an IL2CPP Release player built from the same commit (below). The machine
-was busy: the measurement script waits up to 90 minutes for a 5-minute load average under 12,
-did not get it, and started the Editor runs at a 1-minute load average of 22.2; at the end of
+was busy: the measurement script waits up to 90 minutes for a 1-minute load average under 12
+on ten checks in a row, did not get it, and started the Editor runs at a 1-minute load average of 22.2; at the end of
 the three runs it was 44.3, 39.9 and 43.4.
 
 Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 27.0.1, Editor/Mono, batchmode. Median of interleaved samples (7 after 2 warm-ups per candidate; the heavy build and ECS structural rows use 5 after 1–2); ns per operation. The absolute numbers are run 1; the last column is the range of Strada's ratio over the three runs.
@@ -561,8 +561,16 @@ Strada is ahead on 18 of the 21 rows in all three runs. The other three:
   closest rows are publishing to ten subscribers (1.09–1.11x MessagePipe), the validated
   container build (1.22–1.42x Reflex), creating 100k entities on each ECS's fastest path
   (1.29–1.40x Unity Entities) and the Burst parallel job (1.46–1.49x Unity Entities). In the
-  IL2CPP player Strada is not ahead on three rows in every run; they are listed under
-  "IL2CPP player".
+  IL2CPP player there are three rows where Strada is not ahead in all three runs; they are
+  listed under "IL2CPP player".
+- **Some floor cells are above Strada.** In the Editor these are load spikes in single runs:
+  the C# event on ten subscribers measured 49.9 ns in run 1 (25.4 and 25.0 ns in runs 2 and
+  3), plain arrays on the fastest-path create 32.9 and 26.7 ns in runs 1 and 3 (7.9 ns in run
+  2), and Manual `new()` on the validated build 100.0 ns in runs 1 and 3 (0.0 ns in run 2). In
+  the IL2CPP player the plain-array fastest-path create measures 13.7–15.0 ns against Strada's
+  3.6 ns in every run.
+- **In-package suites.** `Tests/Runtime/Performance` and `Tests/Benchmarks` (categories
+  `Performance;Benchmark`) passed 129/129 in each of two Editor/Mono runs on `d03d448`.
 - **The validated build keeps its validation.** Strada validates the whole graph at build —
   cycles, captive dependencies, and an unregistered constructor parameter — in the Editor and
   in Development builds; a release build skips it unless `STRADA_VALIDATE` is defined
