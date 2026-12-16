@@ -134,6 +134,15 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   out of line, and delivers through a present channel without reading the disposed flag:
   `Dispose` clears every channel under the same lock that sets the flag, and `Subscribe`
   re-checks the flag under that lock.
+- **Container build on IL2CPP takes fewer barrier reads.** A build paid about nine volatile
+  accesses (each a load plus a full fence on IL2CPP) per registration. `TypeRegistry` now puts
+  a copy-on-write identity table in front of its `ConcurrentDictionary`, so a type lookup
+  pays one acquire read instead of three; only canonical `Type` objects enter the table.
+  `TypeMeta`'s id and facts are plain reads of self-contained ints (the constructor plan
+  keeps its acquire read), the generated-factory count and the factory's guarded-constructor
+  store pay no barrier, and validation skips dependencies it has already finished and
+  resolves aliases only when one exists. Validation order, messages and the reported defect
+  are unchanged.
 - **Two-component parallel jobs.** When both storages share a dense entity order
   (`ComponentStorage.IsAlignedWith`), `ComponentJobParallelAligned` indexes both arrays
   directly instead of looking the second component up per entity. **Registering the aligned
@@ -145,11 +154,15 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   its channel no longer allocates a closure.
 - **Generated constructor calls for plain registrations.** The source generator emits, per
   assembly, a typed `new` for each class registered with `Register<T>` (and the other generic
-  registration calls), handed to the new `GeneratedConstructors` API. Where code is not compiled
+  registration calls), handed to the new public `GeneratedConstructors` API
+  (`Register(Type, Func<object[], object>, params Type[])`, `Clear(Type)`). Where code is not compiled
   at run time (IL2CPP), the container uses it in place of `ConstructorInfo.Invoke`; it still
   chooses the constructor, resolves the arguments and wraps a throwing constructor in
   `TargetInvocationException` as before. A type the generator cannot prove equivalent stays on
-  reflection.
+  reflection. Skipped: non-classes, abstract, static and generic types, inaccessible
+  constructors, by-ref/pointer/dynamic/varargs parameters, `[Obsolete]`/`[Experimental]` names,
+  required members, file-local and partial types (or partial bases), names that do not bind to
+  the intended symbol, and a constructor with a parameter that can hold `Type.Missing`.
 
 #### Known inconsistencies
 
