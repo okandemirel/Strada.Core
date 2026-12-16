@@ -171,10 +171,19 @@ namespace Strada.ComparativeBench
             json.Append("]\n");
             File.WriteAllText(Path.Combine(dir, "comparative-results.json"), json.ToString());
 
+#if ENABLE_IL2CPP
+            const string backend = "IL2CPP";
+#else
+            const string backend = "Mono";
+#endif
+            // The Editor is always a debug build, so only a player names its build kind.
+            var runtime = Application.isEditor
+                ? $"Editor/{backend}"
+                : $"Player/{backend} {(UnityEngine.Debug.isDebugBuild ? "Development" : "Release")}";
             var md = new StringBuilder();
             md.AppendLine($"# Comparative benchmark — {DateTime.Now:yyyy-MM-dd HH:mm}");
             md.AppendLine();
-            md.AppendLine($"Unity {Application.unityVersion}, {SystemInfo.processorType} ({SystemInfo.processorCount} cores), {SystemInfo.operatingSystem}, Editor/Mono, batchmode. " +
+            md.AppendLine($"Unity {Application.unityVersion}, {SystemInfo.processorType} ({SystemInfo.processorCount} cores), {SystemInfo.operatingSystem}, {runtime}, batchmode. " +
                           $"Median of interleaved samples (default {CompBench.Samples} after {CompBench.Warmup} warm-ups per candidate; the heavy build and ECS structural rows use 5 after 1–2); ns per operation.");
             md.AppendLine();
             foreach (var domain in Rows.Select(r => r.Domain).Distinct())
