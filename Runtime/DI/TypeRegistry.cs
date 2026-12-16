@@ -43,10 +43,110 @@ namespace Strada.Core.DI
             return meta.Id;
         }
 
+        // A read-only view of _typeCache, keyed by reference identity, for the canonical types
+        // already looked up. A ConcurrentDictionary lookup is, on IL2CPP, three full memory
+        // barriers (each a volatile read compiled to a load plus an out-of-line fence) and
+        // three virtual or interface calls to hash and compare a RuntimeType; a hundred-type
+        // build made one per registration. This table costs one acquire read.
+        //
+        // Copy-on-write: a table (the bucket array and every node reachable from it) is never
+        // written after it is published, and it is published by one release write of _table.
+        // A reader's one Volatile.Read of _table therefore sees every node and field it can
+        // reach, under the CLI model and under IL2CPP's C++ model alike; nodes an older table
+        // shares were published by an earlier release write of _table, ordered before this one.
+        // Writers serialise on _tableLock, copy the bucket array, prepend one node and publish.
+        // A miss, including a type a racing thread is adding right now, falls back to
+        // _typeCache, which stays the one source of TypeMeta instances: this table holds only
+        // what _typeCache returned, so both answer alike for every key.
+        private sealed class Node
+        {
+            internal readonly Type Key;
+            internal readonly TypeMeta Meta;
+            internal readonly Node Next;
+            internal Node(Type key, TypeMeta meta, Node next) { Key = key; Meta = meta; Next = next; }
+        }
+
+        private static Node[] _table = new Node[256];
+        private static int _nodeCount;                       // under _tableLock
+        private static readonly object _tableLock = new object();
+
+        /// <summary>Test hook: lookups that missed the identity table and took the locked path.</summary>
+        internal static int SlowLookupsForTests;
+
         /// <summary>The cached facts of <paramref name="type"/>; created empty on first use, filled lazily.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static TypeMeta MetaOf(Type type) =>
-            _typeCache.TryGetValue(type, out var meta) ? meta : _typeCache.GetOrAdd(type, static t => new TypeMeta(t));
+        internal static TypeMeta MetaOf(Type type)
+        {
+            var table = Volatile.Read(ref _table);
+            // Identity hash: a RuntimeType's Equals is reference equality, so the type itself
+            // is the key. A null type hashes to 0, misses, and is refused by _typeCache.
+            for (var node = table[RuntimeHelpers.GetHashCode(type) & (table.Length - 1)]; node != null; node = node.Next)
+                if (ReferenceEquals(node.Key, type))
+                    return node.Meta;
+            return MetaOfSlow(type);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static TypeMeta MetaOfSlow(Type type)
+        {
+            Interlocked.Increment(ref SlowLookupsForTests);
+            var meta = _typeCache.TryGetValue(type, out var found) ? found : _typeCache.GetOrAdd(type, static t => new TypeMeta(t));
+            // Only the type the dictionary keeps as its key goes into the table. A Type that is
+            // merely equal to it (a TypeDelegator around it, say) stays with the dictionary,
+            // which holds none of them: the table would keep every such wrapper alive forever.
+            if (!ReferenceEquals(meta.Type, type)) return meta;
+            lock (_tableLock)
+            {
+                var table = _table;
+                int hash = RuntimeHelpers.GetHashCode(type);
+                for (var node = table[hash & (table.Length - 1)]; node != null; node = node.Next)
+                    if (ReferenceEquals(node.Key, type))
+                        return meta;
+
+                Node[] next;
+                if (_nodeCount >= table.Length)
+                {
+                    next = new Node[table.Length * 2];
+                    for (int i = 0; i < table.Length; i++)
+                        for (var node = table[i]; node != null; node = node.Next)
+                        {
+                            int slot = RuntimeHelpers.GetHashCode(node.Key) & (next.Length - 1);
+                            next[slot] = new Node(node.Key, node.Meta, next[slot]);
+                        }
+                }
+                else
+                {
+                    next = (Node[])table.Clone();
+                }
+                int index = hash & (next.Length - 1);
+                next[index] = new Node(type, meta, next[index]);
+                _nodeCount++;
+                Volatile.Write(ref _table, next);
+            }
+            return meta;
+        }
+
+        /// <summary>Test hook: (nodes reachable from the published table, nodes inserted, bucket count).</summary>
+        internal static (int Reachable, int Inserted, int Buckets) TableStateForTests()
+        {
+            lock (_tableLock)
+            {
+                var table = Volatile.Read(ref _table);
+                int reachable = 0;
+                for (int i = 0; i < table.Length; i++)
+                    for (var node = table[i]; node != null; node = node.Next) reachable++;
+                return (reachable, _nodeCount, table.Length);
+            }
+        }
+
+        /// <summary>Test hook: whether the published table itself holds <paramref name="type"/>, never consulting the dictionary.</summary>
+        internal static bool InTableForTests(Type type)
+        {
+            var table = Volatile.Read(ref _table);
+            for (var node = table[RuntimeHelpers.GetHashCode(type) & (table.Length - 1)]; node != null; node = node.Next)
+                if (ReferenceEquals(node.Key, type)) return true;
+            return false;
+        }
 
         internal static int AllocateId()
         {
@@ -103,12 +203,19 @@ namespace Strada.Core.DI
         internal TypeMeta(Type type) { Type = type; }
 
         /// <summary>The type's <see cref="TypeRegistry"/> id (reference types; value types are refused by <see cref="TypeRegistry.GetId(Type)"/>).</summary>
+        // _id and _facts are read with plain loads. On IL2CPP a Volatile.Read is the load plus
+        // an out-of-line full memory barrier, and a registration asked these questions four
+        // times. Neither needs it: each is a single int, a complete answer by itself that
+        // publishes nothing else, written once (racing writers write the same answer, or the
+        // CAS keeps the first), so a reader sees 0, and computes or allocates through the
+        // path that publishes it, or the final value. _plan is a reference to an object with
+        // fields of its own, so it keeps its acquire read.
         internal int Id
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get
             {
-                int id = Volatile.Read(ref _id);
+                int id = _id;
                 return id != 0 ? id : AllocateId();
             }
         }
@@ -137,7 +244,7 @@ namespace Strada.Core.DI
         {
             get
             {
-                int facts = Volatile.Read(ref _facts);
+                int facts = _facts;
                 if (facts != 0) return facts;
                 // ContainsGenericParameters without an IsGenericType guard: an array of an open
                 // generic (List<>[]) and a bare generic parameter are open too, and neither is

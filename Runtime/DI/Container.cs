@@ -629,16 +629,18 @@ namespace Strada.Core.DI
                     continue;
 
                 var plan = PlanOf(registration);
-                var parameters = plan.Parameters;
-                for (int p = 0; p < parameters.Length; p++)
+                var ids = plan.ParameterTypeIds;
+                for (int p = 0; p < ids.Length; p++)
                 {
-                    int depIndex = IndexOfId(plan.ParameterTypeIds[p]);
-                    if (depIndex >= 0 &&
-                        ResolveAlias(byIndex, byIndex[depIndex], implicitSelf).Lifetime == Lifetime.Scoped)
+                    int depIndex = IndexOfId(ids[p]);
+                    if (depIndex < 0) continue;
+                    var dep = byIndex[depIndex];
+                    if (dep.AliasOf != null) dep = ResolveAlias(byIndex, dep, implicitSelf);
+                    if (dep.Lifetime == Lifetime.Scoped)
                     {
                         throw new InvalidOperationException(
                             $"Captive dependency: Singleton '{_registeredTypes[i].Name}' cannot depend on Scoped " +
-                            $"'{parameters[p].ParameterType.Name}'. Register the dependent as Scoped, or the dependency as Singleton.");
+                            $"'{plan.Parameters[p].ParameterType.Name}'. Register the dependent as Scoped, or the dependency as Singleton.");
                     }
                 }
             }
@@ -676,24 +678,29 @@ namespace Strada.Core.DI
             registration.VisitState = 1;
 
             var plan = PlanOf(registration);
-            var parameters = plan.Parameters;
+            var ids = plan.ParameterTypeIds;
 
-            for (int p = 0; p < parameters.Length; p++)
+            for (int p = 0; p < ids.Length; p++)
             {
                 // The one build-time "not registered" check, for every type registration
                 // whichever factory will build it: a generated factory used to skip it, so its
                 // type built cleanly and failed at the first resolve (M01-07). IContainer is
                 // the container's own self registration.
-                int depIndex = IndexOfId(plan.ParameterTypeIds[p]);
+                int depIndex = IndexOfId(ids[p]);
                 if (depIndex < 0)
                 {
-                    var paramType = parameters[p].ParameterType;
+                    var paramType = plan.Parameters[p].ParameterType;
                     if (paramType == typeof(IContainer)) continue;
                     throw MissingDependency(paramType, registration.ImplementationType);
                 }
 
-                var depReg = ResolveAlias(byIndex, byIndex[depIndex], implicitSelf);
-                if (depReg.Factory == null && depReg.Instance == null)
+                // A dependency already walked to the end (VisitState 2) has nothing left to
+                // report, and the call would return at once: skipped here, where a graph that
+                // shares a dependency among many types meets it once per type. An open one
+                // (VisitState 1) is still entered, which is what reports the cycle.
+                var depReg = byIndex[depIndex];
+                if (depReg.AliasOf != null) depReg = ResolveAlias(byIndex, depReg, implicitSelf);
+                if (depReg.VisitState != 2 && depReg.Factory == null && depReg.Instance == null)
                     DetectCycle(byIndex, implicitSelf, depReg.ServiceType, depReg);
             }
 
@@ -1202,7 +1209,11 @@ namespace Strada.Core.DI
             // (ValidateOnBuild) rejects it at Build(); with validation off the same error is
             // thrown here, at the first resolve.
             private readonly Type _missing;
-            private volatile bool _guarded;
+            // Read and written with Volatile everywhere except the constructor. It was a volatile
+            // field, which made the constructor's store a full memory barrier on IL2CPP (one per
+            // type registration per build); the object is not yet reachable from another thread
+            // there, and the container that holds it is published after it is built.
+            private bool _guarded;
             // The compiled call, once the guard is down and the type has one: the whole
             // steady-state path is this field and the call.
             private Func<IIndexResolver, ActivatorArgs, object> _fast;
@@ -1253,13 +1264,13 @@ namespace Strada.Core.DI
             private object InvokeSlow(IIndexResolver resolver)
             {
                 if (_missing != null) throw MissingDependency(_missing, _implType);
-                if (!_guarded) return Construct(resolver);
+                if (!Volatile.Read(ref _guarded)) return Construct(resolver);
 
                 var active = EnterConstruction(this, _implType);
                 object instance;
                 try { instance = Construct(resolver); }
                 finally { active.RemoveAt(active.Count - 1); }
-                _guarded = false;
+                Volatile.Write(ref _guarded, false);
                 return instance;
             }
 
@@ -1268,7 +1279,7 @@ namespace Strada.Core.DI
                 var activator = _plan.Activator;
                 if (activator != null)
                 {
-                    if (!_guarded) { _fast = activator; _args = null; }
+                    if (!Volatile.Read(ref _guarded)) { _fast = activator; _args = null; }
                     return activator(resolver, this);
                 }
                 int count = _plan.Parameters.Length;

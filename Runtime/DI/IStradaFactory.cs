@@ -49,10 +49,16 @@ namespace Strada.Core.DI
         private static readonly System.Collections.Generic.Dictionary<Type, Func<IContainer, object>> ByType = new System.Collections.Generic.Dictionary<Type, Func<IContainer, object>>();
         private static readonly object Lock = new object();
 
-        private static volatile int _count;
+        // Not volatile: every registration of a build reads it, and on IL2CPP a volatile read is
+        // the load plus an out-of-line full memory barrier. It only says whether taking the lock
+        // can find anything. A non-zero count, stale or not, leads into the lock, which answers
+        // exactly; zero is what a project without generated factories always reads. A factory
+        // set on another thread while this one builds was already a race with or without the
+        // barrier, which orders reads and does not make another thread's write arrive sooner.
+        private static int _count;
 
-        internal static void Set(Type type, Func<IContainer, object> factory) { lock (Lock) { ByType[type] = factory; _count = ByType.Count; } }
-        internal static void Remove(Type type) { lock (Lock) { ByType.Remove(type); _count = ByType.Count; } }
+        internal static void Set(Type type, Func<IContainer, object> factory) { lock (Lock) { ByType[type] = factory; Volatile.Write(ref _count, ByType.Count); } }
+        internal static void Remove(Type type) { lock (Lock) { ByType.Remove(type); Volatile.Write(ref _count, ByType.Count); } }
         internal static bool TryGet(Type type, out Func<IContainer, object> factory)
         {
             // A project without generated factories (or a test) pays no lock per registration.
