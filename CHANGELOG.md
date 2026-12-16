@@ -93,15 +93,23 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   type it resolved a few times. The cache lives as long as the type's other per-type data
   (`ConstructorPlan`), i.e. for the process. Where code can be emitted (Editor, Mono players)
   the call is written as IL through a `DynamicMethod`, which costs a fraction of
-  `Expression.Compile`'s time and garbage; IL2CPP, and any runtime that refuses to emit, keep
-  the expression path.
+  `Expression.Compile`'s time and garbage.
+- **IL2CPP DI: no interpreted activator.** On a backend without dynamic code (IL2CPP, or a
+  runtime that reports it cannot compile dynamic code) a factory never tiers up: a compiled
+  expression there runs in the `System.Linq.Expressions` interpreter, which is slower than the
+  reflection it would replace. Construction stays on `ConstructorInfo.Invoke` with one reused
+  argument array per factory; the array is taken atomically, cleared after the call and put
+  back, so re-entrant and concurrent constructions use their own. Mono and the Editor keep the
+  IL-emit tier-up.
 - **Behaviour change: a constructor that throws now always surfaces as
   `TargetInvocationException`**, with the constructor's original exception as `InnerException`.
   Before, this was true only for a type's first few constructions in a container (the
   reflective ones, and every singleton); once a transient had been resolved often enough in
   one container to get its compiled factory, the original exception came through unwrapped.
   Code that catches the constructor's own exception type around `Resolve` should catch
-  `TargetInvocationException` and inspect `InnerException`.
+  `TargetInvocationException` and inspect `InnerException`. Constructors registered inside a
+  scope (`CreateScope(Action<IScopeBuilder>)`) now follow the same rule on the compiled path
+  too; before, a scope's compiled factory let the original exception through unwrapped.
 - **Container build indexes registrations by type id.** `ContainerBuilder` keeps its
   registrations in a list instead of a `Type`-keyed dictionary, and the container's own
   type-id table makes the last registration of a key win, in the first one's position, as
@@ -121,6 +129,11 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   terminator per handler, and goes straight to the handler when there is one.
   `Publish` reinterprets the channel slot instead of a type check, and the observer hook is
   off the path entirely when no observer is attached.
+- **EventBus publish on IL2CPP takes no barrier reads.** IL2CPP compiles every volatile read to
+  a load plus a full fence. A publish now reads the observer plainly, moves observed publishes
+  out of line, and delivers through a present channel without reading the disposed flag:
+  `Dispose` clears every channel under the same lock that sets the flag, and `Subscribe`
+  re-checks the flag under that lock.
 - **Two-component parallel jobs.** When both storages share a dense entity order
   (`ComponentStorage.IsAlignedWith`), `ComponentJobParallelAligned` indexes both arrays
   directly instead of looking the second component up per entity. **Registering the aligned
@@ -141,6 +154,13 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
 
 #### Tooling
 
+- Comparative benchmark: the `comparative-results.md` header reports the real platform and
+  backend (Editor or Player; Mono or IL2CPP; Development or Release for a player) instead of
+  a fixed "Editor/Mono".
+- `BridgePerformanceTests.Benchmark_ViewPool_SpawnDespawn`: the untimed reset replaces its
+  pool roots with `DestroyImmediate` instead of `Object.Destroy`, which waited for the end of
+  the frame and let about 10k objects pile up under the shared root. The timed bodies and the
+  bound are unchanged.
 - CI: script gates (57 scenarios), generator DLL verification, Unity-free tests, naming gate
   (`Tools/ci/naming-gate.sh`), whitespace format on the play-through sources; Unity job on
   dispatch or `vars.STRADA_UNITY_CI`.
