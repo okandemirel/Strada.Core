@@ -176,14 +176,14 @@ namespace Strada.Core.DI
             }
 
             var parameters = plan.Parameters;
-            if (parameters.Length == 0) return plan.Constructor.Invoke(null);
+            if (parameters.Length == 0) return plan.Construct(null);
             // One spare argument array per type, taken out of the field for the call so that a
             // concurrent or re-entered construction uses its own (as the container's TypeFactory
             // does); dropped if the construction throws.
             var args = Interlocked.Exchange(ref _args, null) ?? new object[parameters.Length];
             for (int i = 0; i < args.Length; i++)
                 args[i] = scope.ResolveDependency(plan.ParameterTypeIds[i], parameters[i].ParameterType, typeof(T));
-            var instance = plan.Constructor.Invoke(args);
+            var instance = plan.Construct(args);
             for (int i = 0; i < args.Length; i++) args[i] = null;
             Volatile.Write(ref _args, args);
             return instance;

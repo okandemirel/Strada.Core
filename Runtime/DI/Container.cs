@@ -1286,7 +1286,7 @@ namespace Strada.Core.DI
                 object instance;
                 if (count == 0)
                 {
-                    instance = _plan.Constructor.Invoke(null);
+                    instance = _plan.Construct(null);
                 }
                 else
                 {
@@ -1303,7 +1303,7 @@ namespace Strada.Core.DI
                         int index = Indices[Offset + i];
                         args[i] = index < 0 ? Constants[i] : resolver.ResolveByIndex(index);
                     }
-                    instance = _plan.Constructor.Invoke(args);
+                    instance = _plan.Construct(args);
                     // Not kept alive by the spare array.
                     for (int i = 0; i < count; i++) args[i] = null;
                     Volatile.Write(ref _args, args);
@@ -1374,8 +1374,48 @@ namespace Strada.Core.DI
             internal static ConstructorPlan Create(Type type)
             {
                 var ctor = FindBestConstructor(type);
-                return new ConstructorPlan(type, ctor, ctor.GetParameters(),
+                var plan = new ConstructorPlan(type, ctor, ctor.GetParameters(),
                     type.IsDefined(typeof(Strada.Core.DI.Attributes.TrackTransientDisposalAttribute), inherit: true));
+                return plan;
+            }
+
+            // The source-generated call of this plan's constructor (GeneratedConstructors), used
+            // wherever the constructor would otherwise be called through ConstructorInfo.Invoke.
+            private Func<object[], object> _generated;
+
+            /// <summary>The generated constructor call, or null: reflection then calls the constructor.</summary>
+            internal Func<object[], object> Generated
+            {
+                [MethodImpl(MethodImplOptions.AggressiveInlining)]
+                get => Volatile.Read(ref _generated);
+            }
+
+            /// <summary>
+            /// Takes <paramref name="entry"/>'s call only when its parameter types are exactly this
+            /// constructor's: no two constructors of a type share them, so the call is to the very
+            /// constructor <see cref="FindBestConstructor"/> chose. Anything else (null included)
+            /// leaves the constructor to reflection.
+            /// </summary>
+            internal void UseGeneratedConstructor(GeneratedConstructorTable.Entry entry)
+            {
+                bool same = entry != null && entry.ParameterTypes.Length == Parameters.Length;
+                for (int i = 0; same && i < Parameters.Length; i++)
+                {
+                    var parameterType = Parameters[i].ParameterType;
+                    // A parameter that can hold Type.Missing stays on reflection: Invoke reads that
+                    // value as "use the default" (or refuses it), a typed call would pass it on.
+                    // Decided here, once, so the call itself checks no argument.
+                    same = entry.ParameterTypes[i] == parameterType && !parameterType.IsAssignableFrom(typeof(System.Reflection.Missing));
+                }
+                Volatile.Write(ref _generated, same ? entry.Construct : null);
+            }
+
+            /// <summary>The constructor call with <paramref name="args"/> (null for none): the generated one when there is one, else reflection's.</summary>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal object Construct(object[] args)
+            {
+                var generated = Volatile.Read(ref _generated);
+                return generated != null ? generated(args ?? Array.Empty<object>()) : Constructor.Invoke(args);
             }
 
             // Constructions of this type through reflection, in any container, and the compiled

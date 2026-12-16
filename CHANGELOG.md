@@ -143,6 +143,22 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   the default batch size is fixed at 64 (an adaptive size measured 3x slower).
 - **`SubscriptionToken`** gained a two-state constructor so a token that needs a subscriber and
   its channel no longer allocates a closure.
+- **Generated constructor calls for plain registrations.** The source generator emits, per
+  assembly, a typed `new` for each class registered with `Register<T>` (and the other generic
+  registration calls), handed to the new `GeneratedConstructors` API. Where code is not compiled
+  at run time (IL2CPP), the container uses it in place of `ConstructorInfo.Invoke`; it still
+  chooses the constructor, resolves the arguments and wraps a throwing constructor in
+  `TargetInvocationException` as before. A type the generator cannot prove equivalent stays on
+  reflection.
+
+#### Known inconsistencies
+
+- **`[AutoRegister]` types surface a constructor's exception unwrapped.** Their generated
+  factory (`DirectFactory`) calls the constructor directly, so a throwing constructor surfaces
+  its own exception, while a type built by reflection, or by a generated constructor call,
+  surfaces it as a `TargetInvocationException` with the original as `InnerException`. This
+  predates the generated constructor calls and is left as is; it is pinned by
+  `GeneratedConstructorTests.AnAutoRegisteredType_KeepsItsGeneratedFactory_WhichSurfacesTheConstructorsExceptionUnwrapped`.
 
 #### Documentation
 

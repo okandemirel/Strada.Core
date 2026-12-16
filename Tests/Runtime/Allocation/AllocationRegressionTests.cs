@@ -173,6 +173,11 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
             var plan = typeof(Container).GetNestedType("ConstructorPlan", System.Reflection.BindingFlags.NonPublic);
             var simulate = plan.GetField("SimulateNoDynamicCodeForTests", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
             simulate.SetValue(null, true);
+            // These types are registered with a plain Register<T>, so the generator gave them a
+            // constructor call that replaces ConstructorInfo.Invoke (Faz 12). This test is about
+            // the reflection path, which a type the generator skips still takes: the generated
+            // calls are cleared for its duration. The generated path has its own test below.
+            GeneratedCalls("Reset");
             try
             {
                 var builder = new ContainerBuilder();
@@ -222,6 +227,55 @@ namespace Strada.Core.Tests.Tests.Runtime.Allocation
                     "a container resolve on reflection: the objects and nothing per call besides");
                 Assert.That(CountAllocations(ScopeResolved), NUnit.Framework.Is.EqualTo(CountAllocations(ScopeByHand)),
                     "a scope registration on reflection: the same");
+            }
+            finally
+            {
+                simulate.SetValue(null, false);
+                GeneratedCalls("Initialize");
+            }
+        }
+
+        // The constructor calls the generator emitted for this assembly's plain registrations.
+        private static void GeneratedCalls(string method)
+        {
+            var generated = System.Linq.Enumerable.Single(typeof(AllocationRegressionTests).Assembly.GetTypes(),
+                t => t.Namespace != null && t.Namespace.StartsWith("StradaGeneratedConstructors_", StringComparison.Ordinal) && t.Name == "Calls");
+            generated.GetMethod(method, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).Invoke(null, null);
+        }
+
+        [Test]
+        public void WithoutCompiledDynamicCode_AGeneratedConstructorCall_AllocatesOnlyTheObjects()
+        {
+            // The same graph on the path an IL2CPP player takes for a plainly registered type:
+            // the generated constructor call, fed the container's reused argument array. Nothing
+            // but the objects themselves, not even what ConstructorInfo.Invoke allocates.
+            var plan = typeof(Container).GetNestedType("ConstructorPlan", System.Reflection.BindingFlags.NonPublic);
+            var simulate = plan.GetField("SimulateNoDynamicCodeForTests", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            simulate.SetValue(null, true);
+            GeneratedCalls("Initialize");
+            try
+            {
+                var builder = new ContainerBuilder();
+                builder.Register<ReflectedLeaf>(Lifetime.Transient);
+                builder.Register<ReflectedMiddle>(Lifetime.Transient);
+                builder.Register<ReflectedTop>(Lifetime.Transient);
+                using var container = builder.Build();
+                using var scope = container.CreateScope(s => s.Register<ReflectedScopeLocal>(Lifetime.Transient));
+                Assert.That(plan.GetProperty("Generated", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+                        .GetValue(plan.GetMethod("For", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static).Invoke(null, new object[] { typeof(ReflectedTop) })),
+                    NUnit.Framework.Is.Not.Null, "precondition: ReflectedTop has a generated constructor call");
+
+                const int resolves = 16;
+                void Resolved() { for (int i = 0; i < resolves; i++) BenchmarkSink.Consume(container.Resolve<ReflectedTop>()); }
+                void ScopeResolved() { for (int i = 0; i < resolves; i++) BenchmarkSink.Consume(scope.Resolve<ReflectedScopeLocal>()); }
+                BenchmarkSink.Prime(Resolved);
+                BenchmarkSink.Prime(ScopeResolved);
+
+                int resolved = CountAllocations(Resolved);
+                if (resolved == 0)
+                    Assert.Ignore("the GC.Alloc recorder does not see allocations on this runtime");
+                Assert.That(resolved, NUnit.Framework.Is.EqualTo(4 * resolves), "four objects per resolve and nothing else");
+                Assert.That(CountAllocations(ScopeResolved), NUnit.Framework.Is.EqualTo(2 * resolves), "two objects per scope resolve and nothing else");
             }
             finally { simulate.SetValue(null, false); }
         }

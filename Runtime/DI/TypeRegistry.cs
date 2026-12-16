@@ -148,6 +148,10 @@ namespace Strada.Core.DI
             return false;
         }
 
+        /// <summary>The constructor plan of <paramref name="type"/> if one was already made, else null; creates nothing.</summary>
+        internal static Container.ConstructorPlan PlanIfKnown(Type type) =>
+            _typeCache.TryGetValue(type, out var meta) ? meta.PlanIfKnown : null;
+
         internal static int AllocateId()
         {
             // Reserve with a CAS rather than an unconditional Increment: a plain Increment advances
@@ -268,9 +272,10 @@ namespace Strada.Core.DI
             {
                 var plan = Volatile.Read(ref _plan);
                 if (plan != null) return plan;
-                // Idempotent: two racing threads build equal plans and the first one published is kept.
+                // Idempotent: two racing threads build equal plans and the first one published is
+                // kept. Published under the generated-call table's lock, with its call attached.
                 plan = Container.ConstructorPlan.Create(Type);
-                return Interlocked.CompareExchange(ref _plan, plan, null) ?? plan;
+                return GeneratedConstructorTable.Publish(Type, ref _plan, plan);
             }
         }
     }

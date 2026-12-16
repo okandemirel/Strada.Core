@@ -53,6 +53,7 @@
     <Compile Include="../SourceGenerationECS~/EntityQueryGenerator.cs" Link="EntityQueryGenerator.cs" />
     <Compile Include="../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="StradaFactoryGenerator.cs" />
     <Compile Include="../SourceGenerationECS~/JobRegistrationGenerator.cs" Link="JobRegistrationGenerator.cs" />
+    <Compile Include="../SourceGenerationECS~/RegistrationConstructorGenerator.cs" Link="RegistrationConstructorGenerator.cs" />
     <!--
       There was a third generator, SourceGenerationDI~/StradaDISourceGenerator.cs. It has
       been deleted rather than wired in. It triggered on "Strada.Core.DI.StradaServiceAttribute",
