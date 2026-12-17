@@ -229,19 +229,37 @@ namespace Strada.Core.Editor.Templates
         /// </summary>
         /// <param name="folderPath">The folder path to analyze.</param>
         /// <returns>The suggested namespace based on folder structure.</returns>
+        /// <remarks>
+        /// The enclosing .asmdef's rootNamespace wins when it declares one, as Unity's own
+        /// script templates do (M06-16); otherwise the namespace is built from the folders.
+        /// </remarks>
         public static string ExtractNamespace(string folderPath)
         {
             if (string.IsNullOrEmpty(folderPath))
                 return "MyNamespace";
 
+            if (ModuleGenerator.Pipeline.Steps.AssemblyDefStep.TryReadEnclosingAsmdef(folderPath, out _, out var rootNamespace) &&
+                CodeGen.CSharpIdentifier.IsValidNamespace(rootNamespace, out _))
+            {
+                return rootNamespace;
+            }
+
             folderPath = string.Join("/", NormalizePath(folderPath));
 
-            var prefixes = new[] { "Assets/", "Packages/", "Scripts/" };
+            // The prefix itself is a folder too: "Assets" alone used to survive the
+            // "Assets/" test and become `namespace Assets` (M06-16).
+            var prefixes = new[] { "Assets", "Packages", "Scripts" };
             foreach (var prefix in prefixes)
             {
-                if (folderPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                if (folderPath.Equals(prefix, StringComparison.OrdinalIgnoreCase))
                 {
-                    folderPath = folderPath.Substring(prefix.Length);
+                    folderPath = string.Empty;
+                    break;
+                }
+
+                if (folderPath.StartsWith(prefix + "/", StringComparison.OrdinalIgnoreCase))
+                {
+                    folderPath = folderPath.Substring(prefix.Length + 1);
                     break;
                 }
             }

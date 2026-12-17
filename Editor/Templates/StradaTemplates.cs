@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Text;
-using System.Text.RegularExpressions;
 using UnityEditor;
 using UnityEngine;
 
@@ -13,20 +12,17 @@ namespace Strada.Core.Editor.Templates
     /// </summary>
     public static class StradaTemplates
     {
-        // The class name is interpolated verbatim into both the generated C# source and the
-        // output file name, so anything that is not a bare C# identifier either produces a
-        // file that cannot compile ("New System") or escapes the folder ("../../evil").
-        private static readonly Regex ValidClassNameRegex =
-            new Regex(@"^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.Compiled);
-
         /// <summary>
         /// Returns true if <paramref name="className"/> is a bare C# identifier and is therefore
         /// safe to interpolate into generated source and into a file name.
         /// </summary>
-        public static bool IsValidClassName(string className)
-        {
-            return !string.IsNullOrEmpty(className) && ValidClassNameRegex.IsMatch(className);
-        }
+        /// <remarks>
+        /// The class name is interpolated verbatim into both the generated C# source and the
+        /// output file name, so anything that is not a bare C# identifier either produces a
+        /// file that cannot compile ("New System", "class") or escapes the folder ("../../evil").
+        /// The keyword check is new (M06-68): the generic template emits the name unchanged.
+        /// </remarks>
+        public static bool IsValidClassName(string className) => CodeGen.CSharpIdentifier.IsValid(className);
 
         /// <summary>
         /// Generates an ISystem implementation template.
@@ -234,7 +230,7 @@ namespace Strada.Core.Editor.Templates
         /// </summary>
         public static string GenerateConfig(string className, string namespaceName)
         {
-            if (!className.StartsWith("CD_"))
+            if (!className.StartsWith("CD_", StringComparison.Ordinal))
                 className = "CD_" + className;
 
             var usings = UsingStatementGenerator.GenerateUsingBlock(
@@ -248,8 +244,13 @@ namespace Strada.Core.Editor.Templates
             sb.AppendLine("    /// <summary>");
             sb.AppendLine("    /// Configuration data asset.");
             sb.AppendLine("    /// </summary>");
-            sb.AppendLine($"    [CreateAssetMenu(fileName = \"{className}\", menuName = \"Strada/Config/{className.Replace("CD_", "")}\")]");
-            sb.AppendLine($"    public class {className} : ScriptableObject");
+            // Only the leading prefix is dropped from the menu path: Replace("CD_", "") also
+            // removed any CD_ inside the name (M06-68).
+            var menuName = className.Substring("CD_".Length);
+            sb.AppendLine($"    [CreateAssetMenu(fileName = \"{className}\", menuName = \"Strada/Config/{menuName}\")]");
+            // ConfigData, not ScriptableObject: hot reload watches only ConfigData assets
+            // named CD_, so a config made from this menu was never reloaded (M06-14).
+            sb.AppendLine($"    public class {className} : ConfigData");
             sb.AppendLine("    {");
             sb.AppendLine("        [Header(\"Configuration\")]");
             sb.AppendLine("        [SerializeField] private int _value = 0;");
@@ -379,6 +380,20 @@ namespace Strada.Core.Editor.Templates
             string className,
             string folderPath)
         {
+            return CreateFileFromTemplate(templateType, className, folderPath, null);
+        }
+
+        /// <summary>
+        /// Creates a file from a template at the specified path, in
+        /// <paramref name="namespaceName"/>; null or empty derives the namespace from the
+        /// folder, as the three-argument overload does.
+        /// </summary>
+        public static bool CreateFileFromTemplate(
+            TemplateContextDetector.TemplateType templateType,
+            string className,
+            string folderPath,
+            string namespaceName)
+        {
             // Validate at the API boundary rather than trusting the UI: this is public and is
             // also reached from StradaContextMenus, and className is a sink for both the emitted
             // source and the file path.
@@ -392,7 +407,20 @@ namespace Strada.Core.Editor.Templates
 
             try
             {
-                var namespaceName = TemplateContextDetector.ExtractNamespace(folderPath);
+                if (string.IsNullOrEmpty(folderPath))
+                {
+                    Debug.LogError("[Strada] No folder to create the template in.");
+                    return false;
+                }
+
+                if (string.IsNullOrEmpty(namespaceName))
+                    namespaceName = TemplateContextDetector.ExtractNamespace(folderPath);
+                else if (!CodeGen.CSharpIdentifier.IsValidNamespace(namespaceName, out var badSegment))
+                {
+                    Debug.LogError($"[Strada] Invalid namespace '{namespaceName}': '{badSegment}' is not a C# identifier.");
+                    return false;
+                }
+
                 var code = GenerateTemplate(templateType, className, namespaceName);
 
                 var fileName = GetFileNameForTemplate(templateType, className);

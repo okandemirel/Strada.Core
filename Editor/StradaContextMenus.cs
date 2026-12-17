@@ -72,11 +72,14 @@ namespace Strada.Core.Editor
                 controllersPath = folderPath;
             }
 
+            // The controller goes in its view's namespace; this was computed and then dropped,
+            // so the controller got a namespace derived from the folder instead (M06-16).
             var namespaceName = target.GetType().Namespace ?? "Game";
             StradaTemplates.CreateFileFromTemplate(
                 TemplateContextDetector.TemplateType.Controller,
                 controllerName,
-                controllersPath ?? "Assets");
+                controllersPath ?? "Assets",
+                namespaceName);
             
             Debug.Log($"[Strada] Generated controller: {controllerName}");
         }
