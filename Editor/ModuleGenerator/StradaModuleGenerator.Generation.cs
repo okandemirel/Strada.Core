@@ -52,6 +52,11 @@ namespace Strada.Core.Editor.ModuleGenerator
 
                 _moduleDefinition.Reset();
                 _generationState = GenerationState.Idle;
+
+                // The new module belongs in the parent tree and in the "already exists" check
+                // now, not after the next manual Refresh (M06-75).
+                RefreshExistingModules();
+                MarkValidationDirty();
             }
             else
             {

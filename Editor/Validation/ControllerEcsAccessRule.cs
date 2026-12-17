@@ -5,6 +5,7 @@ using System.Reflection;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
 using Strada.Core.Patterns;
+using Strada.Core.Patterns.Interfaces;
 
 namespace Strada.Core.Editor.Validation
 {
@@ -18,19 +19,11 @@ namespace Strada.Core.Editor.Validation
         public string RuleName => "Controller ECS Access";
         public string Description => "Controllers should not directly access EntityManager or World; use the Sync layer instead";
 
+        // Matched by type, never by simple name: a game's own class called World is not the
+        // ECS world (M06-26). The ECS namespace check below covers the rest of the internals.
         private static readonly Type[] ForbiddenTypes = new[]
         {
             typeof(EntityManager),
-            typeof(Entity),
-        };
-
-        private static readonly string[] ForbiddenTypeNames = new[]
-        {
-            "EntityManager",
-            "World",
-            "ComponentStore",
-            "SparseSet",
-            "EntityQuery"
         };
 
         public bool AppliesTo(Type type)
@@ -43,7 +36,9 @@ namespace Strada.Core.Editor.Validation
             if (type.Assembly == typeof(Controller).Assembly)
                 return false;
 
-            return typeof(Controller).IsAssignableFrom(type);
+            // IController as well as the base class: a class implementing the interface
+            // directly is a controller too, and was never looked at (M06-63).
+            return typeof(Controller).IsAssignableFrom(type) || typeof(IController).IsAssignableFrom(type);
         }
 
         public IEnumerable<ValidationIssue> Validate(Type type)
@@ -75,6 +70,23 @@ namespace Strada.Core.Editor.Validation
                         ValidationSeverity.Warning,
                         $"Controller '{type.Name}' has property '{prop.Name}' of ECS type '{prop.PropertyType.Name}'",
                         "Use EntityMediator or EventBus to interact with ECS instead of direct access");
+                }
+            }
+
+            // GetMethods never returns constructors, and constructor injection is exactly how an
+            // EntityManager would arrive (M06-26). Method bodies are not inspected: that takes
+            // IL reading, which this reflection-only rule does not do.
+            foreach (var ctor in type.GetConstructors(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                foreach (var param in ctor.GetParameters())
+                {
+                    if (IsEcsType(param.ParameterType))
+                    {
+                        yield return new ValidationIssue(
+                            ValidationSeverity.Warning,
+                            $"Controller '{type.Name}' constructor has parameter '{param.Name}' of ECS type '{param.ParameterType.Name}'",
+                            "Use EntityMediator or EventBus to interact with ECS instead of direct access");
+                    }
                 }
             }
 
@@ -118,9 +130,10 @@ namespace Strada.Core.Editor.Validation
                     return true;
             }
 
-            var typeName = type.Name;
-            if (ForbiddenTypeNames.Contains(typeName))
-                return true;
+            // An Entity is a handle, not ECS internals: Base itself hands controllers
+            // CreateEntity() and DestroyEntity(Entity) (M06-26).
+            if (type == typeof(Entity))
+                return false;
 
             if (type.Namespace != null &&
                 type.Namespace.Contains("Strada.Core.ECS") &&

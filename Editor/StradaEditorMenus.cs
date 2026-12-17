@@ -203,7 +203,7 @@ namespace Strada.Core.Editor
         [MenuItem(MenuRoot + "Settings/Hot Reload (Experimental)/Open Settings...", priority = 320)]
         private static void OpenHotReloadSettings()
         {
-            SettingsService.OpenProjectSettings(HotReloadSettingsProvider.SettingsPath);
+            SettingsService.OpenUserPreferences(HotReloadSettingsProvider.SettingsPath);
         }
 
         [MenuItem(MenuRoot + "Documentation/Open Local Docs", priority = 200)]

@@ -373,7 +373,8 @@ health.Value = 50; // Should log
 
 // 2. Check if using SetWithoutNotify accidentally
 health.SetWithoutNotify(25); // Won't trigger subscribers!
-health.Value = 25; // Will trigger subscribers
+health.Value = 25; // Won't trigger either: the value is already 25 (see 3.)
+health.Notify();   // Pushes the current value (25) to every subscriber
 
 // 3. Verify same value check
 health.Value = 50;
@@ -506,7 +507,8 @@ Debug.Log($"Allocated: {after - before} bytes");
 ## Hot Reload Issues
 
 > **Experimental.** Hot Reload is an experimental editor feature and is labelled so in its
-> menu (**Strada → Settings → Hot Reload (Experimental)**) and in Project Settings. Its
+> menu (**Strada → Settings → Hot Reload (Experimental)**) and in Preferences (the switches
+> are stored per user in EditorPrefs, so they apply to every project on the machine). Its
 > limits today:
 >
 > - It watches only `ConfigData` assets whose name starts with `CD_`, saved during Play

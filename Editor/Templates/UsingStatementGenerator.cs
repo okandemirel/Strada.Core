@@ -279,7 +279,9 @@ namespace Strada.Core.Editor.Templates
                 result.AddRange(items);
             }
 
-            return string.Join("\n", result);
+            // The platform newline, like the AppendLine calls the block is embedded with: "\n"
+            // here gave Windows users files with mixed line endings (M06-68).
+            return string.Join(Environment.NewLine, result);
         }
 
         /// <summary>

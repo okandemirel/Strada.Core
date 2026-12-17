@@ -59,7 +59,7 @@ The Strada Module Generator is a powerful editor tool that creates complete modu
 
 - **Menu:** `Strada > Module Generator`
 - **Context Menu:** Right-click in Project → `Create > Strada > New Module Here`
-- **Shortcut:** `Ctrl+Enter` to generate (when window is focused)
+- **Shortcut:** `Ctrl+Enter` (`Cmd+Enter` on macOS) to generate (when window is focused)
 
 ### Module Types
 
@@ -123,24 +123,29 @@ Assets/Modules/PlayerModule/
 │   │   └── PlayerSystem.cs
 │   ├── Components/
 │   │   └── PlayerComponent.cs
-│   └── Data/
-│       ├── UnityObjects/
-│       │   └── CD_Player.cs
-│       └── ValueObjects/
-│           └── PlayerConfig.cs
-├── Editor/
-│   └── Player.Editor.asmdef
+│   ├── Data/
+│   │   ├── UnityObjects/
+│   │   │   └── CD_Player.cs
+│   │   └── ValueObjects/
+│   │       └── PlayerConfig.cs
+│   ├── Editor/
+│   │   └── Player.Editor.asmdef
+│   └── PlayerModuleConfig.cs
 ├── Tests/
 │   ├── Runtime/
+│   │   ├── Player.Tests.asmdef
 │   │   └── PlayerTests.cs
-│   ├── Editor/
-│   │   └── PlayerEditorTests.cs
-│   └── Player.Tests.asmdef
+│   └── Editor/
+│       ├── Player.Editor.Tests.asmdef
+│       └── PlayerEditorTests.cs
 ├── Resources/
 ├── Prefabs/
-├── PlayerModuleConfig.cs
 └── Player.asmdef
 ```
+
+Folders come from the project's directory layout config (`Assets/Editor/StradaDirectoryConfig.asset`);
+the tree above is the default layout with every code component ticked. The ModuleConfig asset
+itself is created under `Resources/Configs/` after the scripts compile.
 
 ### Post-Generation Options
 
@@ -160,9 +165,10 @@ Assets/Modules/PlayerModule/
    - ✓ Service
    - ✓ Controller
    - ✓ ConfigData
+   - ✓ ValueObject (`CD_Player` derives from `ConfigData<PlayerConfig>`, so ConfigData needs it)
    - ✓ ModuleConfig
    - ✓ Assembly Definition
-5. Click **Create Module** (or `Ctrl+Enter`)
+5. Click **Create Module** (or `Ctrl+Enter` / `Cmd+Enter`)
 
 ### Example: Creating a Sub-Module
 

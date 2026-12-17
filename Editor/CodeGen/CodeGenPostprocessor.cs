@@ -11,8 +11,13 @@ namespace Strada.Core.Editor.CodeGen
     public class CodeGenPostprocessor : AssetPostprocessor
     {
         private static bool _isProcessing;
-        private static double _lastProcessTime;
-        private const double DEBOUNCE_SECONDS = 0.5;
+
+        // Changes seen since the last generation, merged into one delayed run. This replaced a
+        // 0.5 s debounce that returned early and never re-queued, so a batch imported soon
+        // after a generation was dropped rather than delayed (M10-105).
+        private static bool _pendingModuleConfig;
+        private static bool _pendingSystemClass;
+        private static bool _scheduled;
 
         /// <summary>
         /// Called when assets are imported, deleted, or moved.
@@ -24,9 +29,6 @@ namespace Strada.Core.Editor.CodeGen
             string[] movedFromAssetPaths)
         {
             if (_isProcessing || !StradaCodeGenSettings.AutoRegenEnabled)
-                return;
-
-            if (EditorApplication.timeSinceStartup - _lastProcessTime < DEBOUNCE_SECONDS)
                 return;
 
             // deletedAssets is deliberately not concatenated here: those paths no longer exist on
@@ -97,8 +99,24 @@ namespace Strada.Core.Editor.CodeGen
 
             if (shouldRegenerate)
             {
-                EditorApplication.delayCall += () => TriggerCodeGeneration(moduleConfigChanged, systemClassChanged);
+                _pendingModuleConfig |= moduleConfigChanged;
+                _pendingSystemClass |= systemClassChanged;
+                if (!_scheduled)
+                {
+                    _scheduled = true;
+                    EditorApplication.delayCall += RunPending;
+                }
             }
+        }
+
+        private static void RunPending()
+        {
+            _scheduled = false;
+            var moduleConfigChanged = _pendingModuleConfig;
+            var systemClassChanged = _pendingSystemClass;
+            _pendingModuleConfig = false;
+            _pendingSystemClass = false;
+            TriggerCodeGeneration(moduleConfigChanged, systemClassChanged);
         }
 
         private static void TriggerCodeGeneration(bool moduleConfigChanged, bool systemClassChanged)
@@ -107,7 +125,6 @@ namespace Strada.Core.Editor.CodeGen
                 return;
 
             _isProcessing = true;
-            _lastProcessTime = EditorApplication.timeSinceStartup;
 
             try
             {
