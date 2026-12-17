@@ -262,11 +262,7 @@ namespace Strada.Core.Editor.Windows
         private string _searchRegexPattern;
         private bool _searchRegexInvalid;
 
-        private static readonly Color InfoRowColor = new Color(0.22f, 0.22f, 0.22f, 0.0f);
-        private static readonly Color InfoRowAltColor = new Color(0.25f, 0.25f, 0.25f, 0.3f);
-        private static readonly Color WarningRowColor = new Color(0.6f, 0.5f, 0.2f, 0.15f);
-        private static readonly Color ErrorRowColor = new Color(0.6f, 0.2f, 0.2f, 0.2f);
-        private static readonly Color DeepRowColor = new Color(0.2f, 0.35f, 0.6f, 0.15f);
+        private static readonly Color InfoRowAltStripe = new Color(0.25f, 0.25f, 0.25f, 0.15f);
 
         [MenuItem("Strada/Log Viewer %#l", priority = 100)]
         [MenuItem("Window/Strada/Log Viewer", priority = 100)]
@@ -318,11 +314,7 @@ namespace Strada.Core.Editor.Windows
             _enabledTypes.Clear();
 
             LogModuleRegistry.EnsureInitialized();
-            var allModules = LogModuleRegistry.GetAllModules();
-            foreach (var module in allModules)
-            {
-                _enabledModules.Add(module);
-            }
+            AddVisibleModules();
 
             _enabledTypes.Add(StradaLogType.Info);
             _enabledTypes.Add(StradaLogType.Warning);
@@ -579,9 +571,11 @@ namespace Strada.Core.Editor.Windows
             GUILayout.Space(4);
             GUILayout.Label(tierLabel, EditorStyles.miniBoldLabel);
 
+            var settings = StradaLogSettings.Instance;
             foreach (var module in modules)
             {
-                DrawFilterModuleToggle(module);
+                if (settings.IsModuleVisible(module))
+                    DrawFilterModuleToggle(module);
             }
         }
 
@@ -656,19 +650,18 @@ namespace Strada.Core.Editor.Windows
             var isSelected = index == _selectedIndex;
             var isAlt = index % 2 == 1;
 
-            Color bgColor;
+            // Row colours come from the Logging settings, which used to be edited there and
+            // never read here (M05-36). Alternate rows keep a light stripe on top.
             if (isSelected)
-                bgColor = new Color(0.24f, 0.49f, 0.91f, 0.6f);
-            else if (entry.IsDeepLog)
-                bgColor = DeepRowColor;
-            else if (entry.Type == StradaLogType.Error || entry.Type == StradaLogType.Exception)
-                bgColor = ErrorRowColor;
-            else if (entry.Type == StradaLogType.Warning)
-                bgColor = WarningRowColor;
+            {
+                EditorGUI.DrawRect(rect, new Color(0.24f, 0.49f, 0.91f, 0.6f));
+            }
             else
-                bgColor = isAlt ? InfoRowAltColor : InfoRowColor;
-
-            EditorGUI.DrawRect(rect, bgColor);
+            {
+                EditorGUI.DrawRect(rect, StradaLogSettings.Instance.GetBackgroundColor(entry));
+                if (isAlt)
+                    EditorGUI.DrawRect(rect, InfoRowAltStripe);
+            }
 
             var x = rect.x + 4;
 
@@ -871,19 +864,14 @@ namespace Strada.Core.Editor.Windows
                 var line = lines[i].Trim();
                 if (string.IsNullOrEmpty(line)) continue;
 
-                int atIndex = line.IndexOf(" (at ", StringComparison.Ordinal);
-                if (atIndex >= 0)
+                if (TrySplitStackTraceLine(line, out var methodPart, out var location))
                 {
                     GUILayout.BeginHorizontal();
 
-                    var methodPart = line.Substring(0, atIndex);
                     GUILayout.Label(methodPart, EditorStyles.miniLabel, GUILayout.ExpandWidth(false));
 
-                    var locationStart = atIndex + 5;
-                    var locationEnd = line.IndexOf(')', locationStart);
-                    if (locationEnd > locationStart)
+                    if (location != null)
                     {
-                        var location = line.Substring(locationStart, locationEnd - locationStart);
                         if (GUILayout.Button(location, Styles.StackTraceLinkStyle, GUILayout.ExpandWidth(false)))
                         {
                             OpenStackTraceLine(location);
@@ -898,6 +886,27 @@ namespace Strada.Core.Editor.Windows
                     GUILayout.Label(line, EditorStyles.miniLabel);
                 }
             }
+        }
+
+        /// <summary>
+        /// Splits a Unity stack-trace line "Method (at path:line)" into the method part and
+        /// the location inside the parentheses. Returns false when the line has no " (at ".
+        /// <paramref name="location"/> is null when no location could be read.
+        /// </summary>
+        internal static bool TrySplitStackTraceLine(string line, out string methodPart, out string location)
+        {
+            methodPart = null;
+            location = null;
+            int atIndex = line.IndexOf(" (at ", StringComparison.Ordinal);
+            if (atIndex < 0) return false;
+
+            methodPart = line.Substring(0, atIndex);
+            var locationStart = atIndex + 5;
+            // The location runs to the line's closing ')': a path may contain ')' itself.
+            var locationEnd = line.LastIndexOf(')');
+            if (locationEnd > locationStart)
+                location = line.Substring(locationStart, locationEnd - locationStart);
+            return true;
         }
 
         private void OpenStackTraceLine(string location)
@@ -982,17 +991,18 @@ namespace Strada.Core.Editor.Windows
                 StradaLogDataProvider.OpenSourceFile(_selectedEntry);
                 e.Use();
             }
-            else if (e.keyCode == KeyCode.C && e.control && _selectedEntry != null)
+            // actionKey: Cmd on macOS, Ctrl elsewhere. e.control never accepted Cmd (M05-90).
+            else if (e.keyCode == KeyCode.C && EditorGUI.actionKey && _selectedEntry != null)
             {
                 CopySelectedToClipboard();
                 e.Use();
             }
-            else if (e.keyCode == KeyCode.K && e.control)
+            else if (e.keyCode == KeyCode.K && EditorGUI.actionKey)
             {
                 ClearLogs();
                 e.Use();
             }
-            else if (e.keyCode == KeyCode.F && e.control)
+            else if (e.keyCode == KeyCode.F && EditorGUI.actionKey)
             {
                 _searchField.SetFocus();
                 e.Use();
@@ -1040,8 +1050,9 @@ namespace Strada.Core.Editor.Windows
 
             menu.AddSeparator("");
 
-            menu.AddItem(new GUIContent("Export/Copy All to Clipboard"), false, ExportAllToClipboard);
-            menu.AddItem(new GUIContent("Export/Save to File..."), false, ExportToFile);
+            // Both export what the filters show; the labels said "All" (M05-77).
+            menu.AddItem(new GUIContent("Export/Copy Shown Entries to Clipboard"), false, ExportAllToClipboard);
+            menu.AddItem(new GUIContent("Export/Save Shown Entries to File..."), false, ExportToFile);
 
             menu.AddSeparator("");
 
@@ -1090,7 +1101,7 @@ namespace Strada.Core.Editor.Windows
         {
             var sb = new StringBuilder();
             sb.AppendLine($"Strada Log Export - {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-            sb.AppendLine($"Total Entries: {_filteredEntries.Count}");
+            sb.AppendLine($"Entries: {_filteredEntries.Count} shown of {_allEntries.Count}");
             sb.AppendLine(new string('-', 80));
             sb.AppendLine();
 
@@ -1110,7 +1121,7 @@ namespace Strada.Core.Editor.Windows
 
             var sb = new StringBuilder();
             sb.AppendLine($"Strada Log Export - {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-            sb.AppendLine($"Total Entries: {_filteredEntries.Count}");
+            sb.AppendLine($"Entries: {_filteredEntries.Count} shown of {_allEntries.Count}");
             sb.AppendLine(new string('=', 80));
             sb.AppendLine();
 
@@ -1128,19 +1139,37 @@ namespace Strada.Core.Editor.Windows
                 sb.AppendLine();
             }
 
-            System.IO.File.WriteAllText(path, sb.ToString());
+            try
+            {
+                System.IO.File.WriteAllText(path, sb.ToString());
+            }
+            catch (Exception ex) when (ex is System.IO.IOException || ex is UnauthorizedAccessException ||
+                                       ex is System.Security.SecurityException)
+            {
+                // An unwritable path threw out of the menu callback (M05-90).
+                EditorUtility.DisplayDialog("Export Logs", $"Could not write {path}:\n{ex.Message}", "OK");
+                return;
+            }
             EditorUtility.RevealInFinder(path);
         }
 
         private void SelectAllModules()
         {
             _enabledModules.Clear();
-            var allModules = LogModuleRegistry.GetAllModules();
-            foreach (var module in allModules)
-            {
-                _enabledModules.Add(module);
-            }
+            AddVisibleModules();
             RefreshFilteredEntries();
+        }
+
+        // The modules the Logging settings show. The window used to enable every module and
+        // never read the settings' visibility (M05-36).
+        private void AddVisibleModules()
+        {
+            var settings = StradaLogSettings.Instance;
+            foreach (var module in LogModuleRegistry.GetAllModules())
+            {
+                if (settings.IsModuleVisible(module))
+                    _enabledModules.Add(module);
+            }
         }
 
         private void DeselectAllModules()
@@ -1275,7 +1304,8 @@ namespace Strada.Core.Editor.Windows
             _allEntries.Add(entry);
 
             // Auto-enable newly discovered modules
-            if (!_enabledModules.Contains(entry.Module) && LogModuleRegistry.IsRegistered(entry.Module))
+            if (!_enabledModules.Contains(entry.Module) && LogModuleRegistry.IsRegistered(entry.Module) &&
+                StradaLogSettings.Instance.IsModuleVisible(entry.Module))
             {
                 _enabledModules.Add(entry.Module);
             }

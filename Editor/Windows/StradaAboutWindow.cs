@@ -242,7 +242,9 @@ namespace Strada.Core.Editor.Windows
             if (Event.current.type == EventType.Repaint)
                 _linkStyle.Draw(rect, label, rect.Contains(Event.current.mousePosition), false, false, false);
 
-            return Event.current.type == EventType.MouseDown && rect.Contains(Event.current.mousePosition);
+            // Left button only: a right- or middle-click opened the link too (M05-90).
+            return Event.current.type == EventType.MouseDown && Event.current.button == 0 &&
+                   rect.Contains(Event.current.mousePosition);
         }
 
         private void OpenDocumentation(string relativePath)
