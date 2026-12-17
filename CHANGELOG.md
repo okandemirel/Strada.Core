@@ -216,6 +216,11 @@ All are additive or fix behaviour that was wrong; no public member was renamed o
   system registry generator orders systems as the runtime does.
 - Bus tooling shows the kind formerly labelled "Command" as "Signal" (`MessageKind` unchanged).
   The System Profiler shortcut has no default binding (it was Alt+F4).
+- The FsCheck property tests (74 tests, `Tests/Properties`) live in their own Editor-only
+  assembly, `Strada.Core.Tests.Properties`; `Strada.Core.Tests` no longer references
+  FsCheck or FSharp.Core and stays on every platform, so the IL2CPP player tests keep running.
+  A project that ships its own editor-only FSharp.Core (Photon Quantum 3.x) no longer breaks
+  the test assembly with CS0012. The property tests now run in EditMode.
 - CI: the Unity jobs assemble the host project under `$RUNNER_TEMP`, and also compile the
   package without `STRADA_PLAYTHROUGH`.
 
