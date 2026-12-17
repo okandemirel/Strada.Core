@@ -6,7 +6,8 @@ namespace Strada.Core.Editor.Utilities
 {
     /// <summary>
     /// Provides keyboard shortcuts for quickly opening Strada editor windows.
-    /// All shortcuts use Alt+F-key combinations to avoid conflicts with Unity defaults.
+    /// The shortcuts use Alt+F-key combinations to avoid conflicts with Unity defaults; the
+    /// System Profiler has none by default, since Alt+F4 closes the application on Windows.
     /// </summary>
     public static class StradaShortcutManager
     {
@@ -19,7 +20,9 @@ namespace Strada.Core.Editor.Utilities
         [Shortcut("Strada/Open Bus Debugger", KeyCode.F3, ShortcutModifiers.Alt)]
         static void OpenBusDebugger() => Windows.BusDebuggerWindow.ShowWindow();
 
-        [Shortcut("Strada/Open System Profiler", KeyCode.F4, ShortcutModifiers.Alt)]
+        // No default binding: Alt+F4 closes the application on Windows (M10-122). The menu
+        // item keeps its own shortcut, and this one can be bound in Edit > Shortcuts.
+        [Shortcut("Strada/Open System Profiler")]
         static void OpenSystemProfiler() => Windows.SystemProfilerWindow.ShowWindow();
 
         [Shortcut("Strada/Open Time Machine", KeyCode.F5, ShortcutModifiers.Alt)]

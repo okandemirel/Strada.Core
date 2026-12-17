@@ -31,7 +31,8 @@ namespace Strada.Core.Editor.Profiling
         
         public SystemProfiler(int bufferSize = DefaultBufferSize)
         {
-            _bufferSize = bufferSize;
+            // A buffer of no slots divided by zero on its first sample (M07-71).
+            _bufferSize = Math.Max(1, bufferSize);
             _sampleBuffers = new Dictionary<Type, CircularBuffer<SystemTimingSample>>();
             _systemPhases = new Dictionary<Type, UpdatePhase>();
             _activeTimers = new Dictionary<Type, Stopwatch>();
@@ -46,16 +47,24 @@ namespace Strada.Core.Editor.Profiling
             if (!_sampleBuffers.ContainsKey(systemType))
             {
                 _sampleBuffers[systemType] = new CircularBuffer<SystemTimingSample>(_bufferSize);
-                _systemPhases[systemType] = phase;
                 _activeTimers[systemType] = new Stopwatch();
             }
+
+            // An explicit registration names the phase, also for a system RecordSample already
+            // filed under Update because it had not been registered yet (M07-45).
+            _systemPhases[systemType] = phase;
         }
+
+        /// <summary>Whether <paramref name="systemType"/> has been registered or sampled.</summary>
+        internal bool IsRegistered(Type systemType) => _sampleBuffers.ContainsKey(systemType);
         
         /// <summary>
         /// Starts recording timing samples.
         /// </summary>
         public void StartRecording()
         {
+            // A disposed profiler has dropped its buffers; it does not record again (M07-71).
+            if (_isDisposed) return;
             _isRecording = true;
         }
         
@@ -352,7 +361,8 @@ namespace Strada.Core.Editor.Profiling
 
         public CircularBuffer(int capacity)
         {
-            _buffer = new T[capacity];
+            // At least one slot: Add wraps with % Length, which a zero-length array divides by zero.
+            _buffer = new T[Math.Max(1, capacity)];
             _head = 0;
             _count = 0;
         }

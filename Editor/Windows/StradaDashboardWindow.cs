@@ -7,6 +7,7 @@ using Strada.Core.Editor.DataProviders;
 using Strada.Core.Editor.DataProviders.Models;
 using Strada.Core.Editor.Graph;
 using Strada.Core.Editor.Profiling;
+using Strada.Core.Editor.Utilities;
 using Strada.Core.Editor.Validation;
 using Strada.Core.Modules;
 using UnityEditor;
@@ -50,6 +51,8 @@ namespace Strada.Core.Editor.Windows
         private Vector2 _modulesScrollPosition;
         private Vector2 _busScrollPosition;
         private Vector2 _perfScrollPosition;
+        private Vector2 _editModeScrollPosition;
+        private Vector2 _architectureScrollPosition;
 
         private string _diSearchFilter = "";
         private Lifetime? _lifetimeFilter;
@@ -206,6 +209,8 @@ namespace Strada.Core.Editor.Windows
                 ClearAllData();
                 _isRecording = false;
                 _profiler?.StopRecording();
+                // Drop the old session's schedulers and runners (M10-104).
+                _collector?.Reset();
             }
             Repaint();
         }
@@ -360,7 +365,10 @@ namespace Strada.Core.Editor.Windows
 
             if (!Application.isPlaying)
             {
+                // Scrolls like the play-mode tabs; the content was cut off in a short window (M05-91).
+                _editModeScrollPosition = EditorGUILayout.BeginScrollView(_editModeScrollPosition);
                 DrawEditModeContent();
+                EditorGUILayout.EndScrollView();
                 return;
             }
 
@@ -393,7 +401,9 @@ namespace Strada.Core.Editor.Windows
                     DrawPerformanceTab();
                     break;
                 case TabArchitecture:
+                    _architectureScrollPosition = EditorGUILayout.BeginScrollView(_architectureScrollPosition);
                     DrawArchitectureTab();
+                    EditorGUILayout.EndScrollView();
                     break;
             }
         }
@@ -765,6 +775,9 @@ namespace Strada.Core.Editor.Windows
             if (GUILayout.Button("Clear Bus Log", EditorStyles.miniButton, GUILayout.Width(100)))
             {
                 _busProvider?.ClearLog();
+                // As the Bus tab's Clear does; the rows stayed until the next refresh (M05-50).
+                _filteredMessages.Clear();
+                _selectedMessageIndex = -1;
                 AddAlert("Bus log cleared", _normalColor, 3f);
             }
 
@@ -1411,8 +1424,9 @@ namespace Strada.Core.Editor.Windows
 
             EditorGUILayout.LabelField("Initialization Order", _headerStyle);
 
-            var modules = _moduleProvider.GetModules();
-            var sortedModules = modules.OrderBy(m => m.Priority).ToList();
+            // The provider lists modules in the bootstrapper's order: priority, then
+            // dependencies first. Re-sorting by priority alone showed another order (M05-49).
+            var sortedModules = _moduleProvider.GetModules();
 
             for (int i = 0; i < sortedModules.Count; i++)
             {
@@ -1482,7 +1496,7 @@ namespace Strada.Core.Editor.Windows
         {
             if (!_busProvider.IsAvailable)
             {
-                EditorGUILayout.HelpBox("MessageBus not available. Ensure a World with a Bus is created.", MessageType.Warning);
+                EditorGUILayout.HelpBox("EventBus not available. Ensure a World is created.", MessageType.Warning);
                 return;
             }
 
@@ -1543,7 +1557,7 @@ namespace Strada.Core.Editor.Windows
             }
 
             GUILayout.Label($"Events: {events}", EditorStyles.miniLabel);
-            GUILayout.Label($"Commands: {commands}", EditorStyles.miniLabel);
+            GUILayout.Label($"Signals: {commands}", EditorStyles.miniLabel);
             GUILayout.Label($"Queries: {queries}", EditorStyles.miniLabel);
 
             GUILayout.FlexibleSpace();
@@ -1571,7 +1585,8 @@ namespace Strada.Core.Editor.Windows
             GUILayout.Space(10);
 
             GUILayout.Label("Kind:", GUILayout.Width(35));
-            var kindOptions = new[] { "All", "Event", "Command", "Query" };
+            // MessageKind.Command is what the bus calls a signal; the enum keeps its name.
+            var kindOptions = new[] { "All", "Event", "Signal", "Query" };
             var currentIndex = _busKindFilter.HasValue ? (int)_busKindFilter.Value + 1 : 0;
             var newIndex = EditorGUILayout.Popup(currentIndex, kindOptions, EditorStyles.toolbarPopup, GUILayout.Width(80));
 
@@ -1694,7 +1709,7 @@ namespace Strada.Core.Editor.Windows
                 if (entry.Kind == MessageKind.Command)
                 {
                     EditorGUILayout.LabelField("Has Handler:", EditorStyles.boldLabel);
-                    EditorGUILayout.LabelField(entry.HasHandler ? "Yes" : "No - Command will not be processed!");
+                    EditorGUILayout.LabelField(entry.HasHandler ? "Yes" : "No - Signal will not be processed!");
                 }
 
                 GUILayout.Space(10);
@@ -1750,7 +1765,7 @@ namespace Strada.Core.Editor.Windows
             return kind switch
             {
                 MessageKind.Event => "EVT",
-                MessageKind.Command => "CMD",
+                MessageKind.Command => "SIG",
                 MessageKind.Query => "QRY",
                 _ => "???"
             };
@@ -1818,13 +1833,13 @@ namespace Strada.Core.Editor.Windows
             GUILayout.Space(20);
 
             GUILayout.Label("Warning:", GUILayout.Width(55));
-            _warningThresholdMs = EditorGUILayout.FloatField(_warningThresholdMs, GUILayout.Width(40));
+            _warningThresholdMs = Mathf.Max(0f, EditorGUILayout.FloatField(_warningThresholdMs, GUILayout.Width(40)));
             GUILayout.Label("ms", GUILayout.Width(20));
 
             GUILayout.Space(10);
 
             GUILayout.Label("Critical:", GUILayout.Width(50));
-            _criticalThresholdMs = EditorGUILayout.FloatField(_criticalThresholdMs, GUILayout.Width(40));
+            _criticalThresholdMs = Mathf.Max(0f, EditorGUILayout.FloatField(_criticalThresholdMs, GUILayout.Width(40)));
             GUILayout.Label("ms", GUILayout.Width(20));
 
             GUILayout.FlexibleSpace();
@@ -1912,13 +1927,13 @@ namespace Strada.Core.Editor.Windows
             EditorGUI.DrawRect(rect, new Color(0.2f, 0.2f, 0.2f));
 
             float maxMs = _criticalThresholdMs * 2;
-            float ratio = Mathf.Clamp01((float)(executionTimeMs / maxMs));
+            float ratio = StradaEditorStyles.TimingBarFraction(executionTimeMs, maxMs);
 
             var barRect = new Rect(rect.x, rect.y, rect.width * ratio, rect.height);
             EditorGUI.DrawRect(barRect, GetThresholdColor(executionTimeMs));
 
-            float warningX = rect.x + rect.width * (_warningThresholdMs / maxMs);
-            float criticalX = rect.x + rect.width * (_criticalThresholdMs / maxMs);
+            float warningX = rect.x + rect.width * StradaEditorStyles.TimingBarFraction(_warningThresholdMs, maxMs);
+            float criticalX = rect.x + rect.width * StradaEditorStyles.TimingBarFraction(_criticalThresholdMs, maxMs);
 
             EditorGUI.DrawRect(new Rect(warningX, rect.y, 1, rect.height), _warningColor);
             EditorGUI.DrawRect(new Rect(criticalX, rect.y, 1, rect.height), _criticalColor);
@@ -2138,19 +2153,25 @@ namespace Strada.Core.Editor.Windows
 
         private void NavigateToSource(Type type)
         {
-            var guids = AssetDatabase.FindAssets($"t:Script {type.Name}");
+            // A generic type's Name is "Foo`1", which no script file is called (M05-82).
+            var typeName = type.Name;
+            var arity = typeName.IndexOf('`');
+            if (arity >= 0) typeName = typeName.Substring(0, arity);
+
+            var guids = AssetDatabase.FindAssets($"t:Script {typeName}");
             foreach (var guid in guids)
             {
                 var path = AssetDatabase.GUIDToAssetPath(guid);
                 var script = AssetDatabase.LoadAssetAtPath<MonoScript>(path);
-                if (script != null && script.GetClass() == type)
+                if (script != null && (script.GetClass() == type ||
+                                       (type.IsGenericType && script.GetClass() == type.GetGenericTypeDefinition())))
                 {
                     AssetDatabase.OpenAsset(script);
                     return;
                 }
             }
 
-            var searchGuids = AssetDatabase.FindAssets(type.Name);
+            var searchGuids = AssetDatabase.FindAssets(typeName);
             foreach (var guid in searchGuids)
             {
                 var path = AssetDatabase.GUIDToAssetPath(guid);

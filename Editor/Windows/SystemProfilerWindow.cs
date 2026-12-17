@@ -6,6 +6,7 @@ using Strada.Core.ECS;
 using Strada.Core.ECS.World;
 using Strada.Core.Editor.DataProviders.Models;
 using Strada.Core.Editor.Profiling;
+using Strada.Core.Editor.Utilities;
 using UnityEditor;
 using UnityEngine;
 using UpdatePhase = Strada.Core.Editor.DataProviders.Models.UpdatePhase;
@@ -145,6 +146,8 @@ namespace Strada.Core.Editor.Windows
                 _isRecording = false;
                 _profiler?.StopRecording();
                 _activeAlerts.Clear();
+                // Drop the old session's schedulers and runners (M10-104).
+                _collector?.Reset();
             }
             Repaint();
         }
@@ -340,14 +343,14 @@ namespace Strada.Core.Editor.Windows
 
             GUI.backgroundColor = _warningColor;
             GUILayout.Label("Warning:", GUILayout.Width(55));
-            _warningThresholdMs = EditorGUILayout.FloatField(_warningThresholdMs, GUILayout.Width(50));
+            _warningThresholdMs = Mathf.Max(0f, EditorGUILayout.FloatField(_warningThresholdMs, GUILayout.Width(50)));
             GUILayout.Label("ms", GUILayout.Width(25));
 
             GUILayout.Space(20);
 
             GUI.backgroundColor = _criticalColor;
             GUILayout.Label("Critical:", GUILayout.Width(50));
-            _criticalThresholdMs = EditorGUILayout.FloatField(_criticalThresholdMs, GUILayout.Width(50));
+            _criticalThresholdMs = Mathf.Max(0f, EditorGUILayout.FloatField(_criticalThresholdMs, GUILayout.Width(50)));
             GUILayout.Label("ms", GUILayout.Width(25));
 
             GUI.backgroundColor = prevColor;
@@ -880,13 +883,13 @@ namespace Strada.Core.Editor.Windows
             EditorGUI.DrawRect(rect, new Color(0.2f, 0.2f, 0.2f));
 
             float maxMs = _criticalThresholdMs * 2;
-            float ratio = Mathf.Clamp01((float)(executionTimeMs / maxMs));
+            float ratio = StradaEditorStyles.TimingBarFraction(executionTimeMs, maxMs);
 
             var barRect = new Rect(rect.x, rect.y, rect.width * ratio, rect.height);
             EditorGUI.DrawRect(barRect, GetThresholdColor(executionTimeMs));
 
-            float warningX = rect.x + rect.width * (_warningThresholdMs / maxMs);
-            float criticalX = rect.x + rect.width * (_criticalThresholdMs / maxMs);
+            float warningX = rect.x + rect.width * StradaEditorStyles.TimingBarFraction(_warningThresholdMs, maxMs);
+            float criticalX = rect.x + rect.width * StradaEditorStyles.TimingBarFraction(_criticalThresholdMs, maxMs);
 
             EditorGUI.DrawRect(new Rect(warningX, rect.y, 1, rect.height), _warningColor);
             EditorGUI.DrawRect(new Rect(criticalX, rect.y, 1, rect.height), _criticalColor);
@@ -956,8 +959,8 @@ namespace Strada.Core.Editor.Windows
         /// </summary>
         internal void SetThresholdConfiguration(ThresholdConfiguration config)
         {
-            _warningThresholdMs = (float)config.WarningThresholdMs;
-            _criticalThresholdMs = (float)config.CriticalThresholdMs;
+            _warningThresholdMs = Mathf.Max(0f, (float)config.WarningThresholdMs);
+            _criticalThresholdMs = Mathf.Max(0f, (float)config.CriticalThresholdMs);
         }
 
         // =====================================================================

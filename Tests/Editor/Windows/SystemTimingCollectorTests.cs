@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using NUnit.Framework;
 using Strada.Core.ECS.World;
 using Strada.Core.Editor.Profiling;
+using EditorPhase = Strada.Core.Editor.DataProviders.Models.UpdatePhase;
 
 namespace Strada.Core.Editor.Tests.Windows
 {
@@ -89,6 +90,95 @@ namespace Strada.Core.Editor.Tests.Windows
             _source.Ran(typeof(MoveSystem), frame: 2, ms: 1.5);   // physics skipped this frame
             Assert.That(_collector.Collect(_sources), Is.EqualTo(1));
             Assert.That(_profiler.GetSamples(typeof(PhysicsSystem)).Count, Is.EqualTo(1));
+        }
+
+        // M07-45: a system first seen by Collect was auto-registered as Update, and the
+        // profiler ignored every later registration of it.
+        [Test]
+        public void Collect_RegistersALateSystemUnderItsOwnPhase()
+        {
+            _source.Systems.Add((typeof(PhysicsSystem), UpdatePhase.FixedUpdate));
+            _source.Ran(typeof(PhysicsSystem), frame: 1, ms: 1.0);
+
+            _collector.Collect(_sources);
+
+            Assert.That(_profiler.GetSystemPhase(typeof(PhysicsSystem)), Is.EqualTo(EditorPhase.FixedUpdate));
+        }
+
+        [Test]
+        public void RegisterSystem_CorrectsAnAutoRegisteredPhase()
+        {
+            _profiler.RecordSample(typeof(PhysicsSystem), 1.0);
+            _profiler.RegisterSystem(typeof(PhysicsSystem), EditorPhase.FixedUpdate);
+
+            Assert.That(_profiler.GetSystemPhase(typeof(PhysicsSystem)), Is.EqualTo(EditorPhase.FixedUpdate));
+        }
+
+        // M10-104: the collector kept a frame entry, and so a reference, for every source it
+        // had ever seen.
+        [Test]
+        public void Collect_ForgetsSourcesThatAreGone()
+        {
+            _source.Ran(typeof(MoveSystem), frame: 1, ms: 1.0);
+            _collector.Collect(_sources);
+            Assert.That(_collector.TrackedFrameCount, Is.EqualTo(1));
+
+            var next = new FakeSource();
+            next.Ran(typeof(PhysicsSystem), frame: 1, ms: 1.0);
+            _collector.Collect(new ISystemTimingSource[] { next });
+
+            Assert.That(_collector.TrackedFrameCount, Is.EqualTo(1), "only the live source is remembered");
+        }
+
+        // M10-79: the World's scheduler and the bootstrapper's runner were both sampled even
+        // when the runner belonged to another World.
+        [Test]
+        public void Sources_SkipARunnerOfAnotherWorld()
+        {
+            var current = new ECSBuilder().Build();
+            var other = new ECSBuilder().Build();
+            try
+            {
+                var sources = new List<ISystemTimingSource>();
+                SystemTimingSources.Select(sources, current, other, _source);
+                Assert.That(sources, Is.EqualTo(new ISystemTimingSource[] { current.SystemScheduler }));
+
+                sources.Clear();
+                SystemTimingSources.Select(sources, current, current, _source);
+                Assert.That(sources, Is.EqualTo(new ISystemTimingSource[] { current.SystemScheduler, _source }));
+
+                sources.Clear();
+                SystemTimingSources.Select(sources, null, other, _source);
+                Assert.That(sources, Is.EqualTo(new ISystemTimingSource[] { _source }), "with no ambient World the runner is all there is");
+            }
+            finally
+            {
+                current.Dispose();
+                other.Dispose();
+            }
+        }
+
+        // M07-71: a zero-sized buffer divided by zero on its first Add.
+        [Test]
+        public void ZeroSizedBuffer_StillRecords()
+        {
+            var buffer = new CircularBuffer<int>(0);
+            Assert.DoesNotThrow(() => buffer.Add(1));
+            Assert.That(buffer.Count, Is.EqualTo(1));
+
+            var profiler = new SystemProfiler(0);
+            profiler.StartRecording();
+            Assert.DoesNotThrow(() => profiler.RecordSample(typeof(MoveSystem), 1.0));
+            profiler.Dispose();
+        }
+
+        [Test]
+        public void ADisposedProfiler_DoesNotStartRecordingAgain()
+        {
+            var profiler = new SystemProfiler();
+            profiler.Dispose();
+            profiler.StartRecording();
+            Assert.That(profiler.IsRecording, Is.False);
         }
     }
 }
