@@ -54,6 +54,8 @@ namespace Strada.Core.ECS.World
 
         public ECSBuilder WithSystem<T>(Func<World, T> factory, UpdatePhase phase = UpdatePhase.Update) where T : ISystem
         {
+            // Reported at the call, not as a NullReferenceException inside Build (M02-59).
+            if (factory == null) throw new ArgumentNullException(nameof(factory));
             EnsureNotRegistered(typeof(T));
             _systemFactories.Add((typeof(T), phase, w => factory(w)));
             return this;

@@ -311,10 +311,15 @@ namespace Strada.Core.ECS.Systems
             // Capturing the parameter forced Roslyn to build a fresh display class and a
             // fresh QueryDelegate on every call — two allocations per system per frame,
             // and QueryDelegate is a managed delegate with no struct-callback overload.
+            // The previous value is put back afterwards: a re-entrant Update of this system
+            // (from its own callback) must not change deltaTime for the rest of the outer pass
+            // (M02-51). Every typed base below does the same.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1) =>
                 OnUpdateEntity(entity, ref c1, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, float deltaTime);
@@ -338,10 +343,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2) =>
                 OnUpdateEntity(entity, ref c1, ref c2, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, float deltaTime);
@@ -366,10 +373,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2, ref T3 c3) =>
                 OnUpdateEntity(entity, ref c1, ref c2, ref c3, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3, float deltaTime);
@@ -393,10 +402,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4) =>
                 OnUpdateEntity(entity, ref c1, ref c2, ref c3, ref c4, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, float deltaTime);
@@ -420,10 +431,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5) =>
                 OnUpdateEntity(entity, ref c1, ref c2, ref c3, ref c4, ref c5, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, float deltaTime);
@@ -447,10 +460,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, ref T6 c6) =>
                 OnUpdateEntity(entity, ref c1, ref c2, ref c3, ref c4, ref c5, ref c6, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, ref T6 c6, float deltaTime);
@@ -475,10 +490,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, ref T6 c6, ref T7 c7) =>
                 OnUpdateEntity(entity, ref c1, ref c2, ref c3, ref c4, ref c5, ref c6, ref c7, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, ref T6 c6, ref T7 c7, float deltaTime);
@@ -503,10 +520,12 @@ namespace Strada.Core.ECS.Systems
             }
 
             // See SystemBase<T1>: deltaTime goes through a field so the delegate can be cached.
+            var outer = _deltaTime;
             _deltaTime = deltaTime;
             _cachedCallback ??= (int entity, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, ref T6 c6, ref T7 c7, ref T8 c8) =>
                 OnUpdateEntity(entity, ref c1, ref c2, ref c3, ref c4, ref c5, ref c6, ref c7, ref c8, _deltaTime);
-            _cachedQuery.ForEach(_cachedCallback);
+            try { _cachedQuery.ForEach(_cachedCallback); }
+            finally { _deltaTime = outer; }
         }
 
         protected abstract void OnUpdateEntity(int entityIndex, ref T1 c1, ref T2 c2, ref T3 c3, ref T4 c4, ref T5 c5, ref T6 c6, ref T7 c7, ref T8 c8, float deltaTime);

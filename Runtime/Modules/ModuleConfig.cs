@@ -158,7 +158,9 @@ namespace Strada.Core.Modules
         {
             _systems?.RemoveAll(s => s == null);
             _services?.RemoveAll(s => s == null);
-            _dependencies?.RemoveAll(d => d == null);
+            // Empty dependency slots are kept: the inspector's "+" adds one for an asset to be
+            // dropped into, and removing it here undid the click at once (M04-72). Every reader
+            // of Dependencies skips a null.
 
             if (string.IsNullOrEmpty(_moduleName))
             {

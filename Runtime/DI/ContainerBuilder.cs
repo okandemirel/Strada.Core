@@ -96,6 +96,10 @@ namespace Strada.Core.DI
             if (implMeta.IsOpen) ThrowOpenGeneric(implementationType);
             if (implMeta.IsAbstractOrInterface)
                 throw new ArgumentException($"Cannot register abstract type or interface '{implementationType.Name}'");
+            // A value type has no type id below int.MaxValue, so Build() sized its index table
+            // from that and overflowed (M10-56). Refused here, as RegisterInstance refuses one.
+            if (serviceMeta.IsValueType)
+                throw new ArgumentException($"Cannot register value type '{serviceType.Name}' as a service");
             var registration = Registration.FromType(serviceType, implementationType, lifetime);
             registration.ImplementationMeta = implMeta;
             registration.TypeId = serviceMeta.RegistryId;

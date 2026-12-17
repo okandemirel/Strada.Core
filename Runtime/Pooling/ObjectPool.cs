@@ -151,7 +151,8 @@ namespace Strada.Core.Pooling
 
         public void Prewarm(int count)
         {
-            for (int i = 0; i < count; i++)
+            // Never past maxSize: the pool keeps no more idle instances than that (M10-33).
+            for (int i = 0; i < count && _available.Count < _maxSize; i++)
             {
                 var instance = _factory();
                 _totalCreated++;

@@ -128,6 +128,9 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             internal static bool Armed;
             public AutoThrows() { if (Armed) throw s_thrown = new InvalidOperationException("thrown by an auto-registered constructor"); }
         }
+        /// <summary>An auto-registered type whose auto-registered dependency throws when armed.</summary>
+        [AutoRegisterTransient]
+        public sealed class AutoOverAutoThrows { public AutoOverAutoThrows(AutoThrows inner) { } }
 
         public interface IWallet { }
         public sealed class Shop { public Shop(IWallet wallet) { } }
@@ -599,29 +602,67 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             Assert.That(GeneratedOf(typeof(Top)), Is.Not.Null, "Initialize registers the calls again");
         }
 
-        // ---- the [AutoRegister] path, pinned as it is (not changed by Faz 12) ---------------------
+        // ---- the [AutoRegister] path: its generated factory wraps like every other path ----------
+
+        private static object ResolveArmed(Func<object> resolve)
+        {
+            s_thrown = null;
+            AutoThrows.Armed = true;
+            try { return resolve(); }
+            finally { AutoThrows.Armed = false; }
+        }
+
+        private static void InitializeAttributeFactories()
+        {
+            var initializer = typeof(GeneratedConstructorTests).Assembly.GetType("Strada.Generated.StradaGeneratedInitializer", throwOnError: true);
+            initializer.GetMethod("Initialize", Any).Invoke(null, null);
+        }
 
         [Test]
-        public void AnAutoRegisteredType_KeepsItsGeneratedFactory_WhichSurfacesTheConstructorsExceptionUnwrapped()
+        public void AnAutoRegisteredType_KeepsItsGeneratedFactory_WhichWrapsTheConstructorsException()
         {
             // A type with an attribute-generated DirectFactory is built by that factory even
             // when it also has a generated constructor call (a plain registration of it exists
-            // here). That factory is a bare `new` and does not wrap a throwing constructor in
-            // TargetInvocationException, unlike every reflection and compiled path. Pinned as a
-            // pre-existing inconsistency, reported, not changed here.
-            var initializer = typeof(GeneratedConstructorTests).Assembly.GetType("Strada.Generated.StradaGeneratedInitializer", throwOnError: true);
-            initializer.GetMethod("Initialize", Any).Invoke(null, null);
+            // here). A throwing constructor surfaces as the TargetInvocationException every
+            // reflection, compiled and generated-call path raises, with the original inside.
+            // It used to surface unwrapped, the one path that did.
+            InitializeAttributeFactories();
             var builder = new ContainerBuilder();
             builder.Register<AutoThrows>(Lifetime.Transient);
             using var container = builder.Build();
 
-            s_thrown = null;
-            AutoThrows.Armed = true;
-            Exception ex;
-            try { ex = Assert.Catch(() => container.Resolve<AutoThrows>()); }
-            finally { AutoThrows.Armed = false; }
-            Assert.That(ex, Is.SameAs(s_thrown), "the DirectFactory path surfaces the constructor's own exception, unwrapped");
-            Assert.That(ex.StackTrace, Does.Not.Contain(GeneratedFrame), "built by the attribute's factory, not the plain registration's call");
+            var ex = Assert.Throws<TargetInvocationException>(() => ResolveArmed(() => container.Resolve<AutoThrows>()));
+            Assert.That(s_thrown, Is.Not.Null, "the constructor ran and threw");
+            Assert.That(ex.InnerException, Is.SameAs(s_thrown), "the constructor's own exception, inside");
+            Assert.That(ex.InnerException.StackTrace, Does.Not.Contain(GeneratedFrame), "built by the attribute's factory, not the plain registration's call");
+        }
+
+        [Test]
+        public void AnAutoRegisteredType_WhoseDependencyThrows_SurfacesTheDependencysException_WrappedOnce()
+        {
+            // Only the constructor call is wrapped: a dependency is resolved before it, so a
+            // dependency's failure reaches the caller exactly as the container reported it, not
+            // wrapped a second time by the dependent's factory.
+            InitializeAttributeFactories();
+            var builder = new ContainerBuilder();
+            builder.Register<AutoThrows>(Lifetime.Transient);
+            builder.Register<AutoOverAutoThrows>(Lifetime.Transient);
+            using var container = builder.Build();
+
+            var ex = Assert.Throws<TargetInvocationException>(() => ResolveArmed(() => container.Resolve<AutoOverAutoThrows>()));
+            Assert.That(ex.InnerException, Is.SameAs(s_thrown), "one wrapper, around the dependency's own exception");
+        }
+
+        [Test]
+        public void AnAutoRegisteredType_InAScope_WrapsTheConstructorsException()
+        {
+            InitializeAttributeFactories();
+            using var root = new ContainerBuilder().Build();
+            using var scope = root.CreateScope(s => s.Register<AutoThrows>(Lifetime.Transient));
+
+            var ex = Assert.Throws<TargetInvocationException>(() => ResolveArmed(() => scope.Resolve<AutoThrows>()));
+            Assert.That(ex.InnerException, Is.SameAs(s_thrown));
+            Assert.That(scope.Resolve<AutoThrows>(), Is.Not.Null, "a construction after the failure");
         }
 
         [Test]

@@ -962,6 +962,11 @@ namespace Strada.Core.ECS.Core
             var problem = ValidateRestoreState(nextEntityIndex, activeIndices, versions);
             if (problem != null) throw new ArgumentException($"Snapshot rejected: {problem}.");
 
+            // Clear() runs reactive OnRemove callbacks, which are user code and can reach the
+            // caller's arrays: what is applied must be what was validated (M02-54).
+            activeIndices = (int[])activeIndices.Clone();
+            versions = (int[])versions.Clone();
+
             Clear();
 
             EnsureCapacity(nextEntityIndex);

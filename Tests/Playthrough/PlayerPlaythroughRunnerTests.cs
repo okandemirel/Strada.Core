@@ -289,5 +289,19 @@ namespace Strada.Core.Play.Tests
             Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.NoOutcome));
             Assert.That(_runner.Current.exitReason, Is.EqualTo("identity-mismatch"));
         }
+
+        static int Const(string name) =>
+            (int)typeof(PlayerPlaythroughRunner).GetField(name, BindingFlags.NonPublic | BindingFlags.Static).GetRawConstantValue();
+
+        // M10-110: each session may take its own budget plus the end-of-session frame, which
+        // is captured after the budget is reset; with the boot and final frames the global
+        // ceiling must hold all of them, or the last session's end frame is dropped.
+        [Test]
+        public void TheGlobalFrameCeiling_HoldsEverySessionsBudget_ItsEndFrame_AndTheBootAndFinalFrames()
+        {
+            var perSession = Const("MaxFramesPerSession") + 1;
+            var needed = 1 + Const("MaxSessionsPerRun") * perSession + 1;
+            Assert.That(Const("MaxFrames"), Is.GreaterThanOrEqualTo(needed));
+        }
     }
 }

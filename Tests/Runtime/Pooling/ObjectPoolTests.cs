@@ -25,6 +25,20 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
             }
         }
 
+        // M10-33: the pool never holds more idle instances than its maxSize, prewarmed or not.
+        [Test]
+        public void Prewarm_StopsAtMaxSize()
+        {
+            var pool = new ObjectPool<TestPoolable>(() => new TestPoolable(), initialSize: 5, maxSize: 2);
+            Assert.AreEqual(2, pool.AvailableCount, "the constructor's initialSize is capped");
+            Assert.AreEqual(2, pool.TotalCreated);
+
+            pool.Prewarm(3);
+            Assert.AreEqual(2, pool.AvailableCount, "a later Prewarm is capped too");
+            Assert.AreEqual(2, pool.TotalCreated);
+            Assert.AreEqual(0, pool.ActiveCount);
+        }
+
         [Test]
         public void Spawn_ReturnsNewInstance_WhenPoolEmpty()
         {

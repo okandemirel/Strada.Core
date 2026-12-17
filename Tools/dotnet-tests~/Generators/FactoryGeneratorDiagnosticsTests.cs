@@ -156,7 +156,8 @@ public class Dep { }
 [AutoRegister] public class Configured { public Configured(Dep dep) { } public Configured(Dep dep, int capacity) { } }");
 
             Assert.That(diagnostics.Ids, Is.Empty);
-            Assert.That(generated, Does.Contain("new global::Configured(c.Resolve<global::Dep>())"));
+            Assert.That(generated, Does.Contain("global::Dep d0 = c.Resolve<global::Dep>();"));
+            Assert.That(generated, Does.Contain("new global::Configured(d0)"));
         }
 
         [Test]
@@ -169,7 +170,8 @@ using Strada.Core.DI.Attributes;
 [AutoRegister] public class A { public A(int n, string s) { } public A(A copy) { } }");
 
             Assert.That(diagnostics.Ids, Is.Empty);
-            Assert.That(generated, Does.Contain("new global::A(c.Resolve<global::A>())"));
+            Assert.That(generated, Does.Contain("global::A d0 = c.Resolve<global::A>();"));
+            Assert.That(generated, Does.Contain("new global::A(d0)"));
         }
 
         [Test]
@@ -181,7 +183,28 @@ public interface IDep { }
 [AutoRegister] public class Service { public Service(int count) { } public Service(IDep dep) { } }");
 
             Assert.That(diagnostics.Ids, Is.Empty);
-            Assert.That(generated, Does.Contain("new global::Service(c.Resolve<global::IDep>())"));
+            Assert.That(generated, Does.Contain("global::IDep d0 = c.Resolve<global::IDep>();"));
+            Assert.That(generated, Does.Contain("new global::Service(d0)"));
+        }
+
+        // --- AUTOREGISTER-WRAP: only the constructor's own exception is wrapped -------------
+
+        [Test]
+        public void TheFactory_ResolvesDependenciesOutsideTheTry_AndWrapsOnlyTheConstructorCall()
+        {
+            var (diagnostics, generated) = Run(@"
+using Strada.Core.DI.Attributes;
+public class A { } public class B { }
+[AutoRegister] public class Service { public Service(A a, B b) { } }");
+
+            Assert.That(diagnostics.Ids, Is.Empty);
+            var a = generated.IndexOf("global::A d0 = c.Resolve<global::A>();", StringComparison.Ordinal);
+            var b = generated.IndexOf("global::B d1 = c.Resolve<global::B>();", StringComparison.Ordinal);
+            var call = generated.IndexOf("try { return new global::Service(d0, d1); }", StringComparison.Ordinal);
+            Assert.That(a, Is.GreaterThanOrEqualTo(0));
+            Assert.That(b, Is.GreaterThan(a), "dependencies resolve in parameter order");
+            Assert.That(call, Is.GreaterThan(b), "and before the try, so their failures are not wrapped");
+            Assert.That(generated, Does.Contain("catch (global::System.Exception e) { throw new global::System.Reflection.TargetInvocationException(e); }"));
         }
 
         // --- M08-05: a factory is registered under the implementation type only -------------
