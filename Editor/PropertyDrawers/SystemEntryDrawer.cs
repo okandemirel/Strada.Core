@@ -59,7 +59,7 @@ namespace Strada.Core.Editor.PropertyDrawers
 
             if (EditorGUI.DropdownButton(typeRect, new GUIContent(typeName, GetTooltip(property)), FocusType.Keyboard))
             {
-                ShowSystemTypeMenu(typeRect, assemblyQualifiedNameProp);
+                ShowSystemTypeMenu(typeRect, property, assemblyQualifiedNameProp);
             }
 
             var phaseRect = new Rect(typeRect.xMax + Spacing, lineRect.y, PhaseWidth, lineRect.height);
@@ -105,7 +105,7 @@ namespace Strada.Core.Editor.PropertyDrawers
             return string.IsNullOrEmpty(tooltip) ? null : tooltip;
         }
 
-        private void ShowSystemTypeMenu(Rect position, SerializedProperty assemblyQualifiedNameProp)
+        private void ShowSystemTypeMenu(Rect position, SerializedProperty entry, SerializedProperty assemblyQualifiedNameProp)
         {
             var menu = new GenericMenu();
 
@@ -142,15 +142,28 @@ namespace Strada.Core.Editor.PropertyDrawers
                     var isSelected = assemblyQualifiedNameProp.stringValue == system.Type.AssemblyQualifiedName;
                     var tooltip = system.Description;
 
-                    menu.AddItem(new GUIContent(menuPath, tooltip), isSelected, () =>
-                    {
-                        assemblyQualifiedNameProp.stringValue = system.Type.AssemblyQualifiedName;
-                        assemblyQualifiedNameProp.serializedObject.ApplyModifiedProperties();
-                    });
+                    menu.AddItem(new GUIContent(menuPath, tooltip), isSelected, () => ApplySystemInfo(entry, system));
                 }
             }
 
             menu.DropDown(position);
+        }
+
+        /// <summary>
+        /// Points <paramref name="entry"/> at <paramref name="info"/>'s system and takes the
+        /// phase, order, category and description its attributes declare, as
+        /// SystemEntry.FromSystemInfo does. Setting only the type kept the previous system's
+        /// values, so a re-picked entry ran in the old system's phase and order (M07-40).
+        /// </summary>
+        internal static void ApplySystemInfo(SerializedProperty entry, Modules.SystemInfo info)
+        {
+            entry.FindPropertyRelative("_systemType").FindPropertyRelative("_assemblyQualifiedName").stringValue =
+                info.Type.AssemblyQualifiedName;
+            entry.FindPropertyRelative("_phase").intValue = (int)info.Phase;
+            entry.FindPropertyRelative("_order").intValue = info.Order;
+            entry.FindPropertyRelative("_category").stringValue = info.Category ?? "";
+            entry.FindPropertyRelative("_description").stringValue = info.Description ?? "";
+            entry.serializedObject.ApplyModifiedProperties();
         }
     }
 
@@ -185,7 +198,7 @@ namespace Strada.Core.Editor.PropertyDrawers
             float typeWidth = (position.width - EnabledToggleWidth - ArrowWidth - LifetimeWidth - Spacing * 4) / 2;
 
             var interfaceRect = new Rect(toggleRect.xMax + Spacing, position.y, typeWidth, position.height);
-            DrawTypeField(interfaceRect, interfaceTypeProp, enabledProp.boolValue, interfacesOnly: true);
+            DrawTypeField(interfaceRect, interfaceTypeProp, enabledProp.boolValue, interfacesOnly: true, entry: property);
 
             var arrowRect = new Rect(interfaceRect.xMax, position.y, ArrowWidth, position.height);
             EditorGUI.LabelField(arrowRect, "→", EditorStyles.centeredGreyMiniLabel);
@@ -215,7 +228,7 @@ namespace Strada.Core.Editor.PropertyDrawers
         }
 
         private void DrawTypeField(Rect rect, SerializedProperty typeProp, bool enabled,
-            bool interfacesOnly, System.Type requiredBase = null)
+            bool interfacesOnly, System.Type requiredBase = null, SerializedProperty entry = null)
         {
             var assemblyQualifiedNameProp = typeProp.FindPropertyRelative("_assemblyQualifiedName");
             var typeName = "(None)";
@@ -233,7 +246,7 @@ namespace Strada.Core.Editor.PropertyDrawers
 
             if (EditorGUI.DropdownButton(rect, new GUIContent(typeName), FocusType.Keyboard))
             {
-                ShowTypeMenu(rect, assemblyQualifiedNameProp, interfacesOnly, requiredBase);
+                ShowTypeMenu(rect, assemblyQualifiedNameProp, interfacesOnly, requiredBase, entry);
             }
 
             GUI.color = previousColor;
@@ -294,25 +307,54 @@ namespace Strada.Core.Editor.PropertyDrawers
 
         private static void AddCandidate(System.Collections.Generic.List<System.Type> types, System.Type type)
         {
-            if (type == null) return;
-
-            if (type.IsInterface)
-            {
-                if (type.Namespace == null || !type.Namespace.StartsWith("System", System.StringComparison.Ordinal))
-                    types.Add(type);
-                return;
-            }
-
-            if (type.IsClass && !type.IsAbstract)
+            if (IsCandidate(type))
                 types.Add(type);
         }
 
+        /// <summary>
+        /// A type the dropdowns may offer: an interface or a concrete class, but never an open
+        /// generic definition, which no registration can construct (M07-41).
+        /// </summary>
+        internal static bool IsCandidate(System.Type type)
+        {
+            if (type == null || type.ContainsGenericParameters) return false;
+
+            if (type.IsInterface)
+                return type.Namespace == null || !type.Namespace.StartsWith("System", System.StringComparison.Ordinal);
+
+            return type.IsClass && !type.IsAbstract;
+        }
+
+        /// <summary>
+        /// Sets the entry's interface and clears an implementation that does not implement it,
+        /// rather than leaving a pairing the container rejects at startup (M07-41).
+        /// </summary>
+        internal static void SetInterface(SerializedProperty entry, System.Type interfaceType)
+        {
+            entry.FindPropertyRelative("_interfaceType").FindPropertyRelative("_assemblyQualifiedName").stringValue =
+                interfaceType?.AssemblyQualifiedName ?? "";
+
+            var implementationName = entry.FindPropertyRelative("_implementationType").FindPropertyRelative("_assemblyQualifiedName");
+            var implementation = string.IsNullOrEmpty(implementationName.stringValue)
+                ? null
+                : System.Type.GetType(implementationName.stringValue);
+            if (interfaceType != null && implementation != null && !interfaceType.IsAssignableFrom(implementation))
+                implementationName.stringValue = "";
+
+            entry.serializedObject.ApplyModifiedProperties();
+        }
+
         private void ShowTypeMenu(Rect position, SerializedProperty property,
-            bool interfacesOnly, System.Type requiredBase)
+            bool interfacesOnly, System.Type requiredBase, SerializedProperty entry)
         {
             var menu = new GenericMenu();
             menu.AddItem(new GUIContent("(None)"), string.IsNullOrEmpty(property.stringValue), () =>
             {
+                if (entry != null)
+                {
+                    SetInterface(entry, null);
+                    return;
+                }
                 property.stringValue = "";
                 property.serializedObject.ApplyModifiedProperties();
             });
@@ -346,6 +388,13 @@ namespace Strada.Core.Editor.PropertyDrawers
                     var isSelected = property.stringValue == type.AssemblyQualifiedName;
                     menu.AddItem(new GUIContent(menuPath), isSelected, () =>
                     {
+                        // The interface slot passes its entry, so a change re-checks the
+                        // implementation; the implementation slot just stores its pick.
+                        if (entry != null)
+                        {
+                            SetInterface(entry, type);
+                            return;
+                        }
                         property.stringValue = type.AssemblyQualifiedName;
                         property.serializedObject.ApplyModifiedProperties();
                     });

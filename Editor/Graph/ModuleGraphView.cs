@@ -83,7 +83,7 @@ namespace Strada.Core.Editor.Graph
                 }
             }
 
-            ComputeInitializationOrder(modules);
+            UpdateInitializationOrder(modules);
             LayoutNodesByInitOrder();
             InvokeGraphRefreshed();
         }
@@ -121,30 +121,42 @@ namespace Strada.Core.Editor.Graph
             return results;
         }
 
-        private void ComputeInitializationOrder(IReadOnlyList<ModuleInfoData> modules)
+        private void UpdateInitializationOrder(IReadOnlyList<ModuleInfoData> modules)
         {
-            _initializationOrder = new List<Type>();
-            var visited = new HashSet<Type>();
-            var remaining = new List<ModuleInfoData>(modules);
+            _initializationOrder = ComputeInitializationOrder(modules);
+        }
 
-            while (remaining.Count > 0)
+        /// <summary>
+        /// The order the bootstrapper initialises <paramref name="modules"/> in: a stable sort
+        /// by priority, then the depth-first topological sort GameBootstrapper runs
+        /// (TopologicalSorter). The graph used Kahn waves sorted by priority, which could put
+        /// a different "#n" on a node than the order it actually starts in (M10-34).
+        /// </summary>
+        /// <remarks>
+        /// On a cycle the bootstrapper refuses to start; the graph still numbers every node,
+        /// by priority, and shows the cycle separately.
+        /// </remarks>
+        internal static List<Type> ComputeInitializationOrder(IReadOnlyList<ModuleInfoData> modules)
+        {
+            var byPriority = modules.Where(m => m?.ModuleType != null).OrderBy(m => m.Priority).ToList();
+            var byType = new Dictionary<Type, ModuleInfoData>();
+            foreach (var module in byPriority)
+                byType[module.ModuleType] = module;
+
+            try
             {
-                var ready = remaining
-                    .Where(m => m.Dependencies.All(d => visited.Contains(d) || !NodeMap.ContainsKey(d)))
-                    .OrderBy(m => m.Priority)
+                return Strada.Core.Utilities.TopologicalSorter<ModuleInfoData>.Sort(
+                        byPriority,
+                        m => (m.Dependencies ?? new List<Type>())
+                            .Where(byType.ContainsKey)
+                            .Select(d => byType[d]),
+                        m => m.Name)
+                    .Select(m => m.ModuleType)
                     .ToList();
-
-                if (ready.Count == 0)
-                {
-                    ready = remaining.OrderBy(m => m.Priority).ToList();
-                }
-
-                foreach (var module in ready)
-                {
-                    visited.Add(module.ModuleType);
-                    remaining.Remove(module);
-                    _initializationOrder.Add(module.ModuleType);
-                }
+            }
+            catch (InvalidOperationException)
+            {
+                return byPriority.Select(m => m.ModuleType).ToList();
             }
         }
 
