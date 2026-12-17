@@ -218,6 +218,9 @@ namespace Strada.Core.Editor.Windows
                 _isPlayingRecording = false;
                 _liveSnapshot = null;
                 _annotations.Clear();
+                // An open editor would save into a frame that no longer exists (M05-83).
+                _isEditingAnnotation = false;
+                _editingAnnotationFrame = -1;
                 _cachedDiff = null;
                 _cachedDiffFrame = -1;
             }
@@ -722,26 +725,26 @@ namespace Strada.Core.Editor.Windows
             _cachedDiff = null;
         }
 
-        private SnapshotDiff ComputeDiff(WorldSnapshot previous, WorldSnapshot current)
+        internal static SnapshotDiff ComputeDiff(WorldSnapshot previous, WorldSnapshot current)
         {
             var diff = new SnapshotDiff();
 
             var prevSet = previous.ActiveIndices != null ? new HashSet<int>(previous.ActiveIndices) : new HashSet<int>();
             var currSet = current.ActiveIndices != null ? new HashSet<int>(current.ActiveIndices) : new HashSet<int>();
 
-            // Created: in current but not in previous
+            // Created: in current but not in previous, or on an index whose entity was replaced
             var created = new List<int>();
             foreach (int id in currSet)
             {
-                if (!prevSet.Contains(id)) created.Add(id);
+                if (!prevSet.Contains(id) || !WorldSnapshot.SameEntity(previous, current, id)) created.Add(id);
             }
             diff.CreatedEntities = created.ToArray();
 
-            // Destroyed: in previous but not in current
+            // Destroyed: in previous but not in current, or replaced on the same index
             var destroyed = new List<int>();
             foreach (int id in prevSet)
             {
-                if (!currSet.Contains(id)) destroyed.Add(id);
+                if (!currSet.Contains(id) || !WorldSnapshot.SameEntity(previous, current, id)) destroyed.Add(id);
             }
             diff.DestroyedEntities = destroyed.ToArray();
 
@@ -754,7 +757,7 @@ namespace Strada.Core.Editor.Windows
             {
                 foreach (int id in currSet)
                 {
-                    if (!prevSet.Contains(id)) continue; // skip newly created
+                    if (!prevSet.Contains(id) || !WorldSnapshot.SameEntity(previous, current, id)) continue; // skip newly created
 
                     Dictionary<Type, object> prevComps = null;
                     Dictionary<Type, object> currComps = null;
@@ -943,6 +946,14 @@ namespace Strada.Core.Editor.Windows
             _snapshots.RemoveAt(0);
             if (_playbackFrame > 0) _playbackFrame--;
 
+            // The annotation being edited moves with its frame; when its frame was the one
+            // evicted, the edit is dropped. Save used to write to the next frame (M05-83).
+            if (_isEditingAnnotation)
+            {
+                _editingAnnotationFrame--;
+                if (_editingAnnotationFrame < 0) _isEditingAnnotation = false;
+            }
+
             // The diff cache is keyed by frame index, and every index just shifted down by
             // one, so keeping it would show the previous frame's diff.
             InvalidateDiffCache();
@@ -1036,14 +1047,29 @@ namespace Strada.Core.Editor.Windows
             var prevSet = new HashSet<int>(prevIndices);
             foreach (int id in currIndices)
             {
-                if (!prevSet.Contains(id)) { HasEntityCreations = true; break; }
+                if (!prevSet.Contains(id) || !SameEntity(previous, this, id)) { HasEntityCreations = true; break; }
             }
 
             var currSet = new HashSet<int>(currIndices);
             foreach (int id in prevIndices)
             {
-                if (!currSet.Contains(id)) { HasEntityDestructions = true; break; }
+                if (!currSet.Contains(id) || !SameEntity(previous, this, id)) { HasEntityDestructions = true; break; }
             }
+        }
+
+        /// <summary>
+        /// Whether index <paramref name="index"/>, live in both snapshots, holds the same entity
+        /// in both: an entity destroyed and another created on its index between the two
+        /// captures has a new version. Comparing the index sets alone showed that as no change
+        /// (M10-75). Without versions for the index the snapshots cannot tell, and say same.
+        /// </summary>
+        internal static bool SameEntity(WorldSnapshot previous, WorldSnapshot current, int index)
+        {
+            var before = previous?.Versions;
+            var after = current?.Versions;
+            if (before == null || after == null || index < 0 || index >= before.Length || index >= after.Length)
+                return true;
+            return before[index] == after[index];
         }
 
         /// <summary>

@@ -85,6 +85,59 @@ namespace Strada.Core.Editor.Tests.DataProviders
             Assert.That(_bus.Observer, Is.SameAs(other));
         }
 
+        // M10-74: StartLogging attached once to the bus World.Current had at that moment. A
+        // World created (or replaced) afterwards was never watched.
+        [Test]
+        public void WhileLogging_TheProviderFollowsANewAmbientBus()
+        {
+            _provider.StartLogging();
+            _provider.FollowAmbientBus(_bus);
+
+            Assert.That(_bus.Observer, Is.Not.Null, "the bus that became ambient after StartLogging must be observed");
+            _bus.Publish(new Ping { Value = 3 });
+            Assert.That(_provider.GetLogEntries().Count, Is.EqualTo(1));
+
+            var next = new EventBus();
+            try
+            {
+                _provider.FollowAmbientBus(next);
+                Assert.That(next.Observer, Is.Not.Null, "a replaced world's bus is followed");
+                Assert.That(_bus.Observer, Is.Null, "and the old one is let go");
+            }
+            finally
+            {
+                _provider.StopLogging();
+                next.Dispose();
+            }
+        }
+
+        [Test]
+        public void AnExplicitAttach_IsNotOverriddenByTheAmbientBus()
+        {
+            var ambient = new EventBus();
+            try
+            {
+                _provider.StartLogging();
+                _provider.AttachTo(_bus);
+                _provider.FollowAmbientBus(ambient);
+
+                Assert.That(_bus.Observer, Is.Not.Null);
+                Assert.That(ambient.Observer, Is.Null);
+            }
+            finally
+            {
+                _provider.StopLogging();
+                ambient.Dispose();
+            }
+        }
+
+        [Test]
+        public void NotLogging_TheAmbientBusIsLeftAlone()
+        {
+            _provider.FollowAmbientBus(_bus);
+            Assert.That(_bus.Observer, Is.Null);
+        }
+
         sealed class NullObserver : IMessageObserver
         {
             public void OnEvent(System.Type eventType, object payload, int subscriberCount) { }

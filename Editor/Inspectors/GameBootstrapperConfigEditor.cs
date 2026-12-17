@@ -46,7 +46,7 @@ namespace Strada.Core.Editor.Inspectors
         {
             serializedObject.Update();
 
-            DrawHeader();
+            DrawConfigHeader();
             EditorGUILayout.Space(10);
 
             DrawModulesSection();
@@ -60,10 +60,14 @@ namespace Strada.Core.Editor.Inspectors
 
             DrawActions();
 
-            serializedObject.ApplyModifiedProperties();
+            // Any edit made this frame (the "+" button, a row's module or toggle) re-validates;
+            // only reorder, remove and the bulk add used to, so the errors shown went stale (M07-39).
+            if (serializedObject.ApplyModifiedProperties())
+                ValidateConfiguration();
         }
 
-        private void DrawHeader()
+        // Not DrawHeader: that name hid Editor.DrawHeader (M07-67).
+        private void DrawConfigHeader()
         {
             var config = target as GameBootstrapperConfig;
             if (config == null)
@@ -107,7 +111,7 @@ namespace Strada.Core.Editor.Inspectors
 
             if (GUILayout.Button("+", EditorStyles.miniButtonRight, GUILayout.Width(25)))
             {
-                _modulesProp.arraySize++;
+                AppendEmptyModule();
             }
 
             EditorGUILayout.EndHorizontal();
@@ -281,13 +285,13 @@ namespace Strada.Core.Editor.Inspectors
             {
                 EditorUtility.DisplayDialog("No ModuleConfigs Found",
                     "No ModuleConfig assets were found in the project.\n\n" +
-                    "Create a new ModuleConfig by right-clicking in the Project window and selecting:\n" +
-                    "Create > Strada > Module Config",
+                    "ModuleConfig is abstract: create a module with Strada > Module Generator, or create\n" +
+                    "an asset from your ModuleConfig subclass's own Create menu entry.",
                     "OK");
                 return;
             }
 
-            configs.Sort((a, b) => a.Priority.CompareTo(b.Priority));
+            configs = configs.OrderBy(config => config.Priority).ToList();
 
             var menu = new GenericMenu();
 
@@ -363,6 +367,17 @@ namespace Strada.Core.Editor.Inspectors
             Undo.RecordObject(target, "Add Module Config");
             AddModuleConfigInternal(config);
             serializedObject.ApplyModifiedProperties();
+            ValidateConfiguration();
+        }
+
+        // arraySize++ copies the last element into the new slot, so "+" added the last module
+        // a second time (M07-67). The new row starts empty and enabled instead.
+        private void AppendEmptyModule()
+        {
+            _modulesProp.arraySize++;
+            var element = _modulesProp.GetArrayElementAtIndex(_modulesProp.arraySize - 1);
+            element.FindPropertyRelative("_config").objectReferenceValue = null;
+            element.FindPropertyRelative("_enabled").boolValue = true;
         }
 
         private void AddModuleConfigInternal(ModuleConfig config)
@@ -388,7 +403,8 @@ namespace Strada.Core.Editor.Inspectors
                 entries.Add((i, priority));
             }
 
-            entries.Sort((a, b) => a.priority.CompareTo(b.priority));
+            // List.Sort is unstable: equal priorities were shuffled. The original index breaks ties (M07-67).
+            entries.Sort((a, b) => a.priority != b.priority ? a.priority.CompareTo(b.priority) : a.index.CompareTo(b.index));
 
             for (int i = 0; i < entries.Count; i++)
             {

@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using UnityEditor;
 using UnityEditorInternal;
@@ -49,7 +50,7 @@ namespace Strada.Core.Editor.Inspectors
         {
             serializedObject.Update();
 
-            DrawHeader();
+            DrawModuleHeader();
             EditorGUILayout.Space(10);
 
             DrawBasicSettings();
@@ -77,7 +78,8 @@ namespace Strada.Core.Editor.Inspectors
             GUI.color = previousColor;
         }
 
-        private void DrawHeader()
+        // Not DrawHeader: that name hid Editor.DrawHeader (M07-67).
+        private void DrawModuleHeader()
         {
             var moduleConfig = target as ModuleConfig;
             if (moduleConfig == null)
@@ -125,7 +127,7 @@ namespace Strada.Core.Editor.Inspectors
 
             if (GUILayout.Button("+", EditorStyles.miniButtonRight, GUILayout.Width(25)))
             {
-                _systemsProp.arraySize++;
+                AppendBlankElement(_systemsProp);
             }
 
             EditorGUILayout.EndHorizontal();
@@ -138,15 +140,17 @@ namespace Strada.Core.Editor.Inspectors
 
         private void DrawServicesSection()
         {
-            _showServices = DrawFoldoutListSection("Services", _servicesProp, _servicesList, _showServices);
+            _showServices = DrawFoldoutListSection("Services", _servicesProp, _servicesList, _showServices,
+                () => AppendBlankElement(_servicesProp));
         }
 
         private void DrawDependenciesSection()
         {
-            _showDependencies = DrawFoldoutListSection("Dependencies", _dependenciesProp, _dependenciesList, _showDependencies);
+            _showDependencies = DrawFoldoutListSection("Dependencies", _dependenciesProp, _dependenciesList, _showDependencies,
+                ShowAddDependencyMenu);
         }
 
-        private static bool DrawFoldoutListSection(string label, SerializedProperty arrayProp, ReorderableList list, bool foldout)
+        private static bool DrawFoldoutListSection(string label, SerializedProperty arrayProp, ReorderableList list, bool foldout, Action add)
         {
             EditorGUILayout.BeginHorizontal();
             foldout = EditorGUILayout.Foldout(foldout, $"{label} ({arrayProp.arraySize})", true, EditorStyles.foldoutHeader);
@@ -155,7 +159,7 @@ namespace Strada.Core.Editor.Inspectors
 
             if (GUILayout.Button("+", EditorStyles.miniButtonRight, GUILayout.Width(25)))
             {
-                arrayProp.arraySize++;
+                add();
             }
 
             EditorGUILayout.EndHorizontal();
@@ -166,6 +170,73 @@ namespace Strada.Core.Editor.Inspectors
             }
 
             return foldout;
+        }
+
+        /// <summary>
+        /// Appends an entry that does not repeat the last one. arraySize++ copies the last
+        /// element into the new slot, so "+" added the last system or service again (M07-67):
+        /// its type names, texts and references are cleared and it starts enabled.
+        /// </summary>
+        private static void AppendBlankElement(SerializedProperty arrayProp)
+        {
+            arrayProp.arraySize++;
+            var element = arrayProp.GetArrayElementAtIndex(arrayProp.arraySize - 1);
+            var end = element.GetEndProperty();
+            var child = element.Copy();
+            for (bool more = child.Next(true); more && !SerializedProperty.EqualContents(child, end); more = child.Next(true))
+            {
+                if (child.propertyType == SerializedPropertyType.String) child.stringValue = "";
+                else if (child.propertyType == SerializedPropertyType.ObjectReference) child.objectReferenceValue = null;
+                else if (child.propertyType == SerializedPropertyType.Boolean && child.name == "_enabled") child.boolValue = true;
+            }
+        }
+
+        /// <summary>
+        /// "+" on Dependencies: a menu of the other ModuleConfig assets. An empty slot is not
+        /// an option: ModuleConfig.OnValidate strips null dependencies, so it vanished, and a
+        /// copied slot duplicated the last dependency (M07-67).
+        /// </summary>
+        private void ShowAddDependencyMenu()
+        {
+            var self = target as ModuleConfig;
+            var menu = new GenericMenu();
+            foreach (var guid in AssetDatabase.FindAssets("t:ModuleConfig"))
+            {
+                var config = AssetDatabase.LoadAssetAtPath<ModuleConfig>(AssetDatabase.GUIDToAssetPath(guid));
+                if (config == null || config == self) continue;
+
+                if (HasDependency(config))
+                {
+                    menu.AddDisabledItem(new GUIContent($"{config.ModuleName} (already added)"));
+                }
+                else
+                {
+                    var dependency = config;
+                    menu.AddItem(new GUIContent(config.ModuleName), false, () => AddDependency(dependency));
+                }
+            }
+
+            if (menu.GetItemCount() == 0)
+                menu.AddDisabledItem(new GUIContent("No other ModuleConfig assets"));
+            menu.ShowAsContext();
+        }
+
+        private bool HasDependency(ModuleConfig config)
+        {
+            for (int i = 0; i < _dependenciesProp.arraySize; i++)
+            {
+                if (_dependenciesProp.GetArrayElementAtIndex(i).objectReferenceValue == config)
+                    return true;
+            }
+            return false;
+        }
+
+        private void AddDependency(ModuleConfig config)
+        {
+            serializedObject.Update();
+            _dependenciesProp.arraySize++;
+            _dependenciesProp.GetArrayElementAtIndex(_dependenciesProp.arraySize - 1).objectReferenceValue = config;
+            serializedObject.ApplyModifiedProperties();
         }
 
         private void DrawCustomConfiguration()
@@ -270,9 +341,11 @@ namespace Strada.Core.Editor.Inspectors
                 discoveredSystems.Add(system);
             }
 
-            if (discoveredSystems.Count == 0)
+            // No system names this module: every discovered system is offered one by one, but
+            // not through "Add All", which put other modules' systems into this one (M10-58).
+            bool showingOtherModules = discoveredSystems.Count == 0;
+            if (showingOtherModules)
             {
-                discoveredSystems.Clear();
                 foreach (var system in RuntimeSystemDiscovery.DiscoverSystems())
                 {
                     discoveredSystems.Add(system);
@@ -292,10 +365,17 @@ namespace Strada.Core.Editor.Inspectors
 
             var menu = new GenericMenu();
 
-            menu.AddItem(new GUIContent("Add All Discovered Systems"), false, () =>
+            if (showingOtherModules)
             {
-                AddDiscoveredSystems(discoveredSystems);
-            });
+                menu.AddDisabledItem(new GUIContent($"No systems name module '{moduleName}'; all systems are listed"));
+            }
+            else
+            {
+                menu.AddItem(new GUIContent("Add All Discovered Systems"), false, () =>
+                {
+                    AddDiscoveredSystems(discoveredSystems);
+                });
+            }
 
             menu.AddSeparator("");
 
@@ -303,9 +383,12 @@ namespace Strada.Core.Editor.Inspectors
             {
                 var systemCopy = system;
                 var existing = HasSystem(system.Type);
+                var shownName = showingOtherModules && !string.IsNullOrEmpty(system.Module)
+                    ? $"{system.Type.Name} [{system.Module}]"
+                    : system.Type.Name;
                 var menuLabel = existing ?
-                    $"✓ {system.Type.Name} (already added)" :
-                    system.Type.Name;
+                    $"✓ {shownName} (already added)" :
+                    shownName;
 
                 if (!existing)
                 {
