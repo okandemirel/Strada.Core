@@ -5,6 +5,12 @@
 set -uo pipefail
 CI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/strada-bench-gate.XXXXXX")"
+# Without -e a failed mktemp left WORK empty, and every path below became an absolute one
+# at the filesystem root (mkdir -p /proj /bin /fixtures, and the fixtures written there). Stop instead.
+if [ -z "$WORK" ] || [ ! -d "$WORK" ]; then
+    echo "cannot create a temporary work directory under ${TMPDIR:-/tmp}" >&2
+    exit 2
+fi
 trap 'rm -rf "$WORK"' EXIT
 export STRADA_BENCH_MACHINE="gate-machine"
 
