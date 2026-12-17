@@ -245,7 +245,9 @@ namespace Strada.Core.Play
         // that played, refused the whole run (Codex 2026-09-13 AH#3). Sized
         // from the per-session budget so the reservation is real; a
         // screenshot is a small PNG.
-        const int MaxFrames = MaxSessionsPerRun * MaxFramesPerSession + 8;
+        // Plus one per session: the end-of-session frame is taken after the session's budget
+        // is reset, so a session can use MaxFramesPerSession + 1 (M10-110).
+        const int MaxFrames = MaxSessionsPerRun * (MaxFramesPerSession + 1) + 8;
         const int FramesBetweenCaptures = 15;
         const int MaxSessionsPerRun = PlaythroughVerdict.MaxSessionsPerRun;
         /// <summary>
