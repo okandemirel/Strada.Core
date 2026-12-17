@@ -39,6 +39,38 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             Assert.AreSame(entries1, entries2);
         }
 
+        // M09-80: every cache test asked twice with identical patterns, so a cache that ignored
+        // the patterns altogether passed. Alternating sets, without ClearCache in between.
+        [Test]
+        public void RuntimeScanner_Cache_IsKeyedByThePatterns()
+        {
+            var strada = RuntimeAutoBindingScanner.ScanAssemblies(new[] { "Strada.*" }, new[] { "Unity.*" });
+            Assert.That(strada.Count, Is.GreaterThan(0), "the fixture assemblies carry [AutoRegister] types");
+
+            var none = RuntimeAutoBindingScanner.ScanAssemblies(new[] { "NoSuchAssembly.*" }, new[] { "Unity.*" });
+            Assert.That(none, Is.Empty, "other patterns must not be answered from the cached Strada.* scan");
+
+            var again = RuntimeAutoBindingScanner.ScanAssemblies(new[] { "Strada.*" }, new[] { "Unity.*" });
+            Assert.That(again.Count, Is.EqualTo(strada.Count), "and switching back must not return the empty result");
+
+            var narrower = RuntimeAutoBindingScanner.ScanAssemblies(new[] { "Strada.*" }, new[] { "Unity.*", "Strada.*" });
+            Assert.That(narrower, Is.Empty, "the exclude list is part of the key too");
+        }
+
+        [Test]
+        public void RuntimeScanner_Cache_CopiesThePatternsItWasGiven()
+        {
+            var include = new[] { "Strada.*" };
+            var first = RuntimeAutoBindingScanner.ScanAssemblies(include, new[] { "Unity.*" });
+            Assert.That(first.Count, Is.GreaterThan(0));
+
+            // The caller reuses its array. The cache must not see the change as "same patterns".
+            include[0] = "NoSuchAssembly.*";
+            var second = RuntimeAutoBindingScanner.ScanAssemblies(include, new[] { "Unity.*" });
+
+            Assert.That(second, Is.Empty);
+        }
+
         [Test]
         public void RuntimeScanner_ClearCache_ResetsCache()
         {

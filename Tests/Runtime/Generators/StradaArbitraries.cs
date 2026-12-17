@@ -77,6 +77,10 @@ namespace Strada.Core.Tests.Tests.Runtime.Generators
             // generator sequences.
             int effectiveSeed = seed ?? unchecked(Environment.TickCount + _seedCounter++);
             LastSeed = effectiveSeed;
+            // FsCheck puts the configuration's name in front of its failure message, so every
+            // falsified property now says how to replay itself (M09-88: the hint existed, but
+            // nothing ever attached it to a failure).
+            config.Name = ReplayHint;
 
             // StdGen carries two independent 31-bit streams and FsCheck requires both to be at
             // least 1; this is the same derivation its own mkStdGen performs.

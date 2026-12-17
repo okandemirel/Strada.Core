@@ -1,7 +1,11 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using Microsoft.CodeAnalysis;
 using NUnit.Framework;
 using Strada.Core.DotnetTests.Support;
+using Strada.Core.Editor.ModuleGenerator.Config;
 using Strada.Core.Editor.ModuleGenerator.Templates;
 
 namespace Strada.Core.DotnetTests.ModuleGenerator
@@ -42,17 +46,69 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
         [TestCaseSource(nameof(Selections))]
         public void GeneratedModule_Compiles_AgainstTheFramework(ModuleTemplateOptions options)
         {
-            var references = FrameworkReferences.Require();
             var files = ModuleSourceTemplates.Files(Name, Ns, options);
             Assert.That(files, Is.Not.Empty);
 
+            // M08-24: the module's runtime files go into a runtime assembly, which a player
+            // compiles without UnityEditor or NUnit; they must compile without them here too.
+            // The test files then compile with everything, as their assemblies do.
+            var runtimeFiles = files.Where(f => !IsTestFile(f)).ToList();
+            if (runtimeFiles.Count > 0)
+                AssertCompiles("runtime files, without editor or test assemblies", runtimeFiles, FrameworkReferences.RequireRuntime());
+            AssertCompiles("all files", files, FrameworkReferences.Require());
+        }
+
+        static bool IsTestFile(GeneratedFile f) =>
+            f.Component == ComponentType.RuntimeTests || f.Component == ComponentType.EditorTests;
+
+        static void AssertCompiles(string what, IReadOnlyList<GeneratedFile> files, List<MetadataReference> references)
+        {
             var errors = FrameworkReferences.Compile(files.Select(f => (f.RelativePath, f.Source)), references);
 
             if (errors.Count > 0)
             {
                 var report = string.Join("\n", errors.Select(e => $"{e.Location.SourceTree?.FilePath}: {e.GetMessage()}"));
                 var sources = string.Join("\n\n", files.Select(f => $"// ---- {f.RelativePath}\n{f.Source}"));
-                Assert.Fail($"{errors.Count} compiler error(s):\n{report}\n\n{sources}");
+                Assert.Fail($"{what}: {errors.Count} compiler error(s):\n{report}\n\n{sources}");
+            }
+        }
+
+        // The split above is only worth something if the runtime set really lacks UnityEditor.
+        [Test]
+        public void RuntimeReferences_RejectAnEditorOnlyCall()
+        {
+            const string runtime = "public static class UsesTheEditor { public static void Run() => UnityEditor.EditorApplication.Beep(); }";
+
+            Assert.That(FrameworkReferences.Compile(new[] { ("Runtime.cs", runtime) }, FrameworkReferences.RequireRuntime()), Is.Not.Empty,
+                "a runtime source that calls UnityEditor must not compile against the runtime references");
+            Assert.That(FrameworkReferences.Compile(new[] { ("Editor.cs", runtime) }, FrameworkReferences.Require()), Is.Empty,
+                "with the editor references it compiles, so the failure above is the missing UnityEditor and nothing else");
+        }
+
+        // M08-57: an installation ships a CoreModule per player variation; the editor's own
+        // copy must win whatever order the directory walk yields.
+        [Test]
+        public void FindCoreModule_PrefersTheEditorsOwnCopy()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "strada-coremodule-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string Fake(string relative)
+                {
+                    var path = Path.Combine(root, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    File.WriteAllText(path, "");
+                    return path;
+                }
+                Fake("PlaybackEngines/AndroidPlayer/Variations/il2cpp/Managed/UnityEngine.CoreModule.dll");
+                Fake("PlaybackEngines/iOSSupport/Variations/il2cpp/Managed/UnityEngine.CoreModule.dll");
+                var editor = Fake("Unity.app/Contents/Resources/Scripting/Managed/UnityEngine/UnityEngine.CoreModule.dll");
+
+                Assert.That(FrameworkReferences.FindCoreModule(root), Is.EqualTo(editor));
+            }
+            finally
+            {
+                Directory.Delete(root, recursive: true);
             }
         }
 

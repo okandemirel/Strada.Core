@@ -114,13 +114,20 @@ jobs:
       - name: Ensure xmllint
         run: command -v xmllint >/dev/null || sudo apt-get install -y --no-install-recommends libxml2-utils
 
-      - name: Synthesise host project
-        run: ./Tools/ci/assemble-bench-project.sh "$PWD" "$PWD/BenchProject"
+      # M08-22: the host project is built outside the checkout. Inside it, the project, its
+      # Library/ and Assets/Editor/CiBuild.cs sat within the package root it references
+      # through file:, so Unity imported its own host project as part of the package.
+      - name: Host project location
+        run: echo "BENCH=$RUNNER_TEMP/BenchProject" >> "$GITHUB_ENV"
 
+      - name: Synthesise host project
+        run: ./Tools/ci/assemble-bench-project.sh "$PWD" "$BENCH"
+
+      # hashFiles reads only the workspace; the manifest is written by this script alone.
       - uses: actions/cache@v4
         with:
-          path: BenchProject/Library
-          key: Library-${{ env.STRADA_UNITY_VERSION }}-${{ hashFiles('BenchProject/Packages/manifest.json') }}
+          path: ${{ env.BENCH }}/Library
+          key: Library-${{ env.STRADA_UNITY_VERSION }}-${{ hashFiles('Tools/ci/assemble-bench-project.sh') }}
           restore-keys: Library-${{ env.STRADA_UNITY_VERSION }}-
 
       - name: Install the Unity CLI
@@ -139,7 +146,7 @@ jobs:
         env:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
-        run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" editmode
+        run: ./Tools/ci/run-tests.sh "$BENCH" editmode
 
       # M09-04: the editor defines UNITY_EDITOR for every assembly, so a runtime test that
       # calls an editor-only member compiles here and breaks only the IL2CPP player job. This
@@ -150,7 +157,7 @@ jobs:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
           STRADA_COMPILE_METHOD: CiBuild.CompilePlayerTests
-        run: ./Tools/ci/compile.sh "$PWD/BenchProject" "$PWD/player-compile.log"
+        run: ./Tools/ci/compile.sh "$BENCH" "$RUNNER_TEMP/player-compile.log"
 
       # Runs after a failed editmode step (both results are wanted), but not after a
       # failed setup step or a cancellation: the editmode step is skipped in those cases.
@@ -159,7 +166,19 @@ jobs:
         env:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
-        run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" playmode
+        run: ./Tools/ci/run-tests.sh "$BENCH" playmode
+
+      # M08-51: every other step builds the host with STRADA_PLAYTHROUGH defined, which is
+      # not what a consumer has. This compiles the package in a host without the define.
+      # Not yet watched end to end, like the rest of this job.
+      - name: Compile without the play-through define
+        if: ${{ !cancelled() && steps.editmode.outcome != 'skipped' }}
+        env:
+          UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
+          UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
+        run: |
+          STRADA_PLAYTHROUGH_DEFINE=0 ./Tools/ci/assemble-bench-project.sh "$PWD" "$RUNNER_TEMP/NoPlaythroughProject"
+          ./Tools/ci/compile.sh "$RUNNER_TEMP/NoPlaythroughProject" "$RUNNER_TEMP/no-playthrough-compile.log"
 
       # The generated-source compilation tests need the package as Unity built it and the
       # editor's assemblies; on the push/PR tier they report themselves as skipped, here
@@ -173,7 +192,7 @@ jobs:
         run: |
           . ./Tools/ci/unity-env.sh
           export UNITY="$UNITY_EDITOR"
-          export STRADA_BENCH_DIR="$PWD/BenchProject"
+          export STRADA_BENCH_DIR="$BENCH"
           # The toolchain is present here by construction; a lookup that fails is a failure,
           # not a skip.
           export STRADA_REQUIRE_TOOLCHAIN=1
@@ -184,9 +203,10 @@ jobs:
         with:
           name: test-results
           path: |
-            test-editmode.xml
-            test-playmode.xml
-            player-compile.log
+            ${{ runner.temp }}/test-editmode.xml
+            ${{ runner.temp }}/test-playmode.xml
+            ${{ runner.temp }}/player-compile.log
+            ${{ runner.temp }}/no-playthrough-compile.log
 
   # QA-02: the Editor/Mono numbers say nothing about a shipped IL2CPP player, and a closed
   # generic job whose RegisterGenericJobType is missing only shows up there. This builds
@@ -202,8 +222,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ensure xmllint
         run: command -v xmllint >/dev/null || sudo apt-get install -y --no-install-recommends libxml2-utils
+      - name: Host project location
+        run: echo "BENCH=$RUNNER_TEMP/BenchProject" >> "$GITHUB_ENV"
       - name: Synthesise host project
-        run: ./Tools/ci/assemble-bench-project.sh "$PWD" "$PWD/BenchProject"
+        run: ./Tools/ci/assemble-bench-project.sh "$PWD" "$BENCH"
       - name: Install the Unity CLI
         run: curl -fsSL https://public-cdn.cloud.unity3d.com/hub/prod/cli/install.sh | bash
       - name: Install the editor with Linux IL2CPP support
@@ -217,25 +239,25 @@ jobs:
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
         run: |
           . ./Tools/ci/unity-env.sh
-          "$UNITY_EDITOR" -batchmode -nographics -quit -projectPath "$PWD/BenchProject" \
-            -executeMethod CiBuild.ConfigureIl2Cpp -logFile "$PWD/il2cpp-configure.log"
+          "$UNITY_EDITOR" -batchmode -nographics -quit -projectPath "$BENCH" \
+            -executeMethod CiBuild.ConfigureIl2Cpp -logFile "$RUNNER_TEMP/il2cpp-configure.log"
       - name: Run the AOT and functional categories in the player
         env:
           UNITY_SERVICE_ACCOUNT_ID: ${{ secrets.UNITY_SERVICE_ACCOUNT_ID }}
           UNITY_SERVICE_ACCOUNT_SECRET: ${{ secrets.UNITY_SERVICE_ACCOUNT_SECRET }}
           STRADA_UNITY_CLI: ""
           STRADA_TEST_TIMEOUT: "3600"
-        run: ./Tools/ci/run-tests.sh "$PWD/BenchProject" StandaloneLinux64 -testCategory "!Performance;!Benchmark;!Stress"
+        run: ./Tools/ci/run-tests.sh "$BENCH" StandaloneLinux64 -testCategory "!Performance;!Benchmark;!Stress"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: il2cpp-player-results
           path: |
-            test-StandaloneLinux64.xml
-            test-StandaloneLinux64.log
-            il2cpp-configure.log
-            test-editmode.log
-            test-playmode.log
+            ${{ runner.temp }}/test-StandaloneLinux64.xml
+            ${{ runner.temp }}/test-StandaloneLinux64.log
+            ${{ runner.temp }}/il2cpp-configure.log
+            ${{ runner.temp }}/test-editmode.log
+            ${{ runner.temp }}/test-playmode.log
           if-no-files-found: ignore
 
   docs:
@@ -248,7 +270,7 @@ jobs:
       - name: Referenced scripts exist
         run: |
           fail=0
-          for f in $(grep -ohE '\./[A-Za-z0-9_/.-]+\.sh' README.md Documentation~/*.md | sort -u); do
+          for f in $(grep -ohE '\./[A-Za-z0-9_/.~-]+\.sh' README.md Documentation~/*.md | sort -u); do
             [ -f "${f#./}" ] || { echo "::error::$f is referenced in the docs but does not exist"; fail=1; }
           done
           exit $fail

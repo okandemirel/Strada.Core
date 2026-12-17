@@ -54,6 +54,8 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             view.Unbind();
 
             Assert.IsFalse(view.IsBound);
+            // M09-75: the test is named for the entity, which it never checked.
+            Assert.AreEqual(default(Entity), view.Entity, "Unbind must clear the entity handle");
         }
 
         [Test]

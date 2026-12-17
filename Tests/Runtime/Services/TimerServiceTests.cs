@@ -66,17 +66,25 @@ namespace Strada.Core.Tests.Tests.Runtime.Services
         [Test]
         public void Schedule_ExecutesWithDelayAndInterval()
         {
-            var executed = false;
-            _timerService.Schedule(0.5f, 0f, 1, () => executed = true);
+            // M09-73: interval 0 and one repeat tested only the delay. A real interval and
+            // three repeats; binary fractions keep the float arithmetic exact.
+            var count = 0;
+            _timerService.Schedule(0.5f, 0.25f, 3, () => count++);
 
-            _timerService.Update(0.1f);
-            Assert.IsFalse(executed);
+            _timerService.Update(0.25f);
+            Assert.AreEqual(0, count, "the delay has not passed");
+            _timerService.Update(0.25f);
+            Assert.AreEqual(1, count, "first run after the delay");
 
-            _timerService.Update(0.3f);
-            Assert.IsFalse(executed);
+            _timerService.Update(0.125f);
+            Assert.AreEqual(1, count, "the interval, not the delay, comes next");
+            _timerService.Update(0.125f);
+            Assert.AreEqual(2, count);
 
-            _timerService.Update(0.2f);
-            Assert.IsTrue(executed);
+            _timerService.Update(0.25f);
+            Assert.AreEqual(3, count);
+            _timerService.Update(0.25f);
+            Assert.AreEqual(3, count, "three runs, then the timer is done");
         }
 
         [Test]
@@ -96,13 +104,17 @@ namespace Strada.Core.Tests.Tests.Runtime.Services
         public void Resume_ContinuesTimer()
         {
             var executed = false;
-            var handle = _timerService.After(0.2f, () => executed = true);
+            var handle = _timerService.After(0.25f, () => executed = true);
 
-            _timerService.Update(0.1f);
+            _timerService.Update(0.125f);
             handle.Pause();
             _timerService.Update(0.5f);
+            // M09-73: without this a timer that ignored Pause also passed.
+            Assert.IsFalse(executed, "a paused timer does not run");
             handle.Resume();
-            _timerService.Update(0.15f);
+            _timerService.Update(0.0625f);
+            Assert.IsFalse(executed, "the paused time did not count");
+            _timerService.Update(0.0625f);
 
             Assert.IsTrue(executed);
         }

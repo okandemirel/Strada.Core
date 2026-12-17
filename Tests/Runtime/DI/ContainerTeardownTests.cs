@@ -135,15 +135,11 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
 
             for (int round = 0; round < 20; round++)
             {
-                var gate = new ManualResetEventSlim();
-                var threads = new Thread[8];
-                for (int i = 0; i < threads.Length; i++)
-                {
-                    threads[i] = new Thread(() => { gate.Wait(5000); container.Resolve<Tracked>(); });
-                    threads[i].Start();
-                }
-                gate.Set();
-                foreach (var t in threads) Assert.That(t.Join(5000), Is.True);
+                // M09-68: the racers start together, and what each resolved is checked; a
+                // resolve that threw or returned another object used to go unnoticed.
+                var resolved = new Tracked[8];
+                ConcurrentRun.Run(resolved.Length, i => resolved[i] = container.Resolve<Tracked>());
+                Assert.That(resolved, Is.All.SameAs(instance), $"round {round}: every racer gets the registered instance");
                 Assert.That(instance.Disposed, Is.EqualTo(round), $"round {round}: a resolve must never dispose the registered instance (only the {round} earlier root disposals count)");
                 // A fresh container each round so the first-resolve race happens again.
                 container.Dispose();
@@ -168,15 +164,9 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             for (int round = 0; round < 20; round++)
             {
                 var scope = container.CreateScope();
-                var gate = new ManualResetEventSlim();
-                var threads = new Thread[8];
-                for (int i = 0; i < threads.Length; i++)
-                {
-                    threads[i] = new Thread(() => { gate.Wait(5000); scope.Resolve<Tracked>(); });
-                    threads[i].Start();
-                }
-                gate.Set();
-                foreach (var t in threads) Assert.That(t.Join(5000), Is.True);
+                var resolved = new Tracked[8];
+                ConcurrentRun.Run(resolved.Length, i => resolved[i] = scope.Resolve<Tracked>());
+                Assert.That(resolved, Is.All.SameAs(shared), $"round {round}: every racer gets the factory's object");
                 Assert.That(shared.Disposed, Is.EqualTo(round), $"round {round}: a losing resolve must not dispose the published object");
                 scope.Dispose();
                 Assert.That(shared.Disposed, Is.EqualTo(round + 1), "the scope releases it exactly once");

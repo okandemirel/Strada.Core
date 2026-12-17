@@ -76,13 +76,25 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
         {
             var builder = new ContainerBuilder();
 
+            // M09-75: this registered only a Singleton. One registration per lifetime, each
+            // checked for the sharing that lifetime promises.
             builder.Register<ITestService, TestService>(Lifetime.Singleton);
-            var container = builder.Build();
+            builder.Register<TransientService>(Lifetime.Transient);
+            builder.Register<ScopedService>(Lifetime.Scoped);
+            using var container = builder.Build();
 
-            var instance1 = container.Resolve<ITestService>();
-            var instance2 = container.Resolve<ITestService>();
-            Assert.AreSame(instance1, instance2);
+            Assert.AreSame(container.Resolve<ITestService>(), container.Resolve<ITestService>(), "singleton: one instance");
+            Assert.AreNotSame(container.Resolve<TransientService>(), container.Resolve<TransientService>(), "transient: one per resolve");
+
+            using var scopeA = container.CreateScope();
+            using var scopeB = container.CreateScope();
+            var a = scopeA.Resolve<ScopedService>();
+            Assert.AreSame(a, scopeA.Resolve<ScopedService>(), "scoped: one per scope");
+            Assert.AreNotSame(a, scopeB.Resolve<ScopedService>(), "scoped: not shared across scopes");
         }
+
+        public class TransientService { }
+        public class ScopedService { }
 
         [Test]
         public void Register_AbstractClass_ThrowsException()

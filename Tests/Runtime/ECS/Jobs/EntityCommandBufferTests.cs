@@ -28,6 +28,82 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Jobs
             _entityManager?.Dispose();
         }
 
+        // M09-39: SetUp registers Position and Velocity by hand, so no test showed that
+        // recording registers a type on first use. Each type below is recorded by exactly one
+        // test and used nowhere else in this assembly, so its handler can only come from
+        // the recording call (the registry is process-wide and never forgets).
+        private struct FirstUseAdd : IComponent { public int Value; }
+        private struct FirstUseDeferred : IComponent { public int Value; }
+        private struct FirstUseSet : IComponent { public int Value; }
+        private struct FirstUseRemove : IComponent { public int Value; }
+
+        [Test]
+        public void AddComponent_ATypeNeverRegistered_IsAppliedAtPlayback()
+        {
+            var entity = _entityManager.CreateEntity();
+            var ecb = new EntityCommandBuffer(Allocator.TempJob);
+            try
+            {
+                ecb.AddComponent(entity, new FirstUseAdd { Value = 7 });
+                ecb.Playback(_entityManager);
+
+                Assert.IsTrue(_entityManager.HasComponent<FirstUseAdd>(entity), "the command was dropped at playback");
+                Assert.AreEqual(7, _entityManager.GetComponent<FirstUseAdd>(entity).Value);
+            }
+            finally { ecb.Dispose(); }
+        }
+
+        [Test]
+        public void AddComponent_ToADeferredEntity_ATypeNeverRegistered_IsAppliedAtPlayback()
+        {
+            var ecb = new EntityCommandBuffer(Allocator.TempJob);
+            try
+            {
+                var deferred = ecb.CreateEntity();
+                ecb.AddComponent(deferred, new FirstUseDeferred { Value = 8 });
+                ecb.Playback(_entityManager);
+
+                Assert.AreEqual(1, _entityManager.EntityCount);
+                var entity = _entityManager.GetEntity(System.Linq.Enumerable.First(_entityManager.GetAllEntities()));
+                Assert.IsTrue(_entityManager.HasComponent<FirstUseDeferred>(entity), "the command was dropped at playback");
+                Assert.AreEqual(8, _entityManager.GetComponent<FirstUseDeferred>(entity).Value);
+            }
+            finally { ecb.Dispose(); }
+        }
+
+        [Test]
+        public void SetComponent_ATypeNeverRegistered_IsAppliedAtPlayback()
+        {
+            var entity = _entityManager.CreateEntity();
+            // EntityManager.AddComponent does not touch the playback registry.
+            _entityManager.AddComponent(entity, new FirstUseSet { Value = 1 });
+            var ecb = new EntityCommandBuffer(Allocator.TempJob);
+            try
+            {
+                ecb.SetComponent(entity, new FirstUseSet { Value = 9 });
+                ecb.Playback(_entityManager);
+
+                Assert.AreEqual(9, _entityManager.GetComponent<FirstUseSet>(entity).Value, "the command was dropped at playback");
+            }
+            finally { ecb.Dispose(); }
+        }
+
+        [Test]
+        public void RemoveComponent_ATypeNeverRegistered_IsAppliedAtPlayback()
+        {
+            var entity = _entityManager.CreateEntity();
+            _entityManager.AddComponent(entity, new FirstUseRemove { Value = 1 });
+            var ecb = new EntityCommandBuffer(Allocator.TempJob);
+            try
+            {
+                ecb.RemoveComponent<FirstUseRemove>(entity);
+                ecb.Playback(_entityManager);
+
+                Assert.IsFalse(_entityManager.HasComponent<FirstUseRemove>(entity), "the command was dropped at playback");
+            }
+            finally { ecb.Dispose(); }
+        }
+
         [Test]
         public void CreateEntity_PlaybackCreatesEntities()
         {

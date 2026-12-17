@@ -91,15 +91,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Communication
 
             cts.CancelAfter(10);
 
+            // M09-36: an empty catch passed for a bus that swallowed the cancellation and
+            // returned normally; the cancellation must reach the caller.
+            OperationCanceledException caught = null;
             try
             {
                 await _bus.SendAsync(new TestSignal { Value = 1 }, cts.Token);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException e)
             {
-                // Expected
+                caught = e;
             }
 
+            Assert.IsNotNull(caught, "SendAsync must surface the handler's cancellation");
             Assert.IsTrue(handlerStarted);
             Assert.IsFalse(handlerCompleted);
         }

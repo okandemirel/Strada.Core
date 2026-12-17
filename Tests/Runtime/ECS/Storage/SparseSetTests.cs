@@ -89,6 +89,11 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Storage
             Assert.IsFalse(set.Contains(1));
             Assert.IsTrue(set.Contains(0));
             Assert.IsTrue(set.Contains(2));
+            // M09-70: the last element moved into the hole; each entity must still read its
+            // own value, not its new neighbour's or the removed one's.
+            Assert.AreEqual(10, set.Get(0).Value);
+            Assert.AreEqual(30, set.Get(2).Value);
+            Assert.AreEqual(1, set.GetDenseIndex(2), "entity 2 was swapped into the removed slot");
 
             set.Dispose();
         }

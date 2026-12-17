@@ -1,6 +1,8 @@
 using System.Linq;
 using NUnit.Framework;
 using Strada.Core.Communication;
+using Strada.Core.ECS;
+using Strada.Core.ECS.World;
 using Strada.Core.Editor.DataProviders;
 using Strada.Core.Editor.DataProviders.Models;
 
@@ -58,6 +60,35 @@ namespace Strada.Core.Editor.Tests.DataProviders
             Assert.That(((Ping)entries[0].Payload).Value, Is.EqualTo(9));
             Assert.That(entries[1].HasHandler, Is.True);
             Assert.That(entries[2].HasHandler, Is.True);
+        }
+
+        // M09-82: every other test hands the bus over through AttachTo, so the attach that
+        // StartLogging does on its own, to the current World's bus, was never exercised.
+        [Test]
+        public void StartLogging_AttachesToTheCurrentWorldsBus()
+        {
+            var world = new ECSBuilder().AsCurrent().Build();
+            try
+            {
+                Assert.That(World.Current, Is.SameAs(world));
+
+                _provider.StartLogging();
+
+                Assert.That(world.EventBus.Observer, Is.Not.Null, "StartLogging must attach to World.Current's bus by itself");
+                world.EventBus.Subscribe<Ping>(_ => { });
+                world.EventBus.Publish(new Ping { Value = 4 });
+                var entries = _provider.GetLogEntries();
+                Assert.That(entries, Has.Count.EqualTo(1));
+                Assert.That(((Ping)entries[0].Payload).Value, Is.EqualTo(4));
+
+                _provider.StopLogging();
+                Assert.That(world.EventBus.Observer, Is.Null);
+            }
+            finally
+            {
+                _provider.StopLogging();
+                world.Dispose();
+            }
         }
 
         [Test]

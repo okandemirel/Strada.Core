@@ -114,19 +114,24 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS
         {
             var entities = new EntityManager();
             var archetypes = new ArchetypeManager(entities);
+            // M09-86: a failed assert skipped the disposal and leaked both managers.
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                for (int i = 0; i < 10_000; i++)
+                    archetypes.CreateEntity<BenchDescriptor>();
+                sw.Stop();
 
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            for (int i = 0; i < 10_000; i++)
-                archetypes.CreateEntity<BenchDescriptor>();
-            sw.Stop();
+                UnityEngine.Debug.Log($"[Archetype] 10k entity creation: {sw.ElapsedMilliseconds}ms ({sw.ElapsedTicks * 1000.0 / 10_000 / System.Diagnostics.Stopwatch.Frequency * 1_000_000:F0}ns/entity)");
 
-            UnityEngine.Debug.Log($"[Archetype] 10k entity creation: {sw.ElapsedMilliseconds}ms ({sw.ElapsedTicks * 1000.0 / 10_000 / System.Diagnostics.Stopwatch.Frequency * 1_000_000:F0}ns/entity)");
-
-            Assert.AreEqual(10_000, archetypes.GetEntityCount<BenchDescriptor>());
-            Assert.Less(sw.ElapsedMilliseconds, 100);
-
-            archetypes.Dispose();
-            entities.Dispose();
+                Assert.AreEqual(10_000, archetypes.GetEntityCount<BenchDescriptor>());
+                Assert.Less(sw.ElapsedMilliseconds, 100);
+            }
+            finally
+            {
+                archetypes.Dispose();
+                entities.Dispose();
+            }
         }
 
         [Test]
@@ -134,18 +139,22 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS
         {
             var entities = new EntityManager();
             var archetypes = new ArchetypeManager(entities);
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                archetypes.CreateEntities<BenchDescriptor>(10_000);
+                sw.Stop();
 
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            archetypes.CreateEntities<BenchDescriptor>(10_000);
-            sw.Stop();
+                UnityEngine.Debug.Log($"[Archetype] 10k batch creation: {sw.ElapsedMilliseconds}ms ({sw.ElapsedTicks * 1000.0 / 10_000 / System.Diagnostics.Stopwatch.Frequency * 1_000_000:F0}ns/entity)");
 
-            UnityEngine.Debug.Log($"[Archetype] 10k batch creation: {sw.ElapsedMilliseconds}ms ({sw.ElapsedTicks * 1000.0 / 10_000 / System.Diagnostics.Stopwatch.Frequency * 1_000_000:F0}ns/entity)");
-
-            Assert.AreEqual(10_000, archetypes.GetEntityCount<BenchDescriptor>());
-            Assert.Less(sw.ElapsedMilliseconds, 100);
-
-            archetypes.Dispose();
-            entities.Dispose();
+                Assert.AreEqual(10_000, archetypes.GetEntityCount<BenchDescriptor>());
+                Assert.Less(sw.ElapsedMilliseconds, 100);
+            }
+            finally
+            {
+                archetypes.Dispose();
+                entities.Dispose();
+            }
         }
 
         private struct BenchPosition : IComponent { public float X, Y, Z; }
