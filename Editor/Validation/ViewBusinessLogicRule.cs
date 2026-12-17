@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Strada.Core.Patterns;
+using Strada.Core.Patterns.Interfaces;
 
 namespace Strada.Core.Editor.Validation
 {
@@ -66,7 +68,9 @@ namespace Strada.Core.Editor.Validation
             if (type == null || type.IsInterface || type.IsAbstract)
                 return false;
 
-            return typeof(View).IsAssignableFrom(type);
+            // IView as well as the View base class: a MonoBehaviour that implements the
+            // interface directly is a view too, and was never looked at (M06-63).
+            return typeof(View).IsAssignableFrom(type) || typeof(IView).IsAssignableFrom(type);
         }
 
         public IEnumerable<ValidationIssue> Validate(Type type)
@@ -77,7 +81,9 @@ namespace Strada.Core.Editor.Validation
 
             foreach (var method in methods)
             {
-                if (method.IsSpecialName)
+                // Lambdas and local functions compile to methods named <Outer>b__0 or
+                // <Outer>g__Local|0_0 on this type; the source never declared them (M06-25).
+                if (method.IsSpecialName || IsCompilerGenerated(method))
                     continue;
 
                 if (HasBusinessLogicMethodName(method.Name))
@@ -138,12 +144,39 @@ namespace Strada.Core.Editor.Validation
 
             foreach (var pattern in BusinessLogicMethodPatterns)
             {
-                if (methodName.Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                if (ContainsWord(methodName, pattern))
                     return true;
             }
 
             return false;
         }
+
+        /// <summary>
+        /// True when <paramref name="word"/> appears in <paramref name="name"/> as a whole
+        /// PascalCase word: at the start (any case) or with its capital letter, and not
+        /// followed by a lowercase letter. A plain substring test read Reload as Load,
+        /// Download as Load and Processor as Process (M06-25).
+        /// </summary>
+        private static bool ContainsWord(string name, string word)
+        {
+            if (name.StartsWith(word, StringComparison.OrdinalIgnoreCase) && EndsWord(name, word.Length))
+                return true;
+
+            for (int i = name.IndexOf(word, 1, StringComparison.Ordinal);
+                 i > 0;
+                 i = i + 1 < name.Length ? name.IndexOf(word, i + 1, StringComparison.Ordinal) : -1)
+            {
+                if (EndsWord(name, i + word.Length))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool EndsWord(string name, int end) => end >= name.Length || !char.IsLower(name[end]);
+
+        private static bool IsCompilerGenerated(MethodInfo method) =>
+            method.Name.IndexOf('<') >= 0 || method.IsDefined(typeof(CompilerGeneratedAttribute), false);
 
         /// <summary>
         /// Checks if a type is a service type.
@@ -156,11 +189,14 @@ namespace Strada.Core.Editor.Validation
             if (typeof(Service).IsAssignableFrom(type))
                 return true;
 
+            if (typeof(IService).IsAssignableFrom(type))
+                return true;
+
+            // *Handler and *Manager are not services: a click handler or an audio manager on
+            // a view is ordinary view code (M06-25).
             var typeName = type.Name;
-            if (typeName.EndsWith("Service") || 
-                typeName.EndsWith("Repository") || 
-                typeName.EndsWith("Manager") ||
-                typeName.EndsWith("Handler"))
+            if (typeName.EndsWith("Service", StringComparison.Ordinal) ||
+                typeName.EndsWith("Repository", StringComparison.Ordinal))
             {
                 return true;
             }

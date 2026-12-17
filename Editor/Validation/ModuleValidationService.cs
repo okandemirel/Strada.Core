@@ -83,6 +83,9 @@ namespace Strada.Core.Editor.Validation
 
             foreach (var module in modules)
             {
+                if (module == null || module.Dependencies == null)
+                    continue;
+
                 foreach (var dep in module.Dependencies)
                 {
                     if (dep != null && !enabledSet.Contains(dep))
@@ -101,6 +104,9 @@ namespace Strada.Core.Editor.Validation
 
             foreach (var module in modules)
             {
+                if (module == null)
+                    continue;
+
                 if (HasCycle(module, visited, visiting, enabledSet, out var cyclePath))
                 {
                     if (!reportedCycles.Add(BuildCycleKey(cyclePath)))
@@ -131,13 +137,15 @@ namespace Strada.Core.Editor.Validation
         }
 
         /// <summary>
-        /// Checks for duplicate module configs in the list.
+        /// Checks for duplicate module configs in the list: the same asset added twice, or two
+        /// assets that carry one module name (M06-60).
         /// </summary>
         public static List<ModuleValidationResult> CheckForDuplicates(IList<ModuleConfig> modules)
         {
             var results = new List<ModuleValidationResult>();
             var seen = new HashSet<ModuleConfig>();
-            var duplicates = new HashSet<ModuleConfig>();
+            var duplicates = new List<ModuleConfig>();
+            var byName = new Dictionary<string, List<ModuleConfig>>(StringComparer.Ordinal);
 
             foreach (var module in modules)
             {
@@ -145,8 +153,15 @@ namespace Strada.Core.Editor.Validation
 
                 if (!seen.Add(module))
                 {
-                    duplicates.Add(module);
+                    if (!duplicates.Contains(module))
+                        duplicates.Add(module);
+                    continue;
                 }
+
+                var name = module.ModuleName ?? string.Empty;
+                if (!byName.TryGetValue(name, out var sameName))
+                    byName[name] = sameName = new List<ModuleConfig>();
+                sameName.Add(module);
             }
 
             foreach (var dup in duplicates)
@@ -156,6 +171,18 @@ namespace Strada.Core.Editor.Validation
                     IsValid = false,
                     ModuleName = dup.ModuleName,
                     Errors = new List<string> { $"Module '{dup.ModuleName}' is added multiple times to the bootstrapper." },
+                    Warnings = new List<string>()
+                });
+            }
+
+            foreach (var pair in byName)
+            {
+                if (pair.Value.Count < 2) continue;
+                results.Add(new ModuleValidationResult
+                {
+                    IsValid = false,
+                    ModuleName = pair.Key,
+                    Errors = new List<string> { $"{pair.Value.Count} different module configs are named '{pair.Key}'." },
                     Warnings = new List<string>()
                 });
             }
@@ -247,6 +274,21 @@ namespace Strada.Core.Editor.Validation
                 }
             }
 
+            // Systems were never checked; an entry without a resolvable type is skipped at
+            // startup, which is worth a warning here (M06-60).
+            var systems = module.Systems;
+            if (systems != null)
+            {
+                for (int i = 0; i < systems.Count; i++)
+                {
+                    var entry = systems[i];
+                    if (entry == null || !entry.IsValid)
+                    {
+                        warnings.Add($"System entry at index {i} has no valid system type.");
+                    }
+                }
+            }
+
             var services = module.Services;
             if (services != null)
             {
@@ -316,7 +358,7 @@ namespace Strada.Core.Editor.Validation
 
             visiting.Add(current);
 
-            foreach (var dep in current.Dependencies)
+            foreach (var dep in current.Dependencies ?? (IReadOnlyList<ModuleConfig>)Array.Empty<ModuleConfig>())
             {
                 if (dep != null && enabledSet.Contains(dep))
                 {
