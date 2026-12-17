@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text;
 using Strada.Core.Editor.DataProviders;
 using Strada.Core.Editor.DataProviders.Models;
+using Strada.Core.Editor.Utilities;
 using UnityEditor;
 using UnityEngine;
 
@@ -159,7 +160,10 @@ namespace Strada.Core.Editor.Windows
 
         private void OnInspectorUpdate()
         {
-            if (!Application.isPlaying || _isPaused) return;
+            if (!Application.isPlaying) return;
+            // A World created or replaced after logging started is followed (M10-74).
+            _busDataProvider.FollowAmbientBus(Strada.Core.ECS.World.World.Current?.EventBus);
+            if (_isPaused) return;
 
             if (EditorApplication.timeSinceStartup - _lastRefreshTime > _refreshInterval)
             {
@@ -188,7 +192,7 @@ namespace Strada.Core.Editor.Windows
 
             _selectedMessageStyle = new GUIStyle(_messageItemStyle)
             {
-                normal = { background = CreateColorTexture(_selectedColor) }
+                normal = { background = StradaEditorStyles.CreateColorTexture(_selectedColor) }
             };
 
             _eventStyle = new GUIStyle(EditorStyles.miniLabel)
@@ -229,14 +233,6 @@ namespace Strada.Core.Editor.Windows
             };
 
             _stylesInitialized = true;
-        }
-
-        private Texture2D CreateColorTexture(Color color)
-        {
-            var tex = new Texture2D(1, 1);
-            tex.SetPixel(0, 0, color);
-            tex.Apply();
-            return tex;
         }
 
         private void OnGUI()
@@ -409,7 +405,7 @@ namespace Strada.Core.Editor.Windows
 
             if (_cachedEventTypes.Count == 0)
             {
-                EditorGUILayout.HelpBox("No events found or not in Play Mode.", MessageType.Info);
+                EditorGUILayout.HelpBox("No subscribed events found, or not in Play Mode. Press Refresh Graph after subscribing.", MessageType.Info);
             }
             else
             {
@@ -433,10 +429,13 @@ namespace Strada.Core.Editor.Windows
             {
                 try
                 {
+                    // Any struct can be an event: the graph used to list only types named
+                    // *Event or *Signal (M10-78). It lists those with subscribers, decided
+                    // here rather than on every repaint.
                     foreach (var type in assembly.GetTypes())
                     {
-                        if (type.IsValueType && !type.IsPrimitive && !type.IsEnum &&
-                           (type.Name.EndsWith("Event") || type.Name.EndsWith("Signal")))
+                        if (type.IsValueType && !type.IsPrimitive && !type.IsEnum && !type.ContainsGenericParameters &&
+                            _busDataProvider.GetSubscriberCount(type) > 0)
                         {
                             _cachedEventTypes.Add(type);
                         }
@@ -930,8 +929,9 @@ namespace Strada.Core.Editor.Windows
         }
 
         /// <summary>
-        /// Draws triggered messages section - messages that arrived within 1ms
-        /// of the selected message, implying a causal chain.
+        /// Draws the messages logged within 1ms of the selected one, before or after it: a
+        /// possible causal chain. A message published from a handler is logged before the
+        /// message whose handler published it.
         /// </summary>
         private void DrawTriggeredMessages(MessageLogEntry selectedEntry)
         {
@@ -939,25 +939,11 @@ namespace Strada.Core.Editor.Windows
             var selectedIndex = _displayedEntries.IndexOf(selectedEntry);
             if (selectedIndex < 0) return;
 
-            // Look at subsequent messages within the chain threshold
-            for (int i = selectedIndex + 1; i < _displayedEntries.Count; i++)
-            {
-                var candidate = _displayedEntries[i];
-                var timeDiffMs = (candidate.Timestamp - selectedEntry.Timestamp).TotalMilliseconds;
-
-                if (timeDiffMs <= MessageChainThresholdMs && timeDiffMs >= 0)
-                {
-                    triggeredMessages.Add(candidate);
-                }
-                else
-                {
-                    break;
-                }
-            }
+            CollectChainNeighbours(_displayedEntries, selectedIndex, MessageChainThresholdMs, triggeredMessages);
 
             if (triggeredMessages.Count == 0) return;
 
-            EditorGUILayout.LabelField("Triggered Messages", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Related Messages", EditorStyles.boldLabel);
             EditorGUILayout.BeginVertical(EditorStyles.helpBox);
             EditorGUILayout.LabelField($"Messages arriving within {MessageChainThresholdMs}ms (possible causal chain):", EditorStyles.miniLabel);
 
@@ -974,7 +960,7 @@ namespace Strada.Core.Editor.Windows
 
                 var trigTypeName = triggered.MessageType?.Name ?? "Unknown";
                 var timeDiff = (triggered.Timestamp - selectedEntry.Timestamp).TotalMilliseconds;
-                GUILayout.Label($"{trigTypeName} (+{timeDiff:F3}ms)", EditorStyles.label);
+                GUILayout.Label($"{trigTypeName} ({timeDiff:+0.000;-0.000}ms)", EditorStyles.label);
 
                 GUILayout.FlexibleSpace();
 
@@ -989,6 +975,30 @@ namespace Strada.Core.Editor.Windows
             }
 
             EditorGUILayout.EndVertical();
+        }
+
+        /// <summary>
+        /// The entries logged within <paramref name="thresholdMs"/> of the one at
+        /// <paramref name="selectedIndex"/>, on either side, in log order. Both sides matter:
+        /// the bus tells its observer after the handlers have run, so a message published
+        /// inside a handler is logged BEFORE the message that caused it (M05-34).
+        /// </summary>
+        internal static void CollectChainNeighbours(IReadOnlyList<MessageLogEntry> entries, int selectedIndex,
+            double thresholdMs, List<MessageLogEntry> into)
+        {
+            var selected = entries[selectedIndex];
+            int first = selectedIndex;
+            while (first > 0 && (selected.Timestamp - entries[first - 1].Timestamp).TotalMilliseconds <= thresholdMs)
+                first--;
+            for (int i = first; i < selectedIndex; i++)
+                into.Add(entries[i]);
+
+            for (int i = selectedIndex + 1; i < entries.Count; i++)
+            {
+                var timeDiffMs = (entries[i].Timestamp - selected.Timestamp).TotalMilliseconds;
+                if (timeDiffMs > thresholdMs || timeDiffMs < 0) break;
+                into.Add(entries[i]);
+            }
         }
 
         private void DrawPayloadFields(object payload)

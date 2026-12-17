@@ -62,8 +62,12 @@ namespace Strada.Core.Editor.DataProviders
         {
             if (_isLogging) return;
             _isLogging = true;
-            AttachTo(World.Current?.EventBus);
+            _followAmbient = true;
+            AttachCore(World.Current?.EventBus);
         }
+
+        // True while logging follows the ambient World's bus; an explicit AttachTo pins it.
+        private bool _followAmbient;
 
         /// <summary>
         /// Stops logging and detaches from the bus.
@@ -80,10 +84,28 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public void AttachTo(EventBus bus)
         {
+            _followAmbient = false;
+            AttachCore(bus);
+        }
+
+        private void AttachCore(EventBus bus)
+        {
             Detach();
             if (bus == null) return;
             _observedBus = bus;
             bus.Observer = _observer;
+        }
+
+        /// <summary>
+        /// Called on each editor poll with the ambient World's bus. StartLogging attached once
+        /// to the bus World.Current had then; a World created or replaced afterwards was never
+        /// watched (M10-74). An explicit <see cref="AttachTo"/> is left in place.
+        /// </summary>
+        internal void FollowAmbientBus(EventBus ambient)
+        {
+            if (!_isLogging || !_followAmbient || ambient == null || ReferenceEquals(ambient, _observedBus))
+                return;
+            AttachCore(ambient);
         }
 
         private void Detach()
@@ -249,14 +271,9 @@ namespace Strada.Core.Editor.DataProviders
 
             try
             {
-                var bus = World.Current.EventBus;
-
-                var method = typeof(EventBus).GetMethod("GetSubscriberCount");
-                if (method != null)
-                {
-                    var genericMethod = method.MakeGenericMethod(messageType);
-                    return (int)genericMethod.Invoke(bus, null);
-                }
+                // The bus's Type overload. GetMethod("GetSubscriberCount") matched two
+                // overloads, threw AmbiguousMatchException, and this always returned 0.
+                return World.Current.EventBus.GetSubscriberCount(messageType);
             }
             catch { }
 
@@ -345,6 +362,8 @@ namespace Strada.Core.Editor.DataProviders
 
         protected override BusSnapshot FetchData()
         {
+            FollowAmbientBus(World.Current?.EventBus);
+
             var snapshot = new BusSnapshot
             {
                 Timestamp = DateTime.Now,
