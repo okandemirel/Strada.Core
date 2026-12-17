@@ -68,6 +68,25 @@ namespace Strada.Core.Editor.ModuleGenerator.Config
             return _instance;
         }
 
+        /// <summary>
+        /// The configured module folder, read without creating the settings asset: the
+        /// loaded settings', the asset's on disk, or the default.
+        /// </summary>
+        internal static string CurrentDefaultTargetPath()
+        {
+            var settings = _instance != null ? _instance : AssetDatabase.LoadAssetAtPath<StradaGeneratorSettings>(SettingsPath);
+            if (settings == null)
+            {
+                var guids = AssetDatabase.FindAssets("t:StradaGeneratorSettings");
+                if (guids.Length > 0)
+                    settings = AssetDatabase.LoadAssetAtPath<StradaGeneratorSettings>(AssetDatabase.GUIDToAssetPath(guids[0]));
+            }
+
+            return settings != null && !string.IsNullOrEmpty(settings._defaultTargetPath)
+                ? settings._defaultTargetPath
+                : "Assets/Modules";
+        }
+
         internal static SerializedObject GetSerializedSettings()
         {
             return new SerializedObject(GetOrCreateSettings());

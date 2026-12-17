@@ -18,7 +18,8 @@ namespace Strada.Core.Editor.ModuleGenerator
         {
             var allModules = new Dictionary<string, ModuleInfoData>();
 
-            DiscoverFromFolderStructureRecursive(allModules, "Assets/Modules", null, 0);
+            foreach (var root in ModuleRoots())
+                DiscoverFromFolderStructureRecursive(allModules, root, null, 0);
             EnrichFromInstallers(allModules);
             EnrichFromModuleConfigs(allModules);
 
@@ -33,6 +34,27 @@ namespace Strada.Core.Editor.ModuleGenerator
             rootModules.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.Ordinal));
 
             return rootModules;
+        }
+
+        private const string DefaultModulesRoot = "Assets/Modules";
+
+        /// <summary>
+        /// The folders modules are looked for in: Assets/Modules and the generator's configured
+        /// target path, when that is somewhere else (M10-76).
+        /// </summary>
+        internal static List<string> ModuleRoots() =>
+            ModuleRoots(Config.StradaGeneratorSettings.CurrentDefaultTargetPath());
+
+        internal static List<string> ModuleRoots(string configuredPath)
+        {
+            var roots = new List<string> { DefaultModulesRoot };
+            if (!string.IsNullOrEmpty(configuredPath))
+            {
+                var normalized = configuredPath.Replace('\\', '/').TrimEnd('/');
+                if (normalized.Length > 0 && !roots.Contains(normalized))
+                    roots.Add(normalized);
+            }
+            return roots;
         }
 
         public static List<ModuleInfoData> GetFlatList()
@@ -219,13 +241,15 @@ namespace Strada.Core.Editor.ModuleGenerator
                 if (config != null)
                 {
                     var name = config.name.Replace("ModuleConfig", "").Replace("Module", "");
-                    var modulePath = Path.GetDirectoryName(path);
+                    var configFolder = Path.GetDirectoryName(path)?.Replace('\\', '/');
 
                     ModuleInfoData module = null;
                     foreach (var m in allModules.Values)
                     {
+                        var modulePath = m.Path?.Replace('\\', '/');
                         if (string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase) ||
-                            (m.Path != null && modulePath != null && m.Path.Contains(modulePath)))
+                            (modulePath != null && configFolder != null &&
+                             (configFolder == modulePath || configFolder.StartsWith(modulePath + "/", StringComparison.Ordinal))))
                         {
                             module = m;
                             break;
@@ -235,6 +259,28 @@ namespace Strada.Core.Editor.ModuleGenerator
                     if (module != null)
                     {
                         module.HasModuleConfig = true;
+                    }
+                    else if (configFolder != null && !string.IsNullOrEmpty(name))
+                    {
+                        // A config outside every module root still names a module: list it, so
+                        // the generator's "already exists" check sees it (M10-76). The
+                        // generator puts the asset under {module}/Resources/Configs.
+                        const string configsSuffix = "/Resources/Configs";
+                        var moduleFolder = configFolder.EndsWith(configsSuffix, StringComparison.Ordinal)
+                            ? configFolder.Substring(0, configFolder.Length - configsSuffix.Length)
+                            : configFolder;
+                        var key = moduleFolder.ToLowerInvariant();
+                        if (!allModules.ContainsKey(key))
+                        {
+                            allModules[key] = new ModuleInfoData
+                            {
+                                Name = name,
+                                Path = moduleFolder,
+                                Type = ModuleType.Main,
+                                HasModuleConfig = true,
+                                IsExpanded = true
+                            };
+                        }
                     }
                 }
             }
