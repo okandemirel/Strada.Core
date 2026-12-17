@@ -36,6 +36,9 @@
     <Compile Include="../../Editor/ModuleGenerator/Models/ModuleDefinition.cs" Link="Editor/ModuleGenerator/Models/ModuleDefinition.cs" />
     <Compile Include="../../Editor/ModuleGenerator/Config/ModuleLayout.cs" Link="Editor/ModuleGenerator/Config/ModuleLayout.cs" />
     <Compile Include="../../Editor/ModuleGenerator/Config/DirectoryLayoutMigration.cs" Link="Editor/ModuleGenerator/Config/DirectoryLayoutMigration.cs" />
+    <!-- Identifier and JSON-string rules shared by the editor's code writers (Faz 14). -->
+    <Compile Include="../../Editor/CodeGen/CSharpIdentifier.cs" Link="Editor/CodeGen/CSharpIdentifier.cs" />
+    <Compile Include="../../Editor/CodeGen/JsonText.cs" Link="Editor/CodeGen/JsonText.cs" />
     <!-- The factory generator itself, so its diagnostics can be exercised through a
          CSharpGeneratorDriver without a Unity project. -->
     <Compile Include="../../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="SourceGenerationECS/StradaFactoryGenerator.cs" />

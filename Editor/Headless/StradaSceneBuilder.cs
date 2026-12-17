@@ -950,7 +950,7 @@ namespace Strada.Core.Editor.Headless
             return null;
         }
 
-        private static void WriteResult(string path, int code)
+        internal static void WriteResult(string path, int code)
         {
             if (string.IsNullOrEmpty(path)) return;
             var sb = new StringBuilder();
@@ -962,7 +962,8 @@ namespace Strada.Core.Editor.Headless
             try { File.WriteAllText(path, sb.ToString()); } catch { /* the exit code still carries the verdict */ }
         }
 
-        private static string Quote(string s) =>
-            "\"" + (s ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+        // Every control character, not just quote and backslash: exception messages land in
+        // "problems" (M10-61).
+        private static string Quote(string s) => CodeGen.JsonText.Quote(s);
     }
 }

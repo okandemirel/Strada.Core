@@ -104,6 +104,9 @@ namespace Strada.Core.Editor.Headless
                 Errors.Add("Build Settings enables no scene — there is nothing to build");
                 return ExitNoScenes;
             }
+            // The result reports what the build compiles, not just what the flag asked for.
+            _playthrough = CompilesPlaythrough(playthrough,
+                PlayerSettings.GetScriptingDefineSymbols(UnityEditor.Build.NamedBuildTarget.FromBuildTargetGroup(group)));
             var dir = string.IsNullOrEmpty(output) ? Path.Combine(Directory.GetCurrentDirectory(), "Builds", resolvedTarget) : output;
             Directory.CreateDirectory(dir);
             var productName = string.IsNullOrEmpty(PlayerSettings.productName) ? "Game" : PlayerSettings.productName;
@@ -190,6 +193,19 @@ namespace Strada.Core.Editor.Headless
             return null;
         }
 
+        /// <summary>
+        /// Whether the build compiles the play-through runner in: when the flag asked for it,
+        /// or when the project's own scripting defines already contain the define (M07-64).
+        /// </summary>
+        internal static bool CompilesPlaythrough(bool requested, string projectDefines)
+        {
+            if (requested) return true;
+            if (string.IsNullOrEmpty(projectDefines)) return false;
+            foreach (var define in projectDefines.Split(';'))
+                if (string.Equals(define.Trim(), PlaythroughDefine, StringComparison.Ordinal)) return true;
+            return false;
+        }
+
         internal static void WriteResult(string path, int code, string target, string outputPath, long sizeBytes, long durationMs, List<string> scenes)
         {
             if (string.IsNullOrEmpty(path)) return;
@@ -207,7 +223,7 @@ namespace Strada.Core.Editor.Headless
             try { File.WriteAllText(path, sb.ToString()); } catch { /* the exit code still carries the verdict */ }
         }
 
-        private static string Quote(string s) =>
-            "\"" + (s ?? string.Empty).Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n") + "\"";
+        // Every control character, not just \n: exception messages land in "errors" (M10-61).
+        private static string Quote(string s) => CodeGen.JsonText.Quote(s);
     }
 }
