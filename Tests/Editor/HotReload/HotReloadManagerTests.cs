@@ -74,10 +74,12 @@ namespace Strada.Core.Editor.Tests.HotReload
         [TearDown]
         public void TearDown()
         {
-            HotReloadManager.UnregisterDependentService<TestConfig>(_a);
-            HotReloadManager.UnregisterDependentService<TestConfig>(_b);
-            HotReloadManager.UnregisterDependentService<OtherConfig>(_a);
-            HotReloadManager.UnregisterDependentService<TestConfig>(_throwing);
+            // The registry is static: every service any test registered, under either type.
+            foreach (var service in new IConfigDependentService[] { _a, _b, _throwing })
+            {
+                HotReloadManager.UnregisterDependentService<TestConfig>(service);
+                HotReloadManager.UnregisterDependentService<OtherConfig>(service);
+            }
             HotReloadManager.NotificationsEnabled = _notifications;
             ExitPlayMode();
             UnityEngine.Object.DestroyImmediate(_config);
