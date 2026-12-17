@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using FsCheck;
 using NUnit.Framework;
 using Strada.Core.DI;
@@ -185,8 +186,10 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
                     builder.Register<ITestServiceA, TestServiceA>(lifetime);
                     builder.Register<ITestServiceB, ServiceWithDependency>(lifetime);
                     using var container = builder.Build();
+                    // Through a scope: LifetimeGen includes Scoped, which the root refuses.
+                    using var scope = container.CreateScope();
 
-                    var service = container.Resolve<ITestServiceB>() as ServiceWithDependency;
+                    var service = scope.Resolve<ITestServiceB>() as ServiceWithDependency;
 
                     return service != null &&
                            service.Dependency != null &&
@@ -215,8 +218,10 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
                     builder.Register<ITestServiceB, ServiceWithDependency>(lifetime);
                     builder.Register<ITestServiceC, ServiceWithMultipleDependencies>(lifetime);
                     using var container = builder.Build();
+                    // Through a scope: LifetimeGen includes Scoped, which the root refuses.
+                    using var scope = container.CreateScope();
 
-                    var service = container.Resolve<ITestServiceC>() as ServiceWithMultipleDependencies;
+                    var service = scope.Resolve<ITestServiceC>() as ServiceWithMultipleDependencies;
 
                     return service != null &&
                            service.ServiceA != null &&
@@ -308,22 +313,31 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
         {
             var config = PropertyTestConfig.CreateConfig();
 
+            // M09-76: the generated value used to be Gen.Constant(true), so every case was the
+            // same case. The resolution order and the number of resolves now vary.
             var property = Prop.ForAll(
-                Arb.From(Gen.Constant(true)), // Just need to run the test
-                (_) =>
+                Arb.From(Gen.Elements(true, false)),
+                RegistrationGenerator.ResolutionCountGen.ToArbitrary(),
+                (resolveBFirst, resolutionCount) =>
                 {
                     var builder = new ContainerBuilder();
                     builder.RegisterFactory<ITestServiceA>(c => new DisposableTestService(), Lifetime.Singleton);
                     builder.RegisterFactory<ITestServiceB>(c => new DisposableServiceB(), Lifetime.Singleton);
                     var container = builder.Build();
 
-                    var serviceA = container.Resolve<ITestServiceA>() as DisposableTestService;
-                    var serviceB = container.Resolve<ITestServiceB>() as DisposableServiceB;
+                    DisposableTestService serviceA = null;
+                    DisposableServiceB serviceB = null;
+                    for (int i = 0; i < resolutionCount; i++)
+                    {
+                        if (resolveBFirst) serviceB = container.Resolve<ITestServiceB>() as DisposableServiceB;
+                        serviceA = container.Resolve<ITestServiceA>() as DisposableTestService;
+                        if (!resolveBFirst) serviceB = container.Resolve<ITestServiceB>() as DisposableServiceB;
+                    }
 
                     container.Dispose();
 
-                    return serviceA != null && serviceA.IsDisposed &&
-                           serviceB != null && serviceB.IsDisposed;
+                    return serviceA != null && serviceA.DisposeCount == 1 &&
+                           serviceB != null && serviceB.DisposeCount == 1;
                 });
 
             property.Check(config);
@@ -340,23 +354,45 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
             var config = PropertyTestConfig.CreateConfig();
 
             var property = Prop.ForAll(
-                Arb.From(Gen.Constant(true)),
-                (_) =>
+                Arb.From(Gen.Elements(true, false)),
+                RegistrationGenerator.ResolutionCountGen.ToArbitrary(),
+                (resolveNonDisposableFirst, resolutionCount) =>
                 {
                     var builder = new ContainerBuilder();
                     builder.Register<ITestServiceA, DisposableTestService>(Lifetime.Singleton);
                     builder.Register<ITestServiceB, TestServiceB>(Lifetime.Singleton); // Non-disposable
                     var container = builder.Build();
 
-                    var disposable = container.Resolve<ITestServiceA>() as DisposableTestService;
-                    var nonDisposable = container.Resolve<ITestServiceB>();
+                    DisposableTestService disposable = null;
+                    var nonDisposables = new HashSet<object>(ReferenceEqualityComparer.Instance);
+                    for (int i = 0; i < resolutionCount; i++)
+                    {
+                        if (resolveNonDisposableFirst) nonDisposables.Add(container.Resolve<ITestServiceB>());
+                        disposable = container.Resolve<ITestServiceA>() as DisposableTestService;
+                        if (!resolveNonDisposableFirst) nonDisposables.Add(container.Resolve<ITestServiceB>());
+                    }
 
                     container.Dispose();
 
-                    return disposable != null && disposable.IsDisposed && nonDisposable != null;
+                    // M09-76: "nonDisposable != null" was all this checked. The non-disposable
+                    // singleton is still one instance of its own type, and the disposable one
+                    // next to it is disposed exactly once however often it was resolved.
+                    return disposable != null && disposable.DisposeCount == 1 &&
+                           nonDisposables.Count == 1 && nonDisposables.First() is TestServiceB;
                 });
 
             property.Check(config);
+        }
+
+        [Test]
+        public void AFalsifiedProperty_ReportsTheSeedThatReplaysIt()
+        {
+            var config = PropertyTestConfig.CreateConfig(maxTest: 1, seed: 424242);
+            var property = Prop.ForAll(Arb.From(Gen.Constant(1)), _ => false);
+
+            var failure = Assert.Catch(() => property.Check(config));
+
+            StringAssert.Contains("CreateConfig(seed: 424242)", failure.Message);
         }
 
         /// <summary>
@@ -375,8 +411,9 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
         /// </summary>
         private class DisposableServiceB : ITestServiceB, IDisposable
         {
-            public bool IsDisposed { get; private set; }
-            public void Dispose() => IsDisposed = true;
+            public bool IsDisposed => DisposeCount > 0;
+            public int DisposeCount { get; private set; }
+            public void Dispose() => DisposeCount++;
         }
     }
 }

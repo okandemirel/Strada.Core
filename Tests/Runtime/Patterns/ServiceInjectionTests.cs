@@ -107,6 +107,33 @@ namespace Strada.Core.Tests.Tests.Runtime.Patterns
             Assert.AreEqual(0.02f, service.LastFixedDeltaTime, 0.0001f);
         }
 
+        // M09-78: the test above calls FixedTick itself. Tick through the manager is covered by
+        // GameBootstrapperWiringTests; FixedTick through it was not.
+        [Test]
+        public void FixedTickableService_IsFixedTickedByThePatternManager_AndOnlyOnFixedUpdate()
+        {
+            var service = new TestFixedTickableService();
+            InjectionProcessor.Inject(service, _container);
+            var patterns = new PatternManager();
+            try
+            {
+                patterns.RegisterService(service);
+                patterns.Initialize();
+
+                patterns.Update(0.016f);
+                patterns.LateUpdate(0.016f);
+                Assert.AreEqual(0, service.FixedTickCount, "Update and LateUpdate do not fixed-tick");
+
+                patterns.FixedUpdate(0.02f);
+                Assert.AreEqual(1, service.FixedTickCount);
+                Assert.AreEqual(0.02f, service.LastFixedDeltaTime, 0.0001f);
+            }
+            finally
+            {
+                patterns.Dispose();
+            }
+        }
+
         private class TestService : Service
         {
             public int InitCount;

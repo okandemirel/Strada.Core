@@ -238,15 +238,23 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Storage
                                 return false;
                         }
 
+                        // Every index below addCount was added, so every Remove must succeed
+                        // (M09-70: a Remove that reported false was skipped, not caught), and
+                        // the survivors must keep their own values through the swap-and-pop.
                         int actualRemoves = System.Math.Min(removeCount, addCount);
                         for (int i = 0; i < actualRemoves; i++)
                         {
-                            if (set.Remove(i))
-                            {
-                                trackedEntities.Remove(i);
-                            }
+                            if (!set.Remove(i))
+                                return false;
+                            trackedEntities.Remove(i);
 
                             if (set.Count != trackedEntities.Count)
+                                return false;
+                        }
+
+                        foreach (var entity in trackedEntities)
+                        {
+                            if (!set.Contains(entity) || set.Get(entity).Value != entity)
                                 return false;
                         }
 

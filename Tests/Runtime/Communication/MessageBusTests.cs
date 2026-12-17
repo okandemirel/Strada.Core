@@ -230,12 +230,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Communication
         [Test]
         public void Dispose_ClearsAllHandlers()
         {
+            int delivered = 0;
             _bus.RegisterSignalHandler<TestSignal>(_ => { });
-            _bus.Subscribe<TestEvent>(_ => { });
+            _bus.Subscribe<TestEvent>(_ => delivered++);
 
             _bus.Dispose();
 
-            Assert.AreEqual(0, _bus.GetSubscriberCount<TestEvent>());
+            // M09-69: the generic queries answer 0/false for any disposed bus, so they cannot
+            // tell whether Dispose emptied the slots. The Type-based ones read the slots alone,
+            // and Publish's fast path delivers to whatever channel is still there.
+            Assert.IsFalse(_bus.HasSignalHandler(typeof(TestSignal)), "the signal handler must be released");
+            Assert.AreEqual(0, _bus.GetSubscriberCount(typeof(TestEvent)), "the event channel must be emptied");
+            Assert.Throws<ObjectDisposedException>(() => _bus.Publish(new TestEvent()));
+            Assert.AreEqual(0, delivered, "a disposed bus must not deliver to the handlers it held");
         }
 
         [Test]
@@ -312,15 +319,46 @@ namespace Strada.Core.Tests.Tests.Runtime.Communication
         [Test]
         public void RegisterManyCommandTypes_AllWork()
         {
+            // M09-69: this registered one type while it claimed a hundred. Ten tags squared
+            // give a hundred distinct closed types, written out so IL2CPP sees every one.
             const int typeCount = 100;
             var results = new int[typeCount];
 
-            _bus.RegisterSignalHandler<TestSignal>(c => results[0] = c.Value);
+            RegisterRow<T0>(0, results); RegisterRow<T1>(1, results); RegisterRow<T2>(2, results); RegisterRow<T3>(3, results); RegisterRow<T4>(4, results);
+            RegisterRow<T5>(5, results); RegisterRow<T6>(6, results); RegisterRow<T7>(7, results); RegisterRow<T8>(8, results); RegisterRow<T9>(9, results);
 
-            _bus.Send(new TestSignal { Value = 42 });
+            SendRow<T0>(0); SendRow<T1>(1); SendRow<T2>(2); SendRow<T3>(3); SendRow<T4>(4);
+            SendRow<T5>(5); SendRow<T6>(6); SendRow<T7>(7); SendRow<T8>(8); SendRow<T9>(9);
 
-            Assert.AreEqual(42, results[0]);
+            for (int i = 0; i < typeCount; i++)
+                Assert.AreEqual(1000 + i, results[i], $"signal type #{i} reached the wrong handler or none");
         }
+
+        private struct ManySignal<TRow, TColumn> { public int Value; }
+        private struct T0 { } private struct T1 { } private struct T2 { } private struct T3 { } private struct T4 { }
+        private struct T5 { } private struct T6 { } private struct T7 { } private struct T8 { } private struct T9 { }
+
+        private void RegisterRow<TRow>(int row, int[] results)
+        {
+            RegisterOne<TRow, T0>(row * 10 + 0, results); RegisterOne<TRow, T1>(row * 10 + 1, results);
+            RegisterOne<TRow, T2>(row * 10 + 2, results); RegisterOne<TRow, T3>(row * 10 + 3, results);
+            RegisterOne<TRow, T4>(row * 10 + 4, results); RegisterOne<TRow, T5>(row * 10 + 5, results);
+            RegisterOne<TRow, T6>(row * 10 + 6, results); RegisterOne<TRow, T7>(row * 10 + 7, results);
+            RegisterOne<TRow, T8>(row * 10 + 8, results); RegisterOne<TRow, T9>(row * 10 + 9, results);
+        }
+
+        private void RegisterOne<TRow, TColumn>(int slot, int[] results) =>
+            _bus.RegisterSignalHandler<ManySignal<TRow, TColumn>>(s => results[slot] = s.Value);
+
+        private void SendRow<TRow>(int row)
+        {
+            SendOne<TRow, T0>(row * 10 + 0); SendOne<TRow, T1>(row * 10 + 1); SendOne<TRow, T2>(row * 10 + 2);
+            SendOne<TRow, T3>(row * 10 + 3); SendOne<TRow, T4>(row * 10 + 4); SendOne<TRow, T5>(row * 10 + 5);
+            SendOne<TRow, T6>(row * 10 + 6); SendOne<TRow, T7>(row * 10 + 7); SendOne<TRow, T8>(row * 10 + 8);
+            SendOne<TRow, T9>(row * 10 + 9);
+        }
+
+        private void SendOne<TRow, TColumn>(int slot) => _bus.Send(new ManySignal<TRow, TColumn> { Value = 1000 + slot });
 
         private struct TestSignal
         {

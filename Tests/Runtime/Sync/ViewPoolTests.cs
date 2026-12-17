@@ -1,8 +1,10 @@
+using System.Collections;
 using NUnit.Framework;
 using Strada.Core.Sync;
 using Strada.Core.DI;
 using Strada.Core.ECS.Core;
 using UnityEngine;
+using UnityEngine.TestTools;
 
 namespace Strada.Core.Tests.Tests.Runtime.Sync
 {
@@ -163,17 +165,25 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             pool.Dispose();
         }
 
-        [Test]
-        public void ViewPool_Clear_DestroysAllViews()
+        [UnityTest]
+        public IEnumerator ViewPool_Clear_DestroysAllViews()
         {
             var pool = new ViewPool<TestPooledView>(
                 _prefab, _container, _entityManager, _registry,
                 _poolRoot, _activeRoot, initialSize: 3);
+            var pooled = _poolRoot.GetComponentsInChildren<TestPooledView>(true);
+            Assert.AreEqual(3, pooled.Length, "the prewarmed views wait under the pool root");
 
             pool.Clear();
 
             Assert.AreEqual(0, pool.AvailableCount);
             Assert.AreEqual(0, pool.TotalCreated);
+
+            // M09-72: the counters alone passed for a Clear that forgot the GameObjects.
+            // Object.Destroy takes effect at the end of the frame.
+            yield return null;
+            foreach (var view in pooled)
+                Assert.IsTrue(view == null, "a cleared pool must destroy the views it held");
 
             pool.Dispose();
         }

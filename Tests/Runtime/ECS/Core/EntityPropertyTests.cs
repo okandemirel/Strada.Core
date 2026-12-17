@@ -160,32 +160,32 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Core
 
                     try
                     {
-                        var firstEntity = manager.CreateEntity();
-                        int originalIndex = firstEntity.Index;
-                        int previousVersion = firstEntity.Version;
+                        // M09-76: a cycle that did not land on the old index used to `continue`
+                        // past the check, so a manager that never reused an index passed with
+                        // nothing checked. Every index's last version is remembered, and a run
+                        // in which no index came back proves nothing and fails.
+                        var lastVersion = new Dictionary<int, int>();
+                        var current = manager.CreateEntity();
+                        lastVersion[current.Index] = current.Version;
+                        int reuses = 0;
 
                         for (int i = 0; i < cycleCount; i++)
                         {
-                            manager.DestroyEntity(firstEntity);
+                            manager.DestroyEntity(current);
 
-                            var newEntity = manager.CreateEntity();
-
-                            if (newEntity.Index != originalIndex)
+                            var next = manager.CreateEntity();
+                            if (lastVersion.TryGetValue(next.Index, out var previous))
                             {
-                                firstEntity = newEntity;
-                                originalIndex = newEntity.Index;
-                                previousVersion = newEntity.Version;
-                                continue;
+                                reuses++;
+                                if (next.Version <= previous)
+                                    return false;
                             }
 
-                            if (newEntity.Version <= previousVersion)
-                                return false;
-
-                            previousVersion = newEntity.Version;
-                            firstEntity = newEntity;
+                            lastVersion[next.Index] = next.Version;
+                            current = next;
                         }
 
-                        return true;
+                        return reuses > 0;
                     }
                     finally
                     {

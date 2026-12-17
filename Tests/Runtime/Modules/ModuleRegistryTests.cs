@@ -181,7 +181,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
         }
 
         [Test]
-        public void DiscoverModules_SortsModulesByDependencies()
+        public void Sort_OrdersRegisteredModulesByDependencies()
         {
             _registry.RegisterModule(new DependentModule());
             _registry.RegisterModule(new TestModuleA());
@@ -196,7 +196,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
         }
 
         [Test]
-        public void DiscoverModules_SortsChainedDependencies()
+        public void Sort_OrdersChainedDependencies()
         {
             _registry.RegisterModule(new ChainedDependentModule());
             _registry.RegisterModule(new DependentModule());
@@ -209,6 +209,23 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
             var indexDependent = moduleOrder.IndexOf(typeof(DependentModule));
             var indexChained = moduleOrder.IndexOf(typeof(ChainedDependentModule));
 
+            Assert.Less(indexA, indexDependent);
+            Assert.Less(indexDependent, indexChained);
+        }
+
+        // M09-75: the two tests above were named for DiscoverModules and called RegisterModule
+        // and Sort. This one goes through discovery, which sorts on its own.
+        [Test]
+        public void DiscoverModules_SortsWhatItFindsByDependencies()
+        {
+            _registry.DiscoverModules(assembly => assembly == GetType().Assembly);
+
+            var moduleOrder = _registry.Modules.Select(m => m.Type).ToList();
+            var indexA = moduleOrder.IndexOf(typeof(TestModuleA));
+            var indexDependent = moduleOrder.IndexOf(typeof(DependentModule));
+            var indexChained = moduleOrder.IndexOf(typeof(ChainedDependentModule));
+
+            Assert.That(indexA, Is.Not.Negative, "TestModuleA was not discovered");
             Assert.Less(indexA, indexDependent);
             Assert.Less(indexDependent, indexChained);
         }
