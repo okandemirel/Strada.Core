@@ -10,7 +10,9 @@ namespace Strada.Core.Editor.HotReload
     public class HotReloadSettingsProvider : SettingsProvider
     {
         // Experimental: see the Hot Reload section of Documentation~/Debugging.md.
-        internal const string SettingsPath = "Project/Strada/Hot Reload (Experimental)";
+        // Under Preferences, not Project Settings: the switches live in EditorPrefs, so they are
+        // per user and shared by every project on the machine (M07-57).
+        internal const string SettingsPath = "Preferences/Strada/Hot Reload (Experimental)";
         
         public HotReloadSettingsProvider(string path, SettingsScope scope)
             : base(path, scope) { }
@@ -128,7 +130,7 @@ namespace Strada.Core.Editor.HotReload
         [SettingsProvider]
         public static SettingsProvider CreateSettingsProvider()
         {
-            return new HotReloadSettingsProvider(SettingsPath, SettingsScope.Project)
+            return new HotReloadSettingsProvider(SettingsPath, SettingsScope.User)
             {
                 keywords = new HashSet<string>(new[] { "Strada", "Hot Reload", "Config", "Live", "Reload" })
             };

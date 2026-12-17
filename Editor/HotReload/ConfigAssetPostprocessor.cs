@@ -16,10 +16,12 @@ namespace Strada.Core.Editor.HotReload
     /// second full EntityStatePreserver capture/restore pass over every entity in the world plus
     /// a second OnConfigReloaded notification to every dependent service.
     ///
-    /// De-duplication is time-based rather than "is it still queued", because HotReloadManager
-    /// drains its queue from EditorApplication.update - usually before the modification
-    /// processor's delayCall has even run - so the queue is empty again by the time the
-    /// duplicate arrives.
+    /// De-duplication is by content within a short window rather than "is it still queued",
+    /// because HotReloadManager drains its queue from EditorApplication.update - usually before
+    /// the modification processor's delayCall has even run - so the queue is empty again by the
+    /// time the duplicate arrives. Time alone also dropped a real second edit saved within the
+    /// window (M07-57), so a detection is a duplicate only when the asset's serialized content
+    /// is the same as the one just queued.
     /// </remarks>
     internal static class ConfigChangeDispatcher
     {
@@ -30,23 +32,45 @@ namespace Strada.Core.Editor.HotReload
         private static readonly Dictionary<string, double> LastQueuedAt =
             new Dictionary<string, double>(StringComparer.Ordinal);
 
+        private static readonly Dictionary<string, string> LastQueuedContent =
+            new Dictionary<string, string>(StringComparer.Ordinal);
+
         private static readonly List<string> ExpiredScratch = new List<string>();
+
+        internal static void Reset()
+        {
+            LastQueuedAt.Clear();
+            LastQueuedContent.Clear();
+        }
+
+        /// <summary>
+        /// True when <paramref name="assetPath"/> was queued less than the window ago with the
+        /// same <paramref name="content"/>; otherwise records this detection and returns false.
+        /// </summary>
+        internal static bool IsDuplicate(string assetPath, string content, double now)
+        {
+            if (LastQueuedAt.TryGetValue(assetPath, out var previous) &&
+                now - previous < DuplicateWindowSeconds &&
+                LastQueuedContent.TryGetValue(assetPath, out var previousContent) &&
+                string.Equals(previousContent, content, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            LastQueuedAt[assetPath] = now;
+            LastQueuedContent[assetPath] = content;
+            PruneExpired(now);
+            return false;
+        }
 
         public static void Queue(string assetPath, ConfigData config)
         {
             if (string.IsNullOrEmpty(assetPath))
                 return;
 
-            var now = EditorApplication.timeSinceStartup;
-
-            if (LastQueuedAt.TryGetValue(assetPath, out var previous) &&
-                now - previous < DuplicateWindowSeconds)
-            {
+            var content = config != null ? EditorJsonUtility.ToJson(config) : string.Empty;
+            if (IsDuplicate(assetPath, content, EditorApplication.timeSinceStartup))
                 return;
-            }
-
-            LastQueuedAt[assetPath] = now;
-            PruneExpired(now);
 
             HotReloadManager.QueueConfigChange(assetPath, config);
         }
@@ -68,6 +92,7 @@ namespace Strada.Core.Editor.HotReload
             for (int i = 0; i < ExpiredScratch.Count; i++)
             {
                 LastQueuedAt.Remove(ExpiredScratch[i]);
+                LastQueuedContent.Remove(ExpiredScratch[i]);
             }
 
             ExpiredScratch.Clear();
@@ -110,7 +135,7 @@ namespace Strada.Core.Editor.HotReload
 
             var asset = AssetDatabase.LoadAssetAtPath<ScriptableObject>(assetPath);
 
-            if (asset == null || !asset.name.StartsWith("CD_"))
+            if (asset == null || !asset.name.StartsWith("CD_", StringComparison.Ordinal))
                 return;
 
             if (asset is ConfigData config)
@@ -141,7 +166,7 @@ namespace Strada.Core.Editor.HotReload
 
                 var asset = AssetDatabase.LoadAssetAtPath<ScriptableObject>(path);
 
-                if (asset != null && asset.name.StartsWith("CD_") && asset is ConfigData config)
+                if (asset != null && asset.name.StartsWith("CD_", StringComparison.Ordinal) && asset is ConfigData config)
                 {
                     EditorApplication.delayCall += () =>
                     {
