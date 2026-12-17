@@ -425,16 +425,25 @@ namespace Strada.SourceGeneration
             sb.AppendLine($"    internal static class {factoryName}");
             sb.AppendLine("    {");
 
+            // The dependencies are resolved first, in parameter order, outside the try: a
+            // missing or failing dependency surfaces exactly as the container reports it. Only
+            // the constructor's own exception is wrapped, in the TargetInvocationException that
+            // reflection, the compiled call and the generated constructor call all raise.
+            // Explicitly typed locals: `var` binds to a consumer type named @var.
             sb.AppendLine("        [MethodImpl(MethodImplOptions.AggressiveInlining)]");
-            sb.Append($"        internal static {service.TypeName} Create(IContainer c) => new {service.TypeName}(");
-
+            sb.AppendLine($"        internal static {service.TypeName} Create(IContainer c)");
+            sb.AppendLine("        {");
+            for (int i = 0; i < deps.Length; i++)
+                sb.AppendLine($"            {deps[i]} d{i} = c.Resolve<{deps[i]}>();");
+            sb.Append($"            try {{ return new {service.TypeName}(");
             for (int i = 0; i < deps.Length; i++)
             {
                 if (i > 0) sb.Append(", ");
-                sb.Append($"c.Resolve<{deps[i]}>()");
+                sb.Append("d").Append(i);
             }
-
-            sb.AppendLine(");");
+            sb.AppendLine("); }");
+            sb.AppendLine("            catch (global::System.Exception e) { throw new global::System.Reflection.TargetInvocationException(e); }");
+            sb.AppendLine("        }");
             sb.AppendLine("    }");
             sb.AppendLine();
         }
