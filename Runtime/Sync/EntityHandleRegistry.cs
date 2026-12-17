@@ -13,7 +13,7 @@ namespace Strada.Core.Sync
         // so comparing its Version against the handle's Version only ever compares a copy with
         // itself and reports valid forever, including after the entity is destroyed and its
         // index recycled. Only the EntityManager knows the current version of an index.
-        private readonly EntityManager _entities;
+        private EntityManager _entities;
         private int _nextHandleId = 1;
 
         /// <summary>
@@ -33,6 +33,24 @@ namespace Strada.Core.Sync
         {
             _entities = entities;
         }
+
+        /// <summary>
+        /// Turns liveness checking on for a registry that was created before its
+        /// EntityManager existed. GameBootstrapper builds the registry before the container
+        /// and the World after it, so the constructor overload could not be used there and
+        /// every bootstrapped game ran with handles that never reported a destroyed entity
+        /// (RT-06).
+        /// </summary>
+        public void AttachManager(EntityManager entities)
+        {
+            if (entities == null) throw new ArgumentNullException(nameof(entities));
+            if (_entities != null && !ReferenceEquals(_entities, entities))
+                throw new InvalidOperationException("EntityHandleRegistry is already attached to another EntityManager.");
+            _entities = entities;
+        }
+
+        /// <summary>True when handles are validated against live entity state.</summary>
+        public bool ChecksLiveness => _entities != null;
 
         public EntityHandle Register(Entity entity)
         {
@@ -107,7 +125,10 @@ namespace Strada.Core.Sync
         {
             _handleToEntity.Clear();
             _entityToHandle.Clear();
-            _nextHandleId = 1;
+            // The id counter is NOT reset. Restarting at 1 let a handle from before the Clear
+            // match a registration made after it whenever the new entity carried the same
+            // version, so a stale handle resolved to — or unregistered — someone else's
+            // entity (RT-06). Ids are unique for the registry's lifetime.
         }
 
         private static long GetEntityKey(Entity entity) => ((long)entity.Index << 32) | (uint)entity.Version;

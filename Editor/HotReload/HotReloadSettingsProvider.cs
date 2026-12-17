@@ -9,7 +9,8 @@ namespace Strada.Core.Editor.HotReload
     /// </summary>
     public class HotReloadSettingsProvider : SettingsProvider
     {
-        private const string SettingsPath = "Project/Strada/Hot Reload";
+        // Experimental: see the Hot Reload section of Documentation~/Debugging.md.
+        internal const string SettingsPath = "Project/Strada/Hot Reload (Experimental)";
         
         public HotReloadSettingsProvider(string path, SettingsScope scope)
             : base(path, scope) { }
@@ -18,13 +19,15 @@ namespace Strada.Core.Editor.HotReload
         {
             EditorGUILayout.Space(10);
             
-            EditorGUILayout.LabelField("Hot Reload Settings", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Hot Reload Settings (Experimental)", EditorStyles.boldLabel);
             EditorGUILayout.Space(5);
             
             EditorGUILayout.HelpBox(
-                "Hot Reload allows CD_ config assets to be reloaded during Play Mode without restarting. " +
-                "Services that depend on configs will be notified of changes automatically.",
-                MessageType.Info);
+                "Experimental. Hot Reload watches only ConfigData assets whose name starts with CD_, " +
+                "saved during Play Mode. ModuleConfig assets are not watched. Only editor-side " +
+                "IConfigDependentService listeners are notified, and nothing in the package registers one, " +
+                "so a runtime service is not told about a change.",
+                MessageType.Warning);
             
             EditorGUILayout.Space(10);
 

@@ -90,16 +90,92 @@ namespace Strada.Core.StateMachine
             SetState(typeof(T));
         }
 
+        // A Stop or SetState asked for from inside OnExit, OnEnter or OnStateChanged. It runs
+        // once the transition in progress has finished, so every listener sees the changes in
+        // the order they happened. One slot, last request wins: a callback that asks for two
+        // states gets the second, without a queue to allocate. (M04-07: the request used to run
+        // nested, so OnExit could re-enter itself without end, listeners heard (B,C) before
+        // (A,B), and a nested Stop handed them a null next state.)
+        private bool _hasPendingRequest;
+        private Type _pendingState; // null with _hasPendingRequest: a pending Stop
+
+        // A chain of requests longer than this is two states sending the machine to each other
+        // from their OnEnter; it is cut off with an error instead of hanging the frame.
+        private const int MaxChainedRequests = 64;
+
         public void Stop()
         {
-            if (CurrentStateInternal == null) return;
-
-            CurrentStateInternal.OnExit();
-            CurrentStateInternal = null;
-            CurrentStateTypeInternal = null;
+            if (IsTransitioningInternal)
+            {
+                _hasPendingRequest = true;
+                _pendingState = null;
+                return;
+            }
+            Run(null);
         }
 
         protected void SetState(Type stateType)
+        {
+            if (IsTransitioningInternal)
+            {
+                _hasPendingRequest = true;
+                _pendingState = stateType;
+                return;
+            }
+            Run(stateType);
+        }
+
+        // Performs one request (a state type, or null for Stop) and then the requests its
+        // callbacks made, in order.
+        private void Run(Type request)
+        {
+            try
+            {
+                for (int chained = 0; ; chained++)
+                {
+                    if (request == null) StopCore();
+                    else TransitionCore(request);
+
+                    if (!_hasPendingRequest) return;
+                    if (chained == MaxChainedRequests)
+                    {
+                        Debug.LogError(
+                            $"State machine: a state change was re-requested from state callbacks {MaxChainedRequests} times in a row " +
+                            $"(last: {(_pendingState != null ? _pendingState.Name : "Stop")}); stopping the chain in {CurrentStateTypeInternal?.Name ?? "<none>"}.");
+                        return;
+                    }
+                    request = _pendingState;
+                    _hasPendingRequest = false;
+                }
+            }
+            finally
+            {
+                // A callback that threw leaves no request behind for the next, unrelated change.
+                _hasPendingRequest = false;
+                _pendingState = null;
+            }
+        }
+
+        private void StopCore()
+        {
+            var state = CurrentStateInternal;
+            if (state == null) return;
+
+            // Cleared before OnExit, so a Stop from inside it finds nothing left to stop.
+            CurrentStateInternal = null;
+            CurrentStateTypeInternal = null;
+            IsTransitioningInternal = true;
+            try
+            {
+                state.OnExit();
+            }
+            finally
+            {
+                IsTransitioningInternal = false;
+            }
+        }
+
+        private void TransitionCore(Type stateType)
         {
             if (stateType == CurrentStateTypeInternal) return;
             if (!States.TryGetValue(stateType, out var newState))
@@ -116,8 +192,8 @@ namespace Strada.Core.StateMachine
                 previousState?.OnExit();
                 CurrentStateInternal = newState;
                 CurrentStateTypeInternal = stateType;
-                CurrentStateInternal.OnEnter();
-                OnStateChanged?.Invoke(previousState, CurrentStateInternal);
+                newState.OnEnter();
+                OnStateChanged?.Invoke(previousState, newState);
             }
             finally
             {
@@ -129,9 +205,14 @@ namespace Strada.Core.StateMachine
         {
             foreach (var transition in AnyTransitions)
             {
-                if (transition.ToType != CurrentStateTypeInternal && Evaluate(transition))
+                // A satisfied any-state transition decides the frame even when its target is
+                // already the current state: it holds that state against every transition
+                // after it. Skipping it let a lower-priority one fire, and the documented
+                // "death always wins" pair flipped Dead and Attack every frame (B6).
+                if (Evaluate(transition))
                 {
-                    SetState(transition.ToType);
+                    if (transition.ToType != CurrentStateTypeInternal)
+                        SetState(transition.ToType);
                     return;
                 }
             }

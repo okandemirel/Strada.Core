@@ -7,6 +7,193 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Correction plan, September 2026 (audit findings BLD/PLAY/DI/ECS/RT/ED/EDX/SG/CFG/DOC, H-01..H-07)
+
+#### Changed contracts
+
+- **ComponentStorage sync access completes pending jobs.** `Get`/`Set`/`Add`/`Remove`,
+  queries and `ForEach` on a storage with a scheduled job now `Complete` that job first
+  (`PendingJobs`); a second scheduled job takes the first as a dependency. Code that relied
+  on reading stale data while a job ran now waits (ECS-01).
+- **`IModuleBuilder.RegisterService<T>()` / `RegisterController<T>()`** register with member
+  injection; `IModuleBuilder`/`IContainerBuilder` gain `RegisterInstance(Type, object)`, and
+  `ModuleConfig.Install` registers the config under its concrete type — two assets of the
+  same config type in one bootstrapper are an error (DI-02).
+- **`IPoolable<T>.Pool`** replaces the pool lookup by GameObject: a pooled view is returned to
+  the pool that created it, and `ViewPool.Dispose` releases active views (RT-02/03).
+- **Reactive operator ownership.** Operators built through `Select`/`Where`/`CombineLatest`/
+  `Throttle`/`DistinctUntilChanged` are owned by the chain: a shared intermediate stays
+  alive while any branch or subscription uses it and disposes itself when the last one
+  goes. An operator constructed with `new` is never disposed by the chain (RT-05).
+- **`EventBus`**: tokens unsubscribe from the channel they subscribed to (a token issued
+  before `Clear()` can no longer remove a later subscription); `Clear()` empties retired
+  channels; new `Observer` hook (`IMessageObserver`) for tooling (RT-07, EDX-04).
+  A publish is stated to walk a snapshot of the handlers subscribed when it began:
+  subscribing or unsubscribing from inside a handler — including another handler's token —
+  takes effect on the next publish, never the current one. An `IMessageObserver` is told
+  about every publish, including one of an event type nobody has ever subscribed to on that
+  bus.
+- **`ContainerBuilder.Build()`** is serialised against another `Build()` on the same builder.
+  Two concurrent builds of one builder could report a circular dependency that does not
+  exist. `Register` also refuses every open type — an array of an open generic and a bare
+  generic parameter as well as the definition itself.
+- **`EntityHandleRegistry`** attached to an `EntityManager` (as the bootstrapper and
+  `ECSBuilder` do) invalidates handles of destroyed entities (RT-06).
+- **`GameBootstrapper.State`** (`BootstrapState`: NotStarted/Initializing/Ready/Degraded/
+  Failed/ShutDown) replaces the single `IsInitialized` flag; a system that throws in
+  `Initialize` leaves the bootstrap `Degraded` and is listed in `InitializationFailures`;
+  a module that throws in `Initialize` still receives `Shutdown` (DI-07/08).
+- **Restore APIs** (`ComponentStore.RestoreComponentBoxed`, `EntityManager.ValidateRestoreState`,
+  Time Machine `WorldSnapshot.Restore`) validate the snapshot against the live world and
+  refuse a mismatch instead of writing a partial state (EDX-01).
+- **`ISystemTimingSource`** on `SystemScheduler` and `SystemRunner`; editor tools read both.
+- **Module generator layout** (CFG-01/02/03): one table, `ModuleLayout`, drives folders, files,
+  preview and validator. `ComponentType` values are explicit; **Commands is removed** (a
+  module has Controllers), its value 6 stays reserved; signal files are written to the
+  Events folder and the Signals folder entry is gone. `DirectoryStructureConfig` carries a
+  schema stamp; an unstamped asset that matches a default list the package once wrote is
+  migrated on load, anything else is left untouched and offered a migration window
+  (Strada ▸ Module Generator ▸ Migrate Directory Config).
+- **Generated `I{Name}Service` extends `IService`** (see Modules.md, best practice 6).
+- **Play-through runner moved to `Strada.Core.Play`** (`Runtime/Playthrough/`), compiled only
+  under `STRADA_PLAYTHROUGH`; `StradaPlayerBuilder -stradaPlaythrough 1` sets it for a build.
+  The contracts stay in `Strada.Core` (H-05).
+- **Source generators**: STRADA005 (by-ref constructor parameter) and STRADA006 (private/
+  protected containing type) replace a generated factory that did not compile; generated
+  9–16 component queries check for structural changes like the hand-written ones (SG-01/02).
+- **package.json**: minimum Unity 6000.3.22f1, entities 1.3.8, burst 1.8.24, collections
+  2.5.1, mathematics 1.3.2 — the versions the package is tested with; the three `Samples~`
+  entries that pointed at folders that do not exist are removed (DOC-02).
+
+#### Performance
+
+Measured on Apple M1 Pro, Unity 6000.3.22f1, Editor/Mono, against the pre-correction
+baseline (`Tests/Runtime/Performance`, `Tests/Benchmarks`) and against VContainer, Reflex,
+Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
+
+- **Container build no longer pays reflection per registration.** `TypeRegistry.GetId(Type)`
+  allocates an id straight from the counter instead of instantiating `TypeId<T>` through
+  `MakeGenericType` + `GetField` + `GetValue`; `ConstructorPlan` caches the constructor, its
+  parameters and their type ids once per implementation type; `ContainerBuilder` caches
+  `IsAbstract`/`IsInterface`/`ContainsGenericParameters` per type and marks cycle-detection
+  state on the registration instead of in two `HashSet<Type>`s; a `Build()` shares one
+  `ConstructorPlan` across cycle detection, captive detection and the factory build, and the
+  factory resolves each constructor parameter through the integer type-id map rather than two
+  `Type`-keyed dictionary lookups. A generic `Register<T>()` records the service's type id at
+  registration time, where it is a static field read.
+- **Constructor factories tier up instead of compiling at build.** A type registration's
+  factory invokes the constructor reflectively for its first few calls and moves to a compiled
+  call only once the type proves hot, so a hundred-type container no longer compiles a hundred
+  expression trees before anything is resolved. The compiled call is made **once per type per
+  process** (after the fourth completed construction of the type, in any container; a
+  constructor that keeps failing never earns one) and shared by every container, each passing
+  it its own dependency indices. Concurrent first compiles of one type wait for one another
+  rather than compiling copies. A container used to compile its own
+  copy at the fourth resolve, so every container built paid an expression compile for each
+  type it resolved a few times. The cache lives as long as the type's other per-type data
+  (`ConstructorPlan`), i.e. for the process. Where code can be emitted (Editor, Mono players)
+  the call is written as IL through a `DynamicMethod`, which costs a fraction of
+  `Expression.Compile`'s time and garbage.
+- **IL2CPP DI: no interpreted activator.** On a backend without dynamic code (IL2CPP, or a
+  runtime that reports it cannot compile dynamic code) a factory never tiers up: a compiled
+  expression there runs in the `System.Linq.Expressions` interpreter, which is slower than the
+  reflection it would replace. Construction stays on `ConstructorInfo.Invoke` with one reused
+  argument array per factory; the array is taken atomically, cleared after the call and put
+  back, so re-entrant and concurrent constructions use their own. Mono and the Editor keep the
+  IL-emit tier-up.
+- **Behaviour change: a constructor that throws now always surfaces as
+  `TargetInvocationException`**, with the constructor's original exception as `InnerException`.
+  Before, this was true only for a type's first few constructions in a container (the
+  reflective ones, and every singleton); once a transient had been resolved often enough in
+  one container to get its compiled factory, the original exception came through unwrapped.
+  Code that catches the constructor's own exception type around `Resolve` should catch
+  `TargetInvocationException` and inspect `InnerException`. Constructors registered inside a
+  scope (`CreateScope(Action<IScopeBuilder>)`) now follow the same rule on the compiled path
+  too; before, a scope's compiled factory let the original exception through unwrapped.
+- **Container build indexes registrations by type id.** `ContainerBuilder` keeps its
+  registrations in a list instead of a `Type`-keyed dictionary, and the container's own
+  type-id table makes the last registration of a key win, in the first one's position, as
+  before. A type's id, registration checks and constructor plan sit behind one process-wide
+  lookup (`TypeMeta`) that `Register` already makes, so `Build()` hashes no `Type`. The
+  self registration no longer copies the registration dictionary, validation walks the
+  container's index tables instead of hashing each dependency's `Type`, and each
+  registration's factory is made by a method of its own kind, so a plain type registration
+  allocates its constructor call and that call's delegate, not a closure per lifetime.
+  Validation still runs inside `Build()`, before any factory exists.
+- **Generated factories are found by dictionary lookup.** `DirectFactoryTable` replaces the
+  `GetMethod` + `MakeGenericMethod` + `Invoke` probe that ran for every registration, and a
+  lock-free count makes the lookup free when no generator ran.
+- **EventBus publish.** Each channel keeps an `Action<T>[]` that is exactly as long as its
+  handler count instead of a multicast delegate. The array is replaced, never mutated, so a
+  publish still walks the snapshot it started on; publishing allocates nothing, tests no
+  terminator per handler, and goes straight to the handler when there is one.
+  `Publish` reinterprets the channel slot instead of a type check, and the observer hook is
+  off the path entirely when no observer is attached.
+- **EventBus publish on IL2CPP takes no barrier reads.** IL2CPP compiles every volatile read to
+  a load plus a full fence. A publish now reads the observer plainly, moves observed publishes
+  out of line, and delivers through a present channel without reading the disposed flag:
+  `Dispose` clears every channel under the same lock that sets the flag, and `Subscribe`
+  re-checks the flag under that lock.
+- **Container build on IL2CPP takes fewer barrier reads.** A build paid about nine volatile
+  accesses (each a load plus a full fence on IL2CPP) per registration. `TypeRegistry` now puts
+  a copy-on-write identity table in front of its `ConcurrentDictionary`, so a type lookup
+  pays one acquire read instead of three; only canonical `Type` objects enter the table.
+  `TypeMeta`'s id and facts are plain reads of self-contained ints (the constructor plan
+  keeps its acquire read), the generated-factory count and the factory's guarded-constructor
+  store pay no barrier, and validation skips dependencies it has already finished and
+  resolves aliases only when one exists. Validation order, messages and the reported defect
+  are unchanged.
+- **Two-component parallel jobs.** When both storages share a dense entity order
+  (`ComponentStorage.IsAlignedWith`), `ComponentJobParallelAligned` indexes both arrays
+  directly instead of looking the second component up per entity. **Registering the aligned
+  job type for AOT is required** alongside `ComponentJobParallel` — see
+  `Documentation~/ECS.md` and `AotJobRegistrationTests`.
+- **Job scheduling** combines dependencies only when a storage actually has pending jobs, and
+  the default batch size is fixed at 64 (an adaptive size measured 3x slower).
+- **`SubscriptionToken`** gained a two-state constructor so a token that needs a subscriber and
+  its channel no longer allocates a closure.
+- **Generated constructor calls for plain registrations.** The source generator emits, per
+  assembly, a typed `new` for each class registered with `Register<T>` (and the other generic
+  registration calls), handed to the new public `GeneratedConstructors` API
+  (`Register(Type, Func<object[], object>, params Type[])`, `Clear(Type)`). Where code is not compiled
+  at run time (IL2CPP), the container uses it in place of `ConstructorInfo.Invoke`; it still
+  chooses the constructor, resolves the arguments and wraps a throwing constructor in
+  `TargetInvocationException` as before. A type the generator cannot prove equivalent stays on
+  reflection. Skipped: non-classes, abstract, static and generic types, inaccessible
+  constructors, by-ref/pointer/dynamic/varargs parameters, `[Obsolete]`/`[Experimental]` names,
+  required members, file-local and partial types (or partial bases), names that do not bind to
+  the intended symbol, and a constructor with a parameter that can hold `Type.Missing`.
+
+#### Known inconsistencies
+
+- **`[AutoRegister]` types surface a constructor's exception unwrapped.** Their generated
+  factory (`DirectFactory`) calls the constructor directly, so a throwing constructor surfaces
+  its own exception, while a type built by reflection, or by a generated constructor call,
+  surfaces it as a `TargetInvocationException` with the original as `InnerException`. This
+  predates the generated constructor calls and is left as is; it is pinned by
+  `GeneratedConstructorTests.AnAutoRegisteredType_KeepsItsGeneratedFactory_WhichSurfacesTheConstructorsExceptionUnwrapped`.
+
+#### Documentation
+
+- README and `Documentation~/Messaging.md` describe `EventBus` (events/signals/queries);
+  the `MessageBus`/`RegisterCommandHandler`/pooled `ICommand` examples never matched the
+  package. Marked samples are compiled against the shipped assembly in CI (DOC-01).
+- `Documentation~/Playthrough.md` documents the contracts, the runner, exit codes and the
+  headless builder (H-07).
+
+#### Tooling
+
+- Comparative benchmark: the `comparative-results.md` header reports the real platform and
+  backend (Editor or Player; Mono or IL2CPP; Development or Release for a player) instead of
+  a fixed "Editor/Mono".
+- `BridgePerformanceTests.Benchmark_ViewPool_SpawnDespawn`: the untimed reset replaces its
+  pool roots with `DestroyImmediate` instead of `Object.Destroy`, which waited for the end of
+  the frame and let about 10k objects pile up under the shared root. The timed bodies and the
+  bound are unchanged.
+- CI: script gates (57 scenarios), generator DLL verification, Unity-free tests, naming gate
+  (`Tools/ci/naming-gate.sh`), whitespace format on the play-through sources; Unity job on
+  dispatch or `vars.STRADA_UNITY_CI`.
+
 ### BREAKING CHANGES — Phase 2B (v2.0)
 
 **This release drops the legacy reference-based unsubscribe API.** The

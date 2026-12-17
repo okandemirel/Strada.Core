@@ -75,20 +75,38 @@ namespace Strada.Core.ECS.World
             var entities = new EntityManager(_initialEntityCapacity);
             var scheduler = new SystemScheduler();
             var bus = _eventBus ?? new EventBus();
-            var handleRegistry = new Sync.EntityHandleRegistry();
+            // With the EntityManager, so handles report a destroyed entity as invalid (RT-06).
+            var handleRegistry = new Sync.EntityHandleRegistry(entities);
 
-            var world = new World(entities, scheduler, bus);
+            // The World disposes the bus only when this builder made it; one passed in through
+            // WithEventBus belongs to the caller.
+            var world = new World(entities, scheduler, bus, ownsBus: _eventBus == null);
 
-            foreach (var (_, phase, factory) in _systemFactories)
+            try
             {
-                var system = factory(world);
+                foreach (var (systemType, phase, factory) in _systemFactories)
+                {
+                    var system = factory(world);
+                    if (system == null)
+                        throw new InvalidOperationException($"The factory for system '{systemType.Name}' returned null.");
 
-                // Without this a builder-constructed system has a null EntityManager and throws
-                // on its first update, every frame. SystemRunner.InjectSystem does the same.
-                if (system is Systems.SystemBase systemBase)
-                    systemBase.Inject(entities, bus, handleRegistry);
+                    // Without this a builder-constructed system has a null EntityManager and throws
+                    // on its first update, every frame. SystemRunner.InjectSystem does the same.
+                    if (system is Systems.SystemBase systemBase)
+                        systemBase.Inject(entities, bus, handleRegistry);
 
-                scheduler.AddSystem(system, phase);
+                    scheduler.AddSystem(system, phase);
+                }
+            }
+            catch
+            {
+                // Nothing outside this method holds the World yet, so a factory that throws or
+                // returns null used to leave the EntityManager's native arrays and every
+                // system built so far alive for the process lifetime (ECS-06). World.Dispose
+                // releases the scheduler's systems, the entities and — when this builder made
+                // it — the bus.
+                world.Dispose();
+                throw;
             }
 
             if (_makeCurrent)

@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using UnityEngine.TestTools.Constraints;   // brings in the ConstraintExpression extension
 using UnityConstraints = UnityEngine.TestTools.Constraints;
@@ -125,15 +124,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.NotNull(instance);
             Assert.AreEqual(42, instance.Value);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                container.Resolve<SimpleService>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_Simple_Transient_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    container.Resolve<SimpleService>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Simple Transient ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F3}μs");
 
             // README publishes 0.11μs for this resolve. A bound of 1.0μs tolerated a 9x
@@ -161,15 +161,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.NotNull(instance.B.C.D);
             Assert.AreEqual(4, instance.B.C.D.Value);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                container.Resolve<ServiceA>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_DeepChain_Transient_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    container.Resolve<ServiceA>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: 4-Level Deep Chain ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F3}μs");
             UnityEngine.Debug.Log($"  (Creates 4 objects per resolution)");
 
@@ -199,15 +200,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.NotNull(instance.Four);
             Assert.NotNull(instance.Five);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                container.Resolve<WideService>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_WideService_Transient_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    container.Resolve<WideService>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Wide Service 5 Deps ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F3}μs");
             UnityEngine.Debug.Log($"  (Creates 6 objects per resolution)");
 
@@ -227,15 +229,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             for (int i = 0; i < WarmupIterations; i++)
                 container.Resolve<ServiceA>();
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < LargeIterations; i++)
-                container.Resolve<ServiceA>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_Singleton_100k", () =>
+            {
+                for (int i = 0; i < LargeIterations; i++)
+                    container.Resolve<ServiceA>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / LargeIterations;
+            double usPerOp = r.PerOpNs(LargeIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Singleton Lookup ({LargeIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F4}μs ({usPerOp * 1000:F2}ns)");
 
             // README publishes 61ns. 500ns tolerated an 8x regression.
@@ -258,15 +261,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.IsInstanceOf<DITestService>(instance);
             Assert.NotNull(((DITestService)instance).Repo);
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                container.Resolve<IDITestService>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_Interface_Registration_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    container.Resolve<IDITestService>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Interface Registration ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F3}μs");
 
             Assert.Less(usPerOp, 3.0, "Interface resolution should be under 3μs");
@@ -322,17 +326,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         {
             const int TypeCount = 100;
 
-            var sw = Stopwatch.StartNew();
-            var builder = new ContainerBuilder();
-            builder.Register<SimpleService>(Lifetime.Singleton);
-            RegisterRow<BuildTag0>(builder);
+            IContainer container = null;
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_ContainerBuild_100Types", () =>
+            {
+                var builder = new ContainerBuilder();
+                builder.Register<SimpleService>(Lifetime.Singleton);
+                RegisterRow<BuildTag0>(builder);
 
-            var container = builder.Build();
-            sw.Stop();
+                container = builder.Build();
+            }, warmup: 0, samples: 1);
 
             UnityEngine.Debug.Log($"=== STRADA DI: Container Build ({TypeCount} registrations) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
-            UnityEngine.Debug.Log($"  Per-registration: {sw.Elapsed.TotalMilliseconds * 1000 / TypeCount:F2}μs");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
+            UnityEngine.Debug.Log($"  Per-registration: {r.PerOpNs(TypeCount) / 1000:F2}μs");
 
             // Resolving proves the compiled factories are real, and keeps the whole build from
             // being dead code.
@@ -343,7 +349,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             // Deliberately a smoke-level bound, not a regression gate: the previous 50ms guarded
             // a build that compiled nothing at all, so there is no measured baseline for the real
             // work yet. Tighten it once a per-machine baseline is recorded.
-            Assert.Less(sw.Elapsed.TotalMilliseconds, 250, "100 distinct registrations should build under 250ms");
+            Assert.Less(r.MedianMs, 250, "100 distinct registrations should build under 250ms");
         }
 
         [Test]
@@ -351,17 +357,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
         {
             const int TypeCount = 1000;
 
-            var sw = Stopwatch.StartNew();
-            var builder = new ContainerBuilder();
-            builder.Register<SimpleService>(Lifetime.Singleton);
-            RegisterAll(builder);
+            IContainer container = null;
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_ContainerBuild_1000Types", () =>
+            {
+                var builder = new ContainerBuilder();
+                builder.Register<SimpleService>(Lifetime.Singleton);
+                RegisterAll(builder);
 
-            var container = builder.Build();
-            sw.Stop();
+                container = builder.Build();
+            }, warmup: 0, samples: 1);
 
             UnityEngine.Debug.Log($"=== STRADA DI: Container Build ({TypeCount} registrations) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
-            UnityEngine.Debug.Log($"  Per-registration: {sw.Elapsed.TotalMilliseconds * 1000 / TypeCount:F2}μs");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
+            UnityEngine.Debug.Log($"  Per-registration: {r.PerOpNs(TypeCount) / 1000:F2}μs");
 
             Assert.NotNull(container.Resolve<BuildSvc<BuildTag0, BuildTag0, BuildTag0>>());
             Assert.NotNull(container.Resolve<BuildSvc<BuildTag9, BuildTag9, BuildTag9>>());
@@ -369,7 +377,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
 
             // Ten times the work of the 100-type build, plus the one-time cost of the expression
             // compiler itself. Same caveat as above: a smoke bound, pending a real baseline.
-            Assert.Less(sw.Elapsed.TotalMilliseconds, 2000, "1000 distinct registrations should build under 2s");
+            Assert.Less(r.MedianMs, 2000, "1000 distinct registrations should build under 2s");
         }
 
         [Test]
@@ -390,15 +398,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             var second = scope.Resolve<ServiceA>();
             Assert.AreSame(first, second, "Scoped should return same instance");
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                scope.Resolve<ServiceA>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_ScopedResolution_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    scope.Resolve<ServiceA>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Scoped Resolution ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F4}μs ({usPerOp * 1000:F2}ns)");
 
             // README publishes 21ns. 500ns tolerated a 24x regression — the loosest threshold
@@ -424,18 +433,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 scope.Resolve<ServiceA>();
             }
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < Iterations; i++)
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_ScopeCreation_1k", () =>
             {
-                using var scope = container.CreateScope();
-                var _ = scope.Resolve<ServiceA>();
-            }
-            sw.Stop();
+                for (int i = 0; i < Iterations; i++)
+                {
+                    using var scope = container.CreateScope();
+                    var _ = scope.Resolve<ServiceA>();
+                }
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / Iterations;
+            double usPerOp = r.PerOpNs(Iterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Scope Creation + Resolve ({Iterations:N0} cycles) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-cycle: {usPerOp:F2}μs");
 
             Assert.Less(usPerOp, 10, "Scope creation + resolve should be under 10μs");
@@ -459,15 +469,16 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.AreNotSame(first, second, "Top should be transient");
             Assert.AreSame(first.B.C.D, second.B.C.D, "Bottom should be singleton");
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                container.Resolve<ServiceA>();
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_MixedLifetimes_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    container.Resolve<ServiceA>();
+            });
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: Mixed Lifetimes ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F3}μs");
             UnityEngine.Debug.Log($"  (1 singleton lookup + 3 transient creates)");
 
@@ -548,15 +559,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             for (int i = 0; i < WarmupIterations; i++)
                 BenchmarkSink.Consume(container.Resolve<SimpleService>());
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
-                BenchmarkSink.Consume(container.Resolve<SimpleService>());
-            sw.Stop();
+            var r = Bench.Measure("DIPerformanceTests.Benchmark_AotPath_DirectFactory_Transient_10k", () =>
+            {
+                for (int i = 0; i < SmallIterations; i++)
+                    BenchmarkSink.Consume(container.Resolve<SimpleService>());
+            },
+                // Every sample starts from the count the warm-up left, so the assertion below
+                // still checks that exactly SmallIterations resolves went through the factory.
+                reset: () => constructed = 1 + WarmupIterations);
 
-            double usPerOp = sw.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double usPerOp = r.PerOpNs(SmallIterations) / 1000;
 
             UnityEngine.Debug.Log($"=== STRADA DI: AOT path, DirectFactory ({SmallIterations:N0} resolutions) ===");
-            UnityEngine.Debug.Log($"  Total: {sw.Elapsed.TotalMilliseconds:F2}ms");
+            UnityEngine.Debug.Log($"  Total: {r.MedianMs:F2}ms");
             UnityEngine.Debug.Log($"  Per-op: {usPerOp:F3}μs");
             UnityEngine.Debug.Log($"  (This is the route an IL2CPP build takes; the other DI numbers here are Editor / Mono JIT.)");
 
@@ -581,22 +596,24 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                 new ServiceA(new ServiceB(new ServiceC(new ServiceD())));
             }
 
-            var swManual = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
+            var manual = Bench.Measure("DIPerformanceTests.Benchmark_Comparison_ManualVsDI/Manual", () =>
             {
-                var instance = new ServiceA(new ServiceB(new ServiceC(new ServiceD())));
-            }
-            swManual.Stop();
+                for (int i = 0; i < SmallIterations; i++)
+                {
+                    var instance = new ServiceA(new ServiceB(new ServiceC(new ServiceD())));
+                }
+            });
 
-            var swDI = Stopwatch.StartNew();
-            for (int i = 0; i < SmallIterations; i++)
+            var di = Bench.Measure("DIPerformanceTests.Benchmark_Comparison_ManualVsDI/DI", () =>
             {
-                var instance = container.Resolve<ServiceA>();
-            }
-            swDI.Stop();
+                for (int i = 0; i < SmallIterations; i++)
+                {
+                    var instance = container.Resolve<ServiceA>();
+                }
+            });
 
-            double manualUs = swManual.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
-            double diUs = swDI.Elapsed.TotalMilliseconds * 1000 / SmallIterations;
+            double manualUs = manual.PerOpNs(SmallIterations) / 1000;
+            double diUs = di.PerOpNs(SmallIterations) / 1000;
             double overhead = diUs / manualUs;
 
             UnityEngine.Debug.Log($"=== STRADA DI vs Manual Construction ({SmallIterations:N0} iterations) ===");

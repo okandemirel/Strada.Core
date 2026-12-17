@@ -43,7 +43,7 @@ namespace Strada.Core.Editor.Headless
 
         private static readonly List<string> Created = new List<string>();
         private static readonly List<string> Assigned = new List<string>();
-        private static readonly List<string> Problems = new List<string>();
+        internal static readonly List<string> Problems = new List<string>();
 
         public static void Build()
         {
@@ -253,12 +253,13 @@ namespace Strada.Core.Editor.Headless
             // before it is idempotent; one whose component points at ANOTHER
             // prefab is not — that field is assigned after the first save, so
             // without this the reference exists only on the scene instance and
-            // the prefab on disk keeps {fileID: 0}.
+            // the prefab on disk keeps {fileID: 0}. Every prefab, not only those
+            // whose root carries such a field: a CHILD's prefab or list field
+            // was lost the same way, with exit 0 (M07-02).
             foreach (var o in spec.objects)
             {
                 if (string.IsNullOrEmpty(o.prefabPath)) continue;
                 if (!objects.TryGetValue(o.id, out var go) || go == null) continue;
-                if (!o.components.Exists(c => HasPrefabField(c.fields))) continue;
 
                 PrefabUtility.SaveAsPrefabAsset(go, o.prefabPath, out var resaved);
                 if (!resaved) Problems.Add($"prefab did not re-save after wiring: {o.prefabPath}");
@@ -634,37 +635,9 @@ namespace Strada.Core.Editor.Headless
 
             // Every reference the spec asked for must be a real link, not a
             // null that looks like one.
-            var sceneDemands = new Dictionary<string, int>();
-            foreach (var o in spec.objects)
-            {
-                // An object saved as a prefab and removed from the scene has no
-                // fields in the scene file to check; its wiring lives in the
-                // .prefab, which is verified below.
-                if (!string.IsNullOrEmpty(o.prefabPath) && !o.keepInScene) continue;
-
-                foreach (var c in o.components)
-                    foreach (var f in c.fields)
-                    {
-                        // A prefab reference is a link like any other, and the
-                        // one most likely to be silently null: it is assigned in
-                        // a second pass, after an AssetDatabase refresh.
-                        if (f.kind == "referenceList")
-                        {
-                            // A list of wrapper structs serialises its links
-                            // under the inner field, not the list's own name:
-                            // "_modules:" is followed by "- _config: {fileID..."
-                            // so looking for _modules beside a fileID finds
-                            // nothing and reports a failure that did not happen.
-                            var key = string.IsNullOrEmpty(f.elementField) ? f.name : f.elementField;
-                            sceneDemands.TryGetValue(key, out var listCount);
-                            sceneDemands[key] = listCount + (f.references?.Count ?? 0);
-                            continue;
-                        }
-                        if (f.kind != "reference" && f.kind != "prefab") continue;
-                        sceneDemands.TryGetValue(f.name, out var n);
-                        sceneDemands[f.name] = n + 1;
-                    }
-            }
+            var scopes = new Dictionary<string, string>();
+            string ScopeOf(string typeName) => ScriptGuidOf(typeName, scopes);
+            var sceneDemands = SceneDemands(spec, ScopeOf);
             VerifyLinks(sceneText, spec.scene.path, sceneDemands);
 
             // Prefabs get the same reading the scene does: the file has to exist,
@@ -683,15 +656,7 @@ namespace Strada.Core.Editor.Headless
                 if (Regex.IsMatch(prefabText, @"m_Script:\s*\{fileID:\s*0\b"))
                     Problems.Add($"{o.prefabPath}: a component's script did not bind (m_Script fileID 0)");
 
-                var prefabDemands = new Dictionary<string, int>();
-                foreach (var c in o.components)
-                    foreach (var f in c.fields)
-                    {
-                        if (f.kind != "reference" && f.kind != "prefab") continue;
-                        prefabDemands.TryGetValue(f.name, out var n);
-                        prefabDemands[f.name] = n + 1;
-                    }
-                VerifyLinks(prefabText, o.prefabPath, prefabDemands);
+                VerifyLinks(prefabText, o.prefabPath, PrefabDemands(spec, o, ScopeOf));
             }
 
             foreach (var a in spec.assets)
@@ -705,25 +670,178 @@ namespace Strada.Core.Editor.Headless
                 // so a config pointed at something unserialisable exited 0 with
                 // {fileID: 0} on disk — the exact failure this layer exists to
                 // catch, in the one file type it was not checking.
-                var assetDemands = new Dictionary<string, int>();
-                foreach (var f in a.fields)
-                {
-                    if (f.kind == "referenceList")
-                    {
-                        // Every entry is a link that has to be real: a config
-                        // listing ten modules with one of them null starts nine.
-                        // Wrapper lists serialise under the inner field name.
-                        var key = string.IsNullOrEmpty(f.elementField) ? f.name : f.elementField;
-                        assetDemands.TryGetValue(key, out var listCount);
-                        assetDemands[key] = listCount + (f.references?.Count ?? 0);
-                        continue;
-                    }
-                    if (f.kind != "reference" && f.kind != "prefab") continue;
-                    assetDemands.TryGetValue(f.name, out var n);
-                    assetDemands[f.name] = n + 1;
-                }
+                var assetDemands = new Dictionary<LinkDemand, int>();
+                AddFieldDemands(assetDemands, a.fields, ScopeOf(a.type));
                 VerifyLinks(text, a.path, assetDemands);
             }
+        }
+
+        /// <summary>The links the saved scene file has to carry, by serialized key.</summary>
+        internal static Dictionary<LinkDemand, int> SceneDemands(SceneSpec spec, Func<string, string> scopeOf = null)
+        {
+            var sceneDemands = new Dictionary<LinkDemand, int>();
+            foreach (var o in spec.objects)
+            {
+                // An object saved as a prefab and removed from the scene has no
+                // fields in the scene file to check; its wiring lives in the
+                // .prefab, which is verified below. Its children left with it, so
+                // their fields are not in the scene either (M07-02).
+                if (IsRemovedFromScene(spec, o)) continue;
+
+                foreach (var c in o.components)
+                    AddFieldDemands(sceneDemands, c.fields, scopeOf?.Invoke(c.type));
+            }
+            return sceneDemands;
+        }
+
+        /// <summary>
+        /// The links the .prefab saved from <paramref name="root"/> has to carry: those of
+        /// the root and of every child saved with it. Only the root's own components were
+        /// read, so a child's lost wiring passed (M07-02); a reference list was not read
+        /// at all (M07-01).
+        /// </summary>
+        internal static Dictionary<LinkDemand, int> PrefabDemands(SceneSpec spec, SceneSpecObject root, Func<string, string> scopeOf = null)
+        {
+            var prefabDemands = new Dictionary<LinkDemand, int>();
+            foreach (var o in spec.objects)
+            {
+                if (!IsSavedInPrefabOf(spec, o, root)) continue;
+                foreach (var c in o.components)
+                    AddFieldDemands(prefabDemands, c.fields, scopeOf?.Invoke(c.type));
+            }
+            return prefabDemands;
+        }
+
+        /// <summary>Counts the links one list of fields asks for, keyed as they serialise.</summary>
+        private static void AddFieldDemands(Dictionary<LinkDemand, int> demands, List<SceneSpecField> fields, string scope)
+        {
+            if (fields == null) return;
+            foreach (var f in fields)
+            {
+                // A prefab reference is a link like any other, and the
+                // one most likely to be silently null: it is assigned in
+                // a second pass, after an AssetDatabase refresh.
+                if (f.kind == "referenceList")
+                {
+                    // A list of wrapper structs serialises its links
+                    // under the inner field, not the list's own name:
+                    // "_modules:" is followed by "- _config: {fileID..."
+                    // so looking for _modules beside a fileID finds
+                    // nothing and reports a failure that did not happen.
+                    // A plain list serialises as a block sequence under its own
+                    // name; a wrapper list as "- inner: {fileID...}" lines.
+                    var listDemand = string.IsNullOrEmpty(f.elementField)
+                        ? new LinkDemand(scope, f.name, plainList: true)
+                        : new LinkDemand(scope, f.elementField, plainList: false);
+                    demands.TryGetValue(listDemand, out var listCount);
+                    demands[listDemand] = listCount + (f.references?.Count ?? 0);
+                    continue;
+                }
+                if (f.kind != "reference" && f.kind != "prefab") continue;
+                var demand = new LinkDemand(scope, f.name, plainList: false);
+                demands.TryGetValue(demand, out var n);
+                demands[demand] = n + 1;
+            }
+        }
+
+        /// <summary>A template removed from the scene once saved: a prefab with keepInScene off.</summary>
+        private static bool IsRemovedTemplate(SceneSpecObject o) =>
+            !string.IsNullOrEmpty(o.prefabPath) && !o.keepInScene;
+
+        private static SceneSpecObject Parent(SceneSpec spec, SceneSpecObject o) =>
+            string.IsNullOrEmpty(o.parent) ? null : spec.objects.Find(p => p.id == o.parent);
+
+        /// <summary>Whether <paramref name="o"/> or any ancestor was removed from the scene.</summary>
+        private static bool IsRemovedFromScene(SceneSpec spec, SceneSpecObject o)
+        {
+            // Bounded by the object count, so a parent cycle in a bad spec cannot hang.
+            for (int depth = 0; o != null && depth <= spec.objects.Count; depth++, o = Parent(spec, o))
+                if (IsRemovedTemplate(o)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Whether <paramref name="o"/> is in the final .prefab of <paramref name="root"/>: the
+        /// root itself, or a descendant with no removed template between it and the root
+        /// (a removed template is destroyed before the last re-save, children and all).
+        /// </summary>
+        private static bool IsSavedInPrefabOf(SceneSpec spec, SceneSpecObject o, SceneSpecObject root)
+        {
+            for (int depth = 0; o != null && depth <= spec.objects.Count; depth++, o = Parent(spec, o))
+            {
+                if (ReferenceEquals(o, root)) return true;
+                if (IsRemovedTemplate(o)) return false;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// One link a saved file has to carry: a serialized key, whether it is a plain
+        /// reference list (a block sequence under the key) or a single reference, and the
+        /// script guid of the component or asset that owns it (null: anywhere in the file).
+        /// </summary>
+        internal readonly struct LinkDemand : IEquatable<LinkDemand>
+        {
+            public readonly string Scope;
+            public readonly string Key;
+            public readonly bool PlainList;
+
+            public LinkDemand(string scope, string key, bool plainList)
+            {
+                Scope = scope;
+                Key = key;
+                PlainList = plainList;
+            }
+
+            public bool Equals(LinkDemand other) =>
+                Scope == other.Scope && Key == other.Key && PlainList == other.PlainList;
+            public override bool Equals(object obj) => obj is LinkDemand d && Equals(d);
+            public override int GetHashCode() =>
+                ((Scope?.GetHashCode() ?? 0) * 397 ^ (Key?.GetHashCode() ?? 0)) * 2 + (PlainList ? 1 : 0);
+            public override string ToString() => PlainList ? Key + "[]" : Key;
+        }
+
+        /// <summary>
+        /// The YAML documents of <paramref name="text"/> whose m_Script has the guid
+        /// <paramref name="scope"/>; the whole text when the scope is null.
+        /// </summary>
+        /// <remarks>
+        /// When no document carries that guid the whole text is used. The guid comes from
+        /// the AssetDatabase, and a lookup that disagrees with the file (a script compiled
+        /// into a DLL, say) must not turn a correct file into an exit 13; a component whose
+        /// script did not bind is reported by the m_Script fileID 0 check instead.
+        /// </remarks>
+        internal static string ScopeText(string text, string scope)
+        {
+            if (string.IsNullOrEmpty(scope)) return text;
+
+            var owner = new Regex(@"m_Script:\s*\{fileID:\s*-?\d+,\s*guid:\s*" + Regex.Escape(scope) + @"\b");
+            var sb = new StringBuilder();
+            foreach (var document in Regex.Split(text, @"(?m)^(?=--- )"))
+                if (owner.IsMatch(document)) sb.Append(document);
+            return sb.Length > 0 ? sb.ToString() : text;
+        }
+
+        /// <summary>The guid of the script that defines <paramref name="typeName"/>, or null.</summary>
+        private static string ScriptGuidOf(string typeName, Dictionary<string, string> cache)
+        {
+            if (string.IsNullOrEmpty(typeName)) return null;
+            if (cache.TryGetValue(typeName, out var cached)) return cached;
+
+            string guid = null;
+            var type = FindType(typeName);
+            if (type != null)
+            {
+                foreach (var script in MonoImporter.GetAllRuntimeMonoScripts())
+                {
+                    if (script == null || script.GetClass() != type) continue;
+                    if (AssetDatabase.TryGetGUIDAndLocalFileIdentifier(script, out string g, out long _))
+                        guid = g;
+                    break;
+                }
+            }
+            cache[typeName] = guid;
+            return guid;
         }
 
         /// <summary>
@@ -734,20 +852,46 @@ namespace Strada.Core.Editor.Headless
         /// `_target` correctly and three others left it null read as clean: the
         /// first match was non-zero and the rest were never looked at.
         /// </summary>
-        private static void VerifyLinks(string text, string label, Dictionary<string, int> demands)
+        internal static void VerifyLinks(string text, string label, Dictionary<LinkDemand, int> demands)
         {
             foreach (var demand in demands)
             {
-                var matches = Regex.Matches(text, Regex.Escape(demand.Key) + @":\s*\{fileID:\s*(-?\d+)");
+                var key = Regex.Escape(demand.Key.Key);
+                var found = 0;
                 var linked = 0;
                 var zeroed = 0;
-                foreach (Match m in matches)
+
+                // Only the documents of the component or asset that owns the field: a
+                // link on another component with the same field name is not this one.
+                var scoped = ScopeText(text, demand.Key.Scope);
+
+                if (!demand.Key.PlainList)
                 {
-                    if (m.Groups[1].Value == "0") zeroed++;
+                    // A field, or a wrapper list's inner field: "key: {fileID: N}".
+                    // The name must start there, so "_target" is not found in "m_target".
+                    foreach (Match m in Regex.Matches(scoped, @"(?<![A-Za-z0-9_])" + key + @":[ \t]*\{fileID:\s*(-?\d+)"))
+                        Count(m.Groups[1].Value);
+                }
+                else
+                {
+                    // A plain reference list is a block sequence under its own key,
+                    // "key:" then "- {fileID: N}" per entry (M07-01). Counted only for a
+                    // list demand: a populated list named like a single reference once
+                    // stood in for that reference's {fileID: 0}.
+                    foreach (Match block in Regex.Matches(scoped,
+                                 @"(?m)^[ \t]*" + key + @":[ \t]*\r?\n((?:[ \t]*-[ \t]+\{fileID:[^\r\n]*(?:\r?\n|$))+)"))
+                        foreach (Match item in Regex.Matches(block.Groups[1].Value, @"\{fileID:\s*(-?\d+)"))
+                            Count(item.Groups[1].Value);
+                }
+
+                void Count(string fileId)
+                {
+                    found++;
+                    if (fileId == "0") zeroed++;
                     else linked++;
                 }
 
-                if (matches.Count == 0)
+                if (found == 0)
                 {
                     Problems.Add($"{label}: {demand.Key} is not present in the saved file");
                 }

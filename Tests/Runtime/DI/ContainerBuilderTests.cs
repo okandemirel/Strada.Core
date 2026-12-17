@@ -95,11 +95,27 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
         }
 
         [Test]
-        public void Register_Interface_ThrowsException()
+        public void Register_InterfaceAsImplementation_ThrowsException()
         {
+            // The generic Register<T>() constrains T to `class`, which an interface satisfies
+            // (the constraint means reference type, not concrete class), so nothing is "prevented
+            // at compile time" — the refusal is the builder's, at runtime. The test used to
+            // call Assert.Pass without registering anything (QA-01).
             var builder = new ContainerBuilder();
 
-            Assert.Pass("Interface registration prevented by generic constraint at compile time");
+            var ex = Assert.Throws<ArgumentException>(() => builder.Register<ITestService>());
+            Assert.That(ex.Message, Does.Contain("interface").IgnoreCase);
+        }
+
+        [Test]
+        public void Register_OpenGeneric_ThrowsException()
+        {
+            // Open generic registration is not supported: the container builds one factory per
+            // closed type. Registering a definition must say so, not fail later inside Build.
+            var builder = new ContainerBuilder();
+
+            var ex = Assert.Throws<ArgumentException>(() => builder.RegisterInstance(typeof(System.Collections.Generic.IList<>), new object()));
+            Assert.That(ex.Message, Does.Contain("open generic").IgnoreCase);
         }
 
 

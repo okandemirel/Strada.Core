@@ -803,12 +803,17 @@ namespace Strada.Core.Editor.Windows
             var value = component.Value;
             var modified = false;
 
+            // Written back only when a control reports an edit. Comparing the drawn value
+            // with the stored one wrote components back just by drawing them, whenever a
+            // field's round trip through its control was lossy (M05-01), and missed every
+            // nested-struct edit, which mutates the box it compares against (M05-06).
             foreach (var field in componentType.GetFields(BindingFlags.Public | BindingFlags.Instance))
             {
                 var fieldValue = field.GetValue(value);
+                EditorGUI.BeginChangeCheck();
                 var newValue = DrawField(field.Name, field.FieldType, fieldValue);
 
-                if (!Equals(newValue, fieldValue))
+                if (EditorGUI.EndChangeCheck())
                 {
                     field.SetValue(value, newValue);
                     modified = true;
@@ -879,8 +884,9 @@ namespace Strada.Core.Editor.Windows
                 else if (fieldType == typeof(Quaternion))
                 {
                     var q = (Quaternion)(value ?? Quaternion.identity);
-                    var euler = EditorGUILayout.Vector3Field("", q.eulerAngles);
-                    result = Quaternion.Euler(euler);
+                    var shown = q.eulerAngles;
+                    var euler = EditorGUILayout.Vector3Field("", shown);
+                    result = EntityInspectorOps.FromEulerEdit(q, shown, euler);
                 }
                 else if (fieldType == typeof(Color))
                 {
@@ -925,7 +931,7 @@ namespace Strada.Core.Editor.Windows
                 }
                 else if (fieldType == typeof(uint))
                 {
-                    result = (uint)Mathf.Max(EditorGUILayout.LongField((uint)(value ?? 0u)), 0);
+                    result = EntityInspectorOps.ToUInt(EditorGUILayout.LongField((uint)(value ?? 0u)));
                 }
                 else if (fieldType == typeof(ulong))
                 {
@@ -986,9 +992,12 @@ namespace Strada.Core.Editor.Windows
             foreach (var subField in fieldType.GetFields(BindingFlags.Public | BindingFlags.Instance))
             {
                 var subFieldValue = subField.GetValue(boxedValue);
+                EditorGUI.BeginChangeCheck();
                 var newSubValue = DrawField(subField.Name, subField.FieldType, subFieldValue);
 
-                if (!Equals(newSubValue, subFieldValue))
+                // EndChangeCheck also raises GUI.changed for the caller's own check, which
+                // is how an edit here reaches the component write-back.
+                if (EditorGUI.EndChangeCheck())
                 {
                     subField.SetValue(boxedValue, newSubValue);
                     modified = true;
@@ -1015,21 +1024,10 @@ namespace Strada.Core.Editor.Windows
                     BindingFlags.Public | BindingFlags.Instance,
                     null, Type.EmptyTypes, null);
 
-                if (createMethod != null)
-                {
-                    var newEntityId = createMethod.Invoke(entityManager, null);
-                    Debug.Log($"[EntityInspector] Created entity: {newEntityId}");
-                    RefreshEntityList();
-
-                    if (newEntityId is int id)
-                    {
-                        _selectedEntityId = id;
-                    }
-                }
-                else
-                {
-                    Debug.LogWarning("[EntityInspector] CreateEntity method not found on EntityManager.");
-                }
+                var newEntityId = EntityInspectorOps.CreateEntity(entityManager);
+                Debug.Log($"[EntityInspector] Created entity: {newEntityId}");
+                RefreshEntityList();
+                _selectedEntityId = newEntityId;
             }
             catch (Exception ex)
             {
@@ -1048,13 +1046,8 @@ namespace Strada.Core.Editor.Windows
                     return;
                 }
 
-                var destroyMethod = typeof(EntityManager).GetMethod("DestroyEntity",
-                    BindingFlags.Public | BindingFlags.Instance,
-                    null, new[] { typeof(int) }, null);
-
-                if (destroyMethod != null)
+                if (EntityInspectorOps.TryDestroyEntity(entityManager, entityId))
                 {
-                    destroyMethod.Invoke(entityManager, new object[] { entityId });
                     Debug.Log($"[EntityInspector] Destroyed entity: {entityId}");
 
                     _bookmarkedEntities.Remove(entityId);
@@ -1068,7 +1061,7 @@ namespace Strada.Core.Editor.Windows
                 }
                 else
                 {
-                    Debug.LogWarning("[EntityInspector] DestroyEntity(int) method not found on EntityManager.");
+                    Debug.LogWarning($"[EntityInspector] No live entity at index {entityId}.");
                 }
             }
             catch (Exception ex)
@@ -1184,17 +1177,7 @@ namespace Strada.Core.Editor.Windows
             {
                 var entityManager = World.Current?.EntityManager;
                 if (entityManager == null) return 0;
-
-                if (_cachedEntityVersionsField == null)
-                {
-                    _cachedEntityVersionsField = typeof(EntityManager).GetField("_entityVersions",
-                        BindingFlags.NonPublic | BindingFlags.Instance);
-                }
-
-                if (_cachedEntityVersionsField?.GetValue(entityManager) is Dictionary<int, int> versions)
-                {
-                    return versions.TryGetValue(entityId, out var version) ? version : 0;
-                }
+                return EntityInspectorOps.VersionOf(entityManager, entityId);
             }
             catch { }
 

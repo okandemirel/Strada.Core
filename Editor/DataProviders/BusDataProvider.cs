@@ -27,7 +27,10 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public static BusDataProvider Instance => _instance ??= new BusDataProvider();
 
-        private BusDataProvider() { }
+        private BusDataProvider()
+        {
+            _observer = new Observer(this);
+        }
 
         /// <summary>
         /// Gets whether the MessageBus is available.
@@ -46,21 +49,87 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public bool IsLogging => _isLogging;
 
+        // The bus this provider watches while logging, and the observer it attached to it.
+        private EventBus _observedBus;
+        private readonly Observer _observer;
+
         /// <summary>
-        /// Starts logging messages from MessageBus.
+        /// Starts logging: attaches this provider to the ambient World's EventBus as its
+        /// message observer. StartLogging used to set a flag and wait for records that no
+        /// runtime path ever produced (EDX-04).
         /// </summary>
         public void StartLogging()
         {
             if (_isLogging) return;
             _isLogging = true;
+            AttachTo(World.Current?.EventBus);
         }
 
         /// <summary>
-        /// Stops logging messages.
+        /// Stops logging and detaches from the bus.
         /// </summary>
         public void StopLogging()
         {
             _isLogging = false;
+            Detach();
+        }
+
+        /// <summary>
+        /// Attaches this provider's observer to <paramref name="bus"/> (replacing any bus it
+        /// watched before). Public so a test can hand it a bus directly.
+        /// </summary>
+        public void AttachTo(EventBus bus)
+        {
+            Detach();
+            if (bus == null) return;
+            _observedBus = bus;
+            bus.Observer = _observer;
+        }
+
+        private void Detach()
+        {
+            if (_observedBus == null) return;
+            if (ReferenceEquals(_observedBus.Observer, _observer))
+                _observedBus.Observer = null;
+            _observedBus = null;
+        }
+
+        private sealed class Observer : IMessageObserver
+        {
+            private readonly BusDataProvider _owner;
+            public Observer(BusDataProvider owner) => _owner = owner;
+
+            public void OnEvent(Type eventType, object payload, int subscriberCount) =>
+                _owner.LogMessage(new MessageLogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Kind = MessageKind.Event,
+                    MessageType = eventType,
+                    Payload = payload,
+                    SubscriberCount = subscriberCount,
+                    HasHandler = subscriberCount > 0
+                });
+
+            public void OnSignal(Type signalType, object payload, bool handled) =>
+                _owner.LogMessage(new MessageLogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Kind = MessageKind.Command,
+                    MessageType = signalType,
+                    Payload = payload,
+                    HasHandler = handled
+                });
+
+            public void OnQuery(Type queryType, object payload, double milliseconds, bool handled) =>
+                _owner.LogMessage(new MessageLogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Kind = MessageKind.Query,
+                    MessageType = queryType,
+                    Payload = payload,
+                    HasHandler = handled,
+                    ProcessingTimeMs = milliseconds
+                });
         }
 
         /// <summary>
@@ -73,6 +142,15 @@ namespace Strada.Core.Editor.DataProviders
                 _logEntries.Clear();
             }
             RaiseDataChanged();
+        }
+
+        /// <summary>
+        /// How many messages the log holds, without copying them: the Dashboard's status
+        /// bar reads this on every repaint.
+        /// </summary>
+        public int LogEntryCount
+        {
+            get { lock (_logLock) return _logEntries.Count; }
         }
 
         /// <summary>
@@ -259,38 +337,10 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public bool HasCommandHandler(Type commandType)
         {
-            if (!IsAvailable) return false;
-
-            try
-            {
-                var bus = World.Current.EventBus;
-                var busType = typeof(EventBus);
-                var flags = BindingFlags.NonPublic | BindingFlags.Instance;
-
-                var handlersField = busType.GetField("_commandHandlers", flags);
-                var maxIdField = busType.GetField("_maxCommandId", flags);
-
-                if (handlersField == null || maxIdField == null)
-                    return false;
-
-                var handlers = (object[])handlersField.GetValue(bus);
-                var maxId = (int)maxIdField.GetValue(bus);
-
-                var typeIdType = busType.GetNestedType("CommandTypeId`1", BindingFlags.NonPublic)
-                    ?.MakeGenericType(commandType);
-
-                if (typeIdType == null) return false;
-
-                var idField = typeIdType.GetField("Id", BindingFlags.Public | BindingFlags.Static);
-                if (idField == null) return false;
-
-                var id = (int)idField.GetValue(null);
-                return id <= maxId && handlers[id] != null;
-            }
-            catch
-            {
-                return false;
-            }
+            if (!IsAvailable || commandType == null) return false;
+            // Typed diagnostic on the bus itself: the fields this used to reflect on
+            // (_commandHandlers, _maxCommandId) never existed on EventBus.
+            return World.Current.EventBus.HasSignalHandler(commandType);
         }
 
         protected override BusSnapshot FetchData()
@@ -322,6 +372,7 @@ namespace Strada.Core.Editor.DataProviders
                     _logEntries.Clear();
                 }
                 _isLogging = false;
+                Detach();
             }
         }
 
@@ -334,55 +385,13 @@ namespace Strada.Core.Editor.DataProviders
         public List<SubscriberInfo> GetSubscriberDetails(Type eventType)
         {
             var results = new List<SubscriberInfo>();
-            if (!IsAvailable) return results;
-
-            try
-            {
-                var bus = World.Current.EventBus;
-                var busType = typeof(EventBus);
-                
-                var channelsField = busType.GetField("_eventChannels", BindingFlags.NonPublic | BindingFlags.Instance);
-                var channels = channelsField?.GetValue(bus) as object[];
-                if (channels == null) return results;
-
-            
-                var typeIdType = busType.GetNestedType("EventTypeId`1", BindingFlags.NonPublic)?.MakeGenericType(eventType);
-                var idField = typeIdType?.GetField("Id", BindingFlags.Public | BindingFlags.Static);
-                if (idField == null) return results;
-
-                var id = (int)idField.GetValue(null);
-                if (id >= channels.Length || channels[id] == null) return results;
-
-                var channel = channels[id];
-                var channelType = channel.GetType();
-                
-                var handlersField = channelType.GetField("_handlers", BindingFlags.NonPublic | BindingFlags.Instance);
-                var countField = channelType.GetField("_count", BindingFlags.NonPublic | BindingFlags.Instance);
-                
-                var handlers = handlersField?.GetValue(channel) as Array;
-                var count = (int)(countField?.GetValue(channel) ?? 0);
-
-                if (handlers != null)
-                {
-                    for (int i = 0; i < count; i++)
-                    {
-                        var deleg = handlers.GetValue(i) as Delegate;
-                        if (deleg != null)
-                        {
-                            results.Add(new SubscriberInfo
-                            {
-                                Target = deleg.Target,
-                                Method = deleg.Method
-                            });
-                        }
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[BusDataProvider] Failed to get subscribers for {eventType.Name}: {ex.Message}");
-            }
-
+            if (!IsAvailable || eventType == null) return results;
+            // The bus copies its current subscriber delegates; the channel fields this used to
+            // reflect on (_handlers, _count) were never the real ones.
+            var delegates = new List<Delegate>();
+            World.Current.EventBus.GetSubscribers(eventType, delegates);
+            foreach (var d in delegates)
+                results.Add(new SubscriberInfo { Target = d.Target, Method = d.Method });
             return results;
         }
     }

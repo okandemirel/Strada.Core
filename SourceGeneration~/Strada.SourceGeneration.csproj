@@ -1,0 +1,95 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Builds Strada's Roslyn source generators into the analyzer assembly that ships in
+    Editor/Analyzers/.
+
+    This project was previously missing from the repository entirely: the generator
+    sources lived in `SourceGeneration*~/` folders (the `~` suffix makes Unity ignore
+    them) and the shipped DLL was a stale binary built on someone's machine from a
+    different project. It contained only StradaFactoryGenerator, so EntityQueryGenerator
+    (the "9-16 component queries" the README advertises) never reached any consumer.
+
+    Roslyn is referenced directly from the Unity installation rather than from NuGet, so
+    the build works offline and the analyzer is always compiled against exactly the
+    compiler version that will load it.
+
+    Build with Tools/ci/build-generators.sh.
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+    <AssemblyName>Strada.SourceGeneration</AssemblyName>
+    <RootNamespace>Strada.SourceGeneration</RootNamespace>
+    <!-- Deterministic output so a rebuild that changes nothing produces an identical DLL,
+         which is what lets CI diff the checked-in binary against a fresh build. -->
+    <Deterministic>true</Deterministic>
+    <!-- Deterministic alone still bakes the absolute source directory into the assembly, so
+         a build on another machine (or CI's checkout path) differed from the checked-in DLL
+         and the comparison could never pass. Mapping the repository root to a fixed name
+         makes the output the same from any path. -->
+    <RepoRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..'))</RepoRoot>
+    <PathMap>$(RepoRoot)=/_/</PathMap>
+    <!-- The SDK appends the git commit to AssemblyInformationalVersion when it finds a
+         repository, so the bytes changed with every commit and a build from a plain copy
+         differed from a build inside the clone. The analyzer's version is the package's
+         business, not the commit's. -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink>false</EnableSourceLink>
+    <EmbedUntrackedSources>false</EmbedUntrackedSources>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- The generators are analyzers; they must not drag a runtime dependency along. -->
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="../SourceGenerationECS~/EntityQueryGenerator.cs" Link="EntityQueryGenerator.cs" />
+    <Compile Include="../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="StradaFactoryGenerator.cs" />
+    <Compile Include="../SourceGenerationECS~/JobRegistrationGenerator.cs" Link="JobRegistrationGenerator.cs" />
+    <Compile Include="../SourceGenerationECS~/RegistrationConstructorGenerator.cs" Link="RegistrationConstructorGenerator.cs" />
+    <!--
+      There was a third generator, SourceGenerationDI~/StradaDISourceGenerator.cs. It has
+      been deleted rather than wired in. It triggered on "Strada.Core.DI.StradaServiceAttribute",
+      a type that does not exist in this package in that or any other namespace, so it could
+      never fire; it emitted a second, parallel StradaGeneratedContainer built on
+      Dictionary<Type, Func<object>>, duplicating and underperforming the real Container; and
+      it used the deprecated ISourceGenerator API. Shipping it would have added a slower
+      redundant container to the public surface.
+    -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      Roslyn comes from NuGet, pinned to the OLDEST compiler this analyzer must load
+      in, not from a path inside a Unity install.
+
+      The previous build referenced $(RoslynPath)/*.dll from whichever editor the
+      author happened to have. That produced an analyzer referencing Roslyn 4.10
+      while Unity 6000.3.22f1 runs 4.3, and Roslyn answers a forward reference by
+      DISABLING the analyzer — warning CS9057, no error. The ECS query generator
+      silently never ran, arities 9-16 were never emitted, and Strada.Core's own
+      GeneratedQueryTests failed to compile with six errors that looked like API
+      bugs.
+
+      Pinning low is the point: an analyzer built against 4.3 loads in 4.3 and in
+      everything newer. ExcludeAssets=runtime because the host compiler supplies
+      these at run time.
+    -->
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.3.0">
+      <ExcludeAssets>runtime</ExcludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+    <PackageReference Include="System.Collections.Immutable" Version="6.0.0">
+      <ExcludeAssets>runtime</ExcludeAssets>
+      <PrivateAssets>all</PrivateAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>

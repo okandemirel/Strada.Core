@@ -213,7 +213,10 @@ namespace Strada.Core.Editor.HotReload
                     }
                 }
 
-                EntityStatePreserver.RestoreState(entityState);
+                // A restore that could not write every captured component is part of the
+                // reload's result, not a warning that scrolls past.
+                if (entityState != null && !EntityStatePreserver.RestoreState(entityState))
+                    result.Errors.Add("Entity state: one or more components could not be restored (see warnings)");
 
                 result.Success = result.Errors.Count == 0;
 

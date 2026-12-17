@@ -51,23 +51,33 @@ namespace Strada.Core.Patterns
             if (_disposed) return;
             _disposed = true;
 
-            OnDispose();
-
-            // LIFO, matching Base.Dispose, and isolated per item: _disposed is already set so
-            // Dispose cannot be retried, and one throwing entry would otherwise strand every
-            // remaining reactive property and user disposable for good.
-            for (int i = _disposables.Count - 1; i >= 0; i--)
+            // As in Base.Dispose: the user hook may throw, the framework cleanup still runs.
+            try
             {
-                try
-                {
-                    _disposables[i]?.Dispose();
-                }
-                catch (Exception ex)
-                {
-                    UnityEngine.Debug.LogException(ex);
-                }
+                OnDispose();
             }
-            _disposables.Clear();
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogException(ex);
+            }
+            finally
+            {
+                // LIFO, matching Base.Dispose, and isolated per item: _disposed is already set
+                // so Dispose cannot be retried, and one throwing entry would otherwise strand
+                // every remaining reactive property and user disposable for good.
+                for (int i = _disposables.Count - 1; i >= 0; i--)
+                {
+                    try
+                    {
+                        _disposables[i]?.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        UnityEngine.Debug.LogException(ex);
+                    }
+                }
+                _disposables.Clear();
+            }
 
             GC.SuppressFinalize(this);
         }

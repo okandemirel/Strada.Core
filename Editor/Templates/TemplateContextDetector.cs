@@ -64,9 +64,11 @@ namespace Strada.Core.Editor.Templates
             { "Models", new[] { TemplateType.Model } },
             { "Data", new[] { TemplateType.Config, TemplateType.Model } },
             { "Interfaces", new[] { TemplateType.Interface } },
-            { "Commands", new[] { TemplateType.Command } },
+            // A module has no Commands folder (its behaviour lives in Controllers); command
+            // and event MESSAGES are both offered in the Events folder, where the generator
+            // writes the module's events and signals.
             { "Queries", new[] { TemplateType.Query } },
-            { "Events", new[] { TemplateType.Event } },
+            { "Events", new[] { TemplateType.Event, TemplateType.Command } },
             { "Config", new[] { TemplateType.Config } },
             { "Configs", new[] { TemplateType.Config } },
             { "Configuration", new[] { TemplateType.Config } },

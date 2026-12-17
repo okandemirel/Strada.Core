@@ -16,6 +16,7 @@ Strada provides a type-safe finite state machine with conditional transitions.
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.StateMachine;
 
 // 1. Define states
@@ -28,6 +29,9 @@ public class IdleState : StateBase
 
 public class WalkState : StateBase { /* ... */ }
 public class AttackState : StateBase { /* ... */ }
+
+public class PlayerInput { public bool IsMoving, IsAttacking; }
+var input = new PlayerInput();
 
 // 2. Create state machine
 var fsm = new StateMachine<IState>();
@@ -70,13 +74,14 @@ public interface IState
 
 ### StateBase
 
-Convenience base class:
+Convenience base class; every method is virtual with an empty body, so a state overrides only
+what it needs:
 
 ```csharp
 public abstract class StateBase : IState
 {
     public virtual void OnEnter() { }
-    public abstract void OnUpdate(float deltaTime);
+    public virtual void OnUpdate(float deltaTime) { }
     public virtual void OnExit() { }
 }
 ```
@@ -181,21 +186,24 @@ fsm.AddTransition<WalkState, IdleState>(() => input.magnitude < 0.1f);
 From any state (highest priority):
 
 ```csharp
-// Can attack from any state
-fsm.AddAnyTransition<AttackState>(() => input.AttackPressed);
-
-// Die from any state
+// Die from any state (added first, so it is checked first)
 fsm.AddAnyTransition<DeadState>(() => health <= 0);
 
 // Pause from any state
 fsm.AddAnyTransition<PausedState>(() => isPaused);
+
+// Can attack from any state
+fsm.AddAnyTransition<AttackState>(() => input.AttackPressed);
 ```
 
 ### Transition Priority
 
-1. Any-state transitions checked first
-2. Then state-specific transitions
-3. First matching transition wins
+1. Any-state transitions are checked first, in the order they were added.
+2. Then the current state's own transitions.
+3. The first transition whose condition is true wins. An any-state transition whose target is
+   already the current state also wins: the machine stays where it is, and nothing after it
+   is checked that frame. So `DeadState` holds for as long as `health <= 0`, even while
+   another any-state condition is true.
 
 ```csharp
 // Death always wins (checked first as any-transition)
@@ -223,6 +231,14 @@ if (fsm.CurrentStateType == typeof(IdleState))
 // Get current state instance
 IState current = fsm.CurrentState;
 ```
+
+### Changing State from a Callback
+
+`SetState` and `Stop` may be called from `OnEnter`, `OnExit` or an `OnStateChanged` listener.
+The request runs once the transition in progress has finished, so listeners see every change
+in the order it happened, and `next` is never null. If a callback makes several requests, the
+last one wins. If two states keep sending the machine to each other from `OnEnter`, the
+machine logs an error after 64 changes in a row and stops the chain.
 
 ### State Change Events
 
@@ -254,7 +270,7 @@ public abstract class StateBase<TContext> : IState<TContext>
     public void SetContext(TContext context) => Context = context;
 
     public virtual void OnEnter() { }
-    public abstract void OnUpdate(float deltaTime);
+    public virtual void OnUpdate(float deltaTime) { }
     public virtual void OnExit() { }
 }
 ```
@@ -272,7 +288,10 @@ public class EnemyContext
     public Animator Animator;
 }
 
-// States use context
+// States use context. A context machine holds IState<EnemyContext> states only, so a plain
+// StateBase state cannot be added to it.
+public class IdleState : StateBase<EnemyContext> { }
+
 public class ChaseState : StateBase<EnemyContext>
 {
     public override void OnUpdate(float deltaTime)
@@ -359,7 +378,20 @@ public class EnemyAI : MonoBehaviour
 
 ### DI Integration
 
+A system's `[Inject]` members are filled before its `Initialize` runs. `Update` does nothing
+until `Start` has entered a first state, so the setup ends with `Start`.
+
 ```csharp
+// doc-sample: compiles
+using Strada.Core.DI.Attributes;
+using Strada.Core.ECS.Systems;
+using Strada.Core.StateMachine;
+
+public class InputService { public Vector2 Movement; public bool JumpPressed; }
+public class IdleState : StateBase { }
+public class MoveState : StateBase { }
+public class JumpState : StateBase { }
+
 public class PlayerStateMachine : SystemBase
 {
     private StateMachine<IState> _fsm;
@@ -383,7 +415,12 @@ public class PlayerStateMachine : SystemBase
         _fsm.AddTransition<IdleState, MoveState>(() => _input.Movement.magnitude > 0);
         _fsm.AddTransition<MoveState, IdleState>(() => _input.Movement.magnitude == 0);
         _fsm.AddAnyTransition<JumpState>(() => _input.JumpPressed && IsGrounded());
+
+        // Without this, _fsm.Update returns at once: no state has been entered.
+        _fsm.Start<IdleState>();
     }
+
+    private bool IsGrounded() => true;
 
     protected override void OnUpdate(float deltaTime)
     {
@@ -526,6 +563,7 @@ public override void OnUpdate(float dt)
 ### StateMachine<TState>
 
 ```csharp
+// where TState : class, IState
 StateMachine()
 
 TState CurrentState { get; }
@@ -547,6 +585,8 @@ void Stop();
 ### StateMachine<TState, TContext>
 
 ```csharp
+// where TState : class, IState<TContext>
+// AddState hands each state the context through IState<TContext>.SetContext.
 StateMachine(TContext context)
 
 TState CurrentState { get; }
@@ -557,8 +597,8 @@ bool IsRunning { get; }
 event Action<TState, TState> OnStateChanged;
 
 void AddState<T>(T state) where T : TState;
-void AddTransition<TFrom, TTo>(Func<bool> condition);
-void AddAnyTransition<TTo>(Func<bool> condition);
+void AddTransition<TFrom, TTo>(Func<bool> condition) where TFrom : TState where TTo : TState;
+void AddAnyTransition<TTo>(Func<bool> condition) where TTo : TState;
 
 void Start<T>() where T : TState;
 void Update(float deltaTime);

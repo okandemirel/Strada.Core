@@ -1,10 +1,10 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.DI;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
 using Strada.Core.Sync;
+using Strada.Core.Tests.Tests.Runtime.Performance;
 using UnityEngine;
 
 namespace Strada.Core.Tests.Benchmarks
@@ -67,18 +67,33 @@ namespace Strada.Core.Tests.Benchmarks
                 pool.Spawn(entities[i]);
             }
 
-            // Benchmark despawn by entity
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < viewCount; i++)
+            // Benchmark despawn by entity. Each sample starts from the state the base measured
+            // in: a new pool with every view spawned and the warm-up above done (reset, untimed),
+            // so every sample pays the free stack's growth, as the single measured pass did.
+            var r = Bench.Measure($"ViewPoolBenchmarks.ViewPool_Despawn_ByEntity_Scaling({viewCount})", () =>
             {
-                pool.Despawn(entities[i]);
-            }
-            sw.Stop();
+                for (int i = 0; i < viewCount; i++)
+                {
+                    pool.Despawn(entities[i]);
+                }
+            }, reset: () =>
+            {
+                pool.Dispose();
+                pool = new ViewPool<TestEntityView>(
+                    _prefab, _container, _entityManager, _registry,
+                    initialSize: 0, maxSize: viewCount + 100);
+                for (int i = 0; i < viewCount; i++) pool.Spawn(entities[i]);
+                for (int i = 0; i < Math.Min(10, viewCount); i++)
+                {
+                    pool.Despawn(entities[i]);
+                    pool.Spawn(entities[i]);
+                }
+            });
 
-            double avgMicroseconds = sw.Elapsed.TotalMilliseconds * 1000 / viewCount;
+            double avgMicroseconds = r.MedianNs / 1000 / viewCount;
 
             UnityEngine.Debug.Log($"[ViewPool] Despawn by Entity ({viewCount} views):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgMicroseconds:F2}us per despawn");
 
             pool.Dispose();
@@ -99,28 +114,43 @@ namespace Strada.Core.Tests.Benchmarks
                 views[i] = go.AddComponent<TestEntityView>();
             }
 
-            // Benchmark register
-            var swRegister = Stopwatch.StartNew();
-            for (int i = 0; i < viewCount; i++)
+            // Each leg starts from the state the base measured it in (reset, untimed): register
+            // into a new, empty registry, so every sample pays its dictionaries' growth;
+            // unregister from a new registry holding every view.
+            void FreshRegistry()
             {
-                _registry.Register(views[i], entities[i]);
+                _registry.Dispose();
+                _registry = new ViewRegistry(_entityManager, _container);
             }
-            swRegister.Stop();
+
+            // Benchmark register
+            var register = Bench.Measure("ViewPoolBenchmarks.ViewRegistry_Register_Unregister_Scaling/Register", () =>
+            {
+                for (int i = 0; i < viewCount; i++)
+                {
+                    _registry.Register(views[i], entities[i]);
+                }
+            }, reset: FreshRegistry);
 
             // Benchmark unregister
-            var swUnregister = Stopwatch.StartNew();
-            for (int i = 0; i < viewCount; i++)
+            var unregister = Bench.Measure("ViewPoolBenchmarks.ViewRegistry_Register_Unregister_Scaling/Unregister", () =>
             {
-                _registry.Unregister(views[i]);
-            }
-            swUnregister.Stop();
+                for (int i = 0; i < viewCount; i++)
+                {
+                    _registry.Unregister(views[i]);
+                }
+            }, reset: () =>
+            {
+                FreshRegistry();
+                for (int i = 0; i < viewCount; i++) _registry.Register(views[i], entities[i]);
+            });
 
-            double avgRegisterUs = swRegister.Elapsed.TotalMilliseconds * 1000 / viewCount;
-            double avgUnregisterUs = swUnregister.Elapsed.TotalMilliseconds * 1000 / viewCount;
+            double avgRegisterUs = register.MedianNs / 1000 / viewCount;
+            double avgUnregisterUs = unregister.MedianNs / 1000 / viewCount;
 
             UnityEngine.Debug.Log($"[ViewRegistry] Scaling ({viewCount} views):");
-            UnityEngine.Debug.Log($"  Register - Total: {swRegister.ElapsedMilliseconds}ms, Avg: {avgRegisterUs:F2}us");
-            UnityEngine.Debug.Log($"  Unregister - Total: {swUnregister.ElapsedMilliseconds}ms, Avg: {avgUnregisterUs:F2}us");
+            UnityEngine.Debug.Log($"  Register - Total: {register.MedianMs:F3}ms, Avg: {avgRegisterUs:F2}us");
+            UnityEngine.Debug.Log($"  Unregister - Total: {unregister.MedianMs:F3}ms, Avg: {avgUnregisterUs:F2}us");
 
             // Cleanup
             foreach (var view in views)

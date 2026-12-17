@@ -1,10 +1,12 @@
 using System;
 using NUnit.Framework;
 using Strada.Core.DI;
-using Unity.PerformanceTesting;
+using Strada.Core.Tests.Tests.Runtime.Performance;
 
 namespace Strada.Core.Tests.Benchmarks
 {
+    // The [Performance] attribute carried this category before the move to Bench.Measure; CI excludes it from the functional run.
+    [Category("Performance")]
     public class ContainerBenchmarks
     {
         private Container _container;
@@ -24,32 +26,26 @@ namespace Strada.Core.Tests.Benchmarks
             _container?.Dispose();
         }
 
-        [Test, Performance]
+        [Test]
         public void Resolve_Transient_Benchmark()
         {
-            Measure.Method(() =>
+            Bench.Measure("ContainerBenchmarks.Resolve_Transient_Benchmark", () =>
             {
-                _container.Resolve<TestService>();
-            })
-            .WarmupCount(10)
-            .MeasurementCount(100)
-            .IterationsPerMeasurement(1000)
-            .Run();
+                for (int i = 0; i < 1000; i++)
+                    _container.Resolve<TestService>();
+            }, warmup: 10, samples: 100);
         }
 
-        [Test, Performance]
+        [Test]
         public void Resolve_Singleton_Benchmark()
         {
             _container.Resolve<SingletonService>();
 
-            Measure.Method(() =>
+            Bench.Measure("ContainerBenchmarks.Resolve_Singleton_Benchmark", () =>
             {
-                _container.Resolve<SingletonService>();
-            })
-            .WarmupCount(10)
-            .MeasurementCount(100)
-            .IterationsPerMeasurement(1000)
-            .Run();
+                for (int i = 0; i < 1000; i++)
+                    _container.Resolve<SingletonService>();
+            }, warmup: 10, samples: 100);
         }
 
         private class TestService { }

@@ -13,6 +13,23 @@ namespace Strada.Core.Sync
     /// </summary>
     internal interface IReactiveOperator : IDisposable
     {
+        /// <summary>
+        /// Called by a downstream operator that owned this one and is going away. The operator
+        /// disposes itself only when nothing subscribes to it any more: an intermediate shared
+        /// by two branches (<c>shared = src.Select(f); left = shared.Where(p); right =
+        /// shared.Select(g)</c>) used to be disposed by the first branch to go, which silently
+        /// froze the other (RT-05). Once released, the LAST remaining subscription to go
+        /// completes the disposal — a deferred release used to be forgotten, leaving the
+        /// intermediate subscribed to its root forever. An operator the caller built with
+        /// <c>new</c> (not <c>OwnedByChain</c>) ignores the call: it is the caller's to dispose.
+        /// </summary>
+        void ReleaseDownstream();
+
+        /// <summary>
+        /// A holder such as a <see cref="BindingScope"/> takes this operator over: it is no
+        /// longer owned by the chain, so a downstream consumer that goes away leaves it alone.
+        /// </summary>
+        void TakeOwnership();
     }
 
     public static class ReactiveExtensions
@@ -22,7 +39,9 @@ namespace Strada.Core.Sync
             this IReadOnlyReactiveProperty<TSource> source,
             Func<TSource, TResult> selector)
         {
-            return new MappedProperty<TSource, TResult>(source, selector, ownsSource: true);
+            var op = new MappedProperty<TSource, TResult>(source, selector, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -30,7 +49,9 @@ namespace Strada.Core.Sync
             this IReadOnlyReactiveProperty<T> source,
             Func<T, bool> predicate)
         {
-            return new FilteredProperty<T>(source, predicate, ownsSource: true);
+            var op = new FilteredProperty<T>(source, predicate, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -39,7 +60,9 @@ namespace Strada.Core.Sync
             IReadOnlyReactiveProperty<T2> source2,
             Func<T1, T2, TResult> combiner)
         {
-            return new CombinedProperty<T1, T2, TResult>(source1, source2, combiner, ownsSources: true);
+            var op = new CombinedProperty<T1, T2, TResult>(source1, source2, combiner, ownsSources: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -49,7 +72,9 @@ namespace Strada.Core.Sync
             IReadOnlyReactiveProperty<T3> source3,
             Func<T1, T2, T3, TResult> combiner)
         {
-            return new CombinedProperty<T1, T2, T3, TResult>(source1, source2, source3, combiner, ownsSources: true);
+            var op = new CombinedProperty<T1, T2, T3, TResult>(source1, source2, source3, combiner, ownsSources: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -57,14 +82,18 @@ namespace Strada.Core.Sync
             this IReadOnlyReactiveProperty<T> source,
             float intervalSeconds)
         {
-            return new ThrottledProperty<T>(source, intervalSeconds, ownsSource: true);
+            var op = new ThrottledProperty<T>(source, intervalSeconds, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static DistinctProperty<T> DistinctUntilChanged<T>(
             this IReadOnlyReactiveProperty<T> source)
         {
-            return new DistinctProperty<T>(source, ownsSource: true);
+            var op = new DistinctProperty<T>(source, ownsSource: true);
+            op.OwnedByChain = true;
+            return op;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -84,16 +113,28 @@ namespace Strada.Core.Sync
             return new ConvertedBinding<TSource, TTarget>(source, target, converter);
         }
 
+        // A binding's setup writes the target again while target subscribers keep changing the
+        // source; a pair that never settles (one flips a bool on every write) used to spin
+        // forever. Past this many writes the binding gives up, releases what it subscribed and
+        // throws.
+        internal const int MaxSetupPasses = 8;
+
+        internal static void ThrowSetupDidNotSettle(Type binding) =>
+            throw new InvalidOperationException(
+                $"{binding.Name}: the target's subscribers kept changing the source during setup; " +
+                $"the values did not settle after {MaxSetupPasses} writes.");
+
         /// <summary>
-        /// Disposes <paramref name="source"/> only if it is an operator this API created. A
-        /// source the caller owns — a plain ReactiveProperty, or an operator the caller built
-        /// with <c>new</c> — is left alone.
+        /// Lets go of <paramref name="source"/> if it is an operator this API created: the
+        /// source disposes itself once no subscriber remains. A source the caller owns — a
+        /// plain ReactiveProperty, or an operator the caller built with <c>new</c>, which is
+        /// never marked <c>OwnedByChain</c> — is left alone.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static void DisposeIfOperator(object source)
+        internal static void ReleaseIfOperator(object source)
         {
             if (source is IReactiveOperator op)
-                op.Dispose();
+                op.ReleaseDownstream();
         }
     }
 
@@ -141,8 +182,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                if (--_subscribers <= 0 && _released) Dispose();
+            });
         }
 
         /// <inheritdoc />
@@ -152,13 +197,29 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
+
+        void IReactiveOperator.TakeOwnership() => OwnedByChain = false;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (!OwnedByChain) return;
+            _released = true;
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<TResult>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -206,8 +267,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                if (--_subscribers <= 0 && _released) Dispose();
+            });
         }
 
         /// <inheritdoc />
@@ -217,13 +282,29 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
+
+        void IReactiveOperator.TakeOwnership() => OwnedByChain = false;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (!OwnedByChain) return;
+            _released = true;
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<T>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -280,8 +361,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                if (--_subscribers <= 0 && _released) Dispose();
+            });
         }
 
         /// <inheritdoc />
@@ -289,6 +374,22 @@ namespace Strada.Core.Sync
         {
             if (onChanged == null) throw new ArgumentNullException(nameof(onChanged));
             return Subscribe(_ => onChanged());
+        }
+
+        private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
+
+        void IReactiveOperator.TakeOwnership() => OwnedByChain = false;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (!OwnedByChain) return;
+            _released = true;
+            if (_subscribers <= 0) Dispose();
         }
 
         public void Dispose()
@@ -300,8 +401,8 @@ namespace Strada.Core.Sync
             _handlers = Array.Empty<Action<TResult>>();
             if (_ownsSources)
             {
-                ReactiveExtensions.DisposeIfOperator(_source1);
-                ReactiveExtensions.DisposeIfOperator(_source2);
+                ReactiveExtensions.ReleaseIfOperator(_source1);
+                ReactiveExtensions.ReleaseIfOperator(_source2);
             }
         }
     }
@@ -365,8 +466,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                if (--_subscribers <= 0 && _released) Dispose();
+            });
         }
 
         /// <inheritdoc />
@@ -374,6 +479,22 @@ namespace Strada.Core.Sync
         {
             if (onChanged == null) throw new ArgumentNullException(nameof(onChanged));
             return Subscribe(_ => onChanged());
+        }
+
+        private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
+
+        void IReactiveOperator.TakeOwnership() => OwnedByChain = false;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (!OwnedByChain) return;
+            _released = true;
+            if (_subscribers <= 0) Dispose();
         }
 
         public void Dispose()
@@ -386,9 +507,9 @@ namespace Strada.Core.Sync
             _handlers = Array.Empty<Action<TResult>>();
             if (_ownsSources)
             {
-                ReactiveExtensions.DisposeIfOperator(_source1);
-                ReactiveExtensions.DisposeIfOperator(_source2);
-                ReactiveExtensions.DisposeIfOperator(_source3);
+                ReactiveExtensions.ReleaseIfOperator(_source1);
+                ReactiveExtensions.ReleaseIfOperator(_source2);
+                ReactiveExtensions.ReleaseIfOperator(_source3);
             }
         }
     }
@@ -475,8 +596,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                if (--_subscribers <= 0 && _released) Dispose();
+            });
         }
 
         /// <inheritdoc />
@@ -486,6 +611,22 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
+
+        void IReactiveOperator.TakeOwnership() => OwnedByChain = false;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (!OwnedByChain) return;
+            _released = true;
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
@@ -493,7 +634,7 @@ namespace Strada.Core.Sync
             Strada.Core.Core.PlayerLoop.UnregisterUpdate(_drain);
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<T>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -536,8 +677,12 @@ namespace Strada.Core.Sync
         {
             if (handler == null) throw new ArgumentNullException(nameof(handler));
             _handlers = ReactiveHandlers.Append(_handlers, handler);
-            return new Strada.Core.SubscriptionToken(
-                () => _handlers = ReactiveHandlers.Remove(_handlers, handler));
+            _subscribers++;
+            return new Strada.Core.SubscriptionToken(() =>
+            {
+                _handlers = ReactiveHandlers.Remove(_handlers, handler);
+                if (--_subscribers <= 0 && _released) Dispose();
+            });
         }
 
         /// <inheritdoc />
@@ -547,13 +692,29 @@ namespace Strada.Core.Sync
             return Subscribe(_ => onChanged());
         }
 
+        private int _subscribers;
+        private bool _released;
+        // Set by the extension methods that build a chain. A caller who wrote `new` owns the
+        // operator and is the only one who may dispose it; a downstream release must not.
+        internal bool OwnedByChain;
+
+        void IReactiveOperator.TakeOwnership() => OwnedByChain = false;
+
+        /// <summary>One downstream consumer let go of this operator; it goes away with the last one.</summary>
+        void IReactiveOperator.ReleaseDownstream()
+        {
+            if (!OwnedByChain) return;
+            _released = true;
+            if (_subscribers <= 0) Dispose();
+        }
+
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
             _handlers = Array.Empty<Action<T>>();
-            if (_ownsSource) ReactiveExtensions.DisposeIfOperator(_source);
+            if (_ownsSource) ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -562,24 +723,60 @@ namespace Strada.Core.Sync
         private readonly IReadOnlyReactiveProperty<T> _source;
         private readonly ReactiveProperty<T> _target;
         private Strada.Core.SubscriptionToken _sourceToken;
+        private bool _settingUp;
+        private bool _sourceChangedDuringSetup;
         private bool _disposed;
 
         public PropertyBinding(IReadOnlyReactiveProperty<T> source, ReactiveProperty<T> target)
         {
             _source = source;
             _target = target;
-            _target.SetWithoutNotify(_source.Value);
+            // The target is set through its setter: SetWithoutNotify left the target's
+            // subscribers and anything derived from it stale until the source changed again
+            // (M03-07). The source is observed first, guarded: a target subscriber that
+            // normalizes the source (clamps 101 to 100) during that write is only recorded, and
+            // the target is written again once the first write has finished notifying, so every
+            // target subscriber ends on the converged value. If a subscriber throws, the binding
+            // releases what it subscribed (and a chain operator under it) and rethrows.
+            _settingUp = true;
             _sourceToken = _source.Subscribe(OnSourceChanged);
+            try
+            {
+                int passes = 0;
+                do
+                {
+                    if (++passes > ReactiveExtensions.MaxSetupPasses) ReactiveExtensions.ThrowSetupDidNotSettle(GetType());
+                    _sourceChangedDuringSetup = false;
+                    _target.Value = _source.Value;
+                } while (_sourceChangedDuringSetup);
+            }
+            catch { ReleaseAfterFailedSetup(); throw; }
+            finally { _settingUp = false; }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void OnSourceChanged(T value) => _target.Value = value;
+        private void OnSourceChanged(T value)
+        {
+            if (_settingUp) { _sourceChangedDuringSetup = true; return; }
+            _target.Value = value;
+        }
+
+        private void ReleaseAfterFailedSetup()
+        {
+            _disposed = true;
+            _sourceToken.Dispose();
+            ReactiveExtensions.ReleaseIfOperator(_source);
+        }
 
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
+            // The binding is the terminal consumer of a chain such as hp.Select(f).BindTo(t):
+            // nobody else can reach that Select, which stayed subscribed to hp for good, and a
+            // Throttle kept its PlayerLoop callback (M03-06). A source the caller owns is left alone.
+            ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 
@@ -589,6 +786,8 @@ namespace Strada.Core.Sync
         private readonly ReactiveProperty<TTarget> _target;
         private readonly Func<TSource, TTarget> _converter;
         private Strada.Core.SubscriptionToken _sourceToken;
+        private bool _settingUp;
+        private bool _sourceChangedDuringSetup;
         private bool _disposed;
 
         public ConvertedBinding(
@@ -599,18 +798,44 @@ namespace Strada.Core.Sync
             _source = source;
             _target = target;
             _converter = converter;
-            _target.SetWithoutNotify(_converter(_source.Value));
+            // Guarded source first, then the setter, as in PropertyBinding (M03-07).
+            _settingUp = true;
             _sourceToken = _source.Subscribe(OnSourceChanged);
+            try
+            {
+                int passes = 0;
+                do
+                {
+                    if (++passes > ReactiveExtensions.MaxSetupPasses) ReactiveExtensions.ThrowSetupDidNotSettle(GetType());
+                    _sourceChangedDuringSetup = false;
+                    _target.Value = _converter(_source.Value);
+                } while (_sourceChangedDuringSetup);
+            }
+            catch { ReleaseAfterFailedSetup(); throw; }
+            finally { _settingUp = false; }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void OnSourceChanged(TSource value) => _target.Value = _converter(value);
+        private void OnSourceChanged(TSource value)
+        {
+            if (_settingUp) { _sourceChangedDuringSetup = true; return; }
+            _target.Value = _converter(value);
+        }
+
+        private void ReleaseAfterFailedSetup()
+        {
+            _disposed = true;
+            _sourceToken.Dispose();
+            ReactiveExtensions.ReleaseIfOperator(_source);
+        }
 
         public void Dispose()
         {
             if (_disposed) return;
             _disposed = true;
             _sourceToken?.Dispose();
+            // As in PropertyBinding (M03-06).
+            ReactiveExtensions.ReleaseIfOperator(_source);
         }
     }
 }

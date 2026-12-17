@@ -1,7 +1,7 @@
 using System;
-using System.Diagnostics;
 using NUnit.Framework;
 using Strada.Core.Communication;
+using Strada.Core.Tests.Tests.Runtime.Performance;
 
 namespace Strada.Core.Tests.Benchmarks
 {
@@ -45,28 +45,45 @@ namespace Strada.Core.Tests.Benchmarks
                 tokens[i].Dispose();
             }
 
-            // Benchmark subscribe
-            var swSubscribe = Stopwatch.StartNew();
-            for (int i = 0; i < iterations; i++)
+            // Each sample starts from the state the base measured it in (reset, untimed):
+            // subscribe on a new bus that saw only the 100-handler warm-up above, so every sample
+            // pays the handler list's growth past 100; unsubscribe on such a bus holding all.
+            void FreshBus()
             {
-                tokens[i] = _bus.Subscribe(handlers[i]);
+                _bus.Dispose();
+                _bus = new EventBus();
+                for (int i = 0; i < 100; i++) tokens[i] = _bus.Subscribe(handlers[i]);
+                for (int i = 0; i < 100; i++) tokens[i].Dispose();
             }
-            swSubscribe.Stop();
+
+            // Benchmark subscribe
+            var subscribe = Bench.Measure("EventBusSubscribeBenchmarks.EventBus_Subscribe_Unsubscribe_Stress/Subscribe", () =>
+            {
+                for (int i = 0; i < iterations; i++)
+                {
+                    tokens[i] = _bus.Subscribe(handlers[i]);
+                }
+            }, reset: FreshBus);
 
             // Benchmark unsubscribe
-            var swUnsubscribe = Stopwatch.StartNew();
-            for (int i = iterations - 1; i >= 0; i--)
+            var unsubscribe = Bench.Measure("EventBusSubscribeBenchmarks.EventBus_Subscribe_Unsubscribe_Stress/Unsubscribe", () =>
             {
-                tokens[i].Dispose();
-            }
-            swUnsubscribe.Stop();
+                for (int i = iterations - 1; i >= 0; i--)
+                {
+                    tokens[i].Dispose();
+                }
+            }, reset: () =>
+            {
+                FreshBus();
+                for (int i = 0; i < iterations; i++) tokens[i] = _bus.Subscribe(handlers[i]);
+            });
 
-            double avgSubscribeNs = swSubscribe.Elapsed.TotalMilliseconds * 1000000 / iterations;
-            double avgUnsubscribeNs = swUnsubscribe.Elapsed.TotalMilliseconds * 1000000 / iterations;
+            double avgSubscribeNs = subscribe.PerOpNs(iterations);
+            double avgUnsubscribeNs = unsubscribe.PerOpNs(iterations);
 
             UnityEngine.Debug.Log($"[EventBus] Subscribe/Unsubscribe Stress ({iterations} handlers):");
-            UnityEngine.Debug.Log($"  Subscribe - Total: {swSubscribe.ElapsedMilliseconds}ms, Avg: {avgSubscribeNs:F0}ns");
-            UnityEngine.Debug.Log($"  Unsubscribe - Total: {swUnsubscribe.ElapsedMilliseconds}ms, Avg: {avgUnsubscribeNs:F0}ns");
+            UnityEngine.Debug.Log($"  Subscribe - Total: {subscribe.MedianMs:F3}ms, Avg: {avgSubscribeNs:F0}ns");
+            UnityEngine.Debug.Log($"  Unsubscribe - Total: {unsubscribe.MedianMs:F3}ms, Avg: {avgUnsubscribeNs:F0}ns");
 
             Assert.AreEqual(0, _bus.GetSubscriberCount<TestEvent>());
         }
@@ -90,17 +107,18 @@ namespace Strada.Core.Tests.Benchmarks
             }
             callCount = 0;
 
-            var sw = Stopwatch.StartNew();
-            for (int i = 0; i < publishIterations; i++)
+            var r = Bench.Measure("EventBusSubscribeBenchmarks.EventBus_Publish_With_Many_Subscribers", () =>
             {
-                _bus.Publish(new TestEvent { Value = i });
-            }
-            sw.Stop();
+                for (int i = 0; i < publishIterations; i++)
+                {
+                    _bus.Publish(new TestEvent { Value = i });
+                }
+            }, reset: () => callCount = 0);
 
-            double avgNs = sw.Elapsed.TotalMilliseconds * 1000000 / publishIterations;
+            double avgNs = r.PerOpNs(publishIterations);
 
             UnityEngine.Debug.Log($"[EventBus] Publish to {subscriberCount} subscribers ({publishIterations} publishes):");
-            UnityEngine.Debug.Log($"  Total Time: {sw.ElapsedMilliseconds}ms");
+            UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNs:F0}ns per publish");
             UnityEngine.Debug.Log($"  Total handler calls: {callCount}");
 

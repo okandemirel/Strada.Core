@@ -1,474 +1,251 @@
-# Messaging System
+# Messaging
 
-Strada provides zero-allocation messaging through `MessageBus` - the unified messaging system for events, commands, and queries.
+Strada's messaging is one class, `EventBus` (`Strada.Core.Communication`), carrying three
+kinds of struct messages:
+
+| Kind | Handlers | Returns | Method pair |
+|------|----------|---------|-------------|
+| **Event** | any number of subscribers | nothing | `Subscribe` / `Publish` |
+| **Signal** | exactly one handler | nothing | `RegisterSignalHandler` / `Send` |
+| **Query** | exactly one handler | a value | `RegisterQueryHandler` / `Query` |
+
+Signals and queries have asynchronous variants (`SendAsync`, `QueryAsync`). Every
+registration returns a `Strada.Core.SubscriptionToken`; disposing it removes that handler.
+
+> Earlier versions of this document described a `MessageBus` with `RegisterCommandHandler`,
+> pooled `ICommand` objects and `Execute`/`ExecuteAsync`. None of that exists in the
+> package: the bus is `EventBus`, "commands" are signals, and `Strada.Core.Commands` holds
+> only the `ISignalHandler<T>` / `IAsyncSignalHandler<T>` contracts. The samples below are
+> compiled against the shipped assembly by `Tools/dotnet-tests~` (DocumentationSnippetTests).
 
 ## Table of Contents
 
 - [Quick Start](#quick-start)
-- [MessageBus](#stradabus)
-  - [Events (Pub/Sub)](#events-pubsub)
-  - [Struct Commands](#struct-commands)
-  - [Object Commands](#object-commands)
-  - [Queries](#queries)
-- [Pooled Commands](#pooled-commands)
+- [Events](#events)
+- [Signals](#signals)
+- [Queries](#queries)
+- [Async](#async)
+- [Ref Parameters](#ref-parameters)
+- [Handler Exceptions](#handler-exceptions)
 - [Performance](#performance)
+- [Editor Tooling](#editor-tooling)
 - [Best Practices](#best-practices)
+- [API Reference](#api-reference)
+- [Migration: legacy Unsubscribe → SubscriptionToken](#migration-legacy-unsubscribe--subscriptiontoken)
 
 ---
 
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Communication;
 
-// Create bus
-var bus = new MessageBus();
-
-// Define messages as structs (zero allocation)
+// Messages are structs: no allocation on publish
 public struct PlayerDamaged { public int EntityId; public int Damage; }
 public struct SpawnEnemy { public float X, Y; }
+public struct EnemyCount : IQuery<int> { }
 
-// Subscribe to events
-bus.Subscribe<PlayerDamaged>(e => HandleDamage(e));
+var bus = new EventBus();
 
-// Publish events
+// Event: publish to every subscriber
+var token = bus.Subscribe<PlayerDamaged>(e => HandleDamage(e));
 bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });
+token.Dispose();                       // this subscription only
 
-// Register command handlers
-bus.RegisterCommandHandler<SpawnEnemy>(cmd => SpawnAt(cmd.X, cmd.Y));
-
-// Send commands
+// Signal: one handler, fire-and-forget
+bus.RegisterSignalHandler<SpawnEnemy>(s => SpawnAt(s.X, s.Y));
 bus.Send(new SpawnEnemy { X = 100, Y = 50 });
+
+// Query: one handler, returns a value
+bus.RegisterQueryHandler<EnemyCount, int>(q => 3);
+int enemies = bus.Query<EnemyCount, int>(new EnemyCount());
 ```
+
+Inside a module, the bus comes from the container: `GameBootstrapper` registers one
+`EventBus` as `IEventBus`, and the pattern base classes (`Controller`, `Service`) receive it
+through injection.
 
 ---
 
-## MessageBus
+## Events
 
-The unified messaging bus supporting events, commands, and queries.
-
-### Events (Pub/Sub)
-
-Events are fire-and-forget messages with multiple subscribers.
+`Subscribe<TEvent>` adds a handler; `Publish<TEvent>` calls every handler registered at the
+moment of the publish, in registration order.
 
 ```csharp
-// Define event
-public struct EnemyKilled
-{
-    public int EntityId;
-    public int ScoreValue;
-    public float X, Y;
-}
-
-// Subscribe
-bus.Subscribe<EnemyKilled>(OnEnemyKilled);
-
-void OnEnemyKilled(EnemyKilled e)
-{
-    score += e.ScoreValue;
-    SpawnParticles(e.X, e.Y);
-}
-
-// Multiple subscribers allowed
-bus.Subscribe<EnemyKilled>(e => PlaySound("kill"));
-bus.Subscribe<EnemyKilled>(e => UpdateKillCount());
-
-// Publish to all subscribers
-bus.Publish(new EnemyKilled
-{
-    EntityId = 42,
-    ScoreValue = 100,
-    X = 15.5f,
-    Y = 20.0f
-});
-
-// Unsubscribe when done
-bus.Unsubscribe<EnemyKilled>(OnEnemyKilled);
+var token = bus.Subscribe<HealthChanged>(e => UpdateBar(e.Value));
+bus.Publish(new HealthChanged { Value = 90 });
+bus.GetSubscriberCount<HealthChanged>();   // 1
+token.Dispose();
 ```
 
-### Struct Commands
+A publish walks a snapshot of the handlers that were subscribed when it began. A handler may
+dispose its own token, dispose another handler's token, or subscribe a new handler while the
+publish is running: none of that changes what this publish delivers, and all of it is in
+effect for the next one.
 
-Struct commands are zero-allocation single-handler messages for direct actions.
+## Signals
+
+A signal has exactly one handler. Registering a second replaces the first (the earlier
+token becomes inert). `Send` throws `InvalidOperationException` when no handler is
+registered — a signal nobody handles is a wiring error, not a no-op.
 
 ```csharp
-// Define command as struct
-public struct DealDamage
-{
-    public int TargetId;
-    public int Amount;
-    public bool IsCritical;
-}
-
-// Register single handler
-bus.RegisterCommandHandler<DealDamage>(HandleDamage);
-
-void HandleDamage(DealDamage cmd)
-{
-    var health = GetHealth(cmd.TargetId);
-    health.Current -= cmd.IsCritical ? cmd.Amount * 2 : cmd.Amount;
-}
-
-// Send command
-bus.Send(new DealDamage
-{
-    TargetId = 1,
-    Amount = 25,
-    IsCritical = true
-});
+bus.RegisterSignalHandler<Jump>(s => player.Jump(s.Force));
+bus.HasSignalHandler<Jump>();              // true
+bus.Send(new Jump { Force = 5f });
 ```
 
-### Object Commands
+A class can be the handler by implementing `ISignalHandler<TSignal>` (in
+`Strada.Core.Commands`) and passing itself to `RegisterSignalHandler`.
 
-For complex commands with async support or pooling, use ICommand/IAsyncCommand:
+## Queries
+
+A query is a struct implementing `IQuery<TResult>`; one handler answers it. `Query` throws
+when no handler is registered.
 
 ```csharp
-using Strada.Core.Commands;
+public struct PathLength : IQuery<float> { public Vector3 From, To; }
 
-// Synchronous command
-public class LoadLevelCommand : ICommand
-{
-    public string LevelName { get; set; }
-
-    public void Execute()
-    {
-        SceneManager.LoadScene(LevelName);
-    }
-}
-
-// Execute via MessageBus
-bus.Execute(new LoadLevelCommand { LevelName = "Level1" });
-
-// Async command
-public class LoadAssetsCommand : IAsyncCommand
-{
-    public string[] AssetPaths { get; set; }
-
-    public void Execute(Action onComplete)
-    {
-        LoadAssetsAsync(AssetPaths, onComplete);
-    }
-}
-
-bus.ExecuteAsync(new LoadAssetsCommand { AssetPaths = paths }, () =>
-{
-    Debug.Log("Assets loaded!");
-});
+bus.RegisterQueryHandler<PathLength, float>(q => Vector3.Distance(q.From, q.To));
+float length = bus.Query<PathLength, float>(new PathLength { From = a, To = b });
 ```
 
-### Queries
+## Async
 
-Queries return values from handlers.
+Async signals and queries use separate handler slots: an async handler does not answer a
+synchronous `Send`, and vice versa.
 
 ```csharp
-// Define query with result type
-public struct GetPlayerHealth : IQuery<int>
-{
-    public int PlayerId;
-}
+public struct LoadLevel { public string Name; }
+public struct SaveExists : IAsyncQuery<bool> { public string Slot; }
 
-// Register query handler (interface style)
-public class HealthQueryHandler : IQueryHandler<GetPlayerHealth, int>
-{
-    public int Handle(ref GetPlayerHealth query)
-    {
-        return _healthSystem.GetHealth(query.PlayerId);
-    }
-}
+bus.RegisterAsyncSignalHandler<LoadLevel>(async (s, ct) => await LoadAsync(s.Name, ct));
+await bus.SendAsync(new LoadLevel { Name = "Level1" });
 
-bus.RegisterQueryHandler<GetPlayerHealth, int>(new HealthQueryHandler());
-
-// Or use delegate style
-bus.RegisterQueryHandler<GetPlayerHealth, int>(q => _health[q.PlayerId]);
-
-// Execute query
-int health = bus.Query<GetPlayerHealth, int>(new GetPlayerHealth { PlayerId = 1 });
+bus.RegisterAsyncQueryHandler<SaveExists, bool>(async (q, ct) => await storage.ExistsAsync(q.Slot, ct));
+bool exists = await bus.QueryAsync<SaveExists, bool>(new SaveExists { Slot = "A" });
 ```
 
-### Ref Parameters
+## Ref Parameters
 
-For maximum performance, use ref parameters to avoid struct copies:
+`Publish`, `Send` and `Query` have `ref` overloads for large structs, so the message is not
+copied on the way in:
 
 ```csharp
-// Publish by ref (zero copy)
-var evt = new LargeEvent { /* lots of data */ };
-bus.Publish(ref evt);
-
-// Send by ref
-var cmd = new LargeCommand { /* lots of data */ };
-bus.Send(ref cmd);
-
-// Query by ref
-var query = new ComplexQuery { /* parameters */ };
-var result = bus.Query<ComplexQuery, Result>(ref query);
+var big = new WorldSnapshot { /* ... */ };
+bus.Publish(ref big);
 ```
 
----
+## Handler Exceptions
 
-## Pooled Commands
-
-Reuse command objects to avoid allocation. MessageBus automatically returns pooled commands after execution.
-
-### Using PooledCommandBase
-
-```csharp
-using Strada.Core.Commands;
-
-// Inherit from PooledCommandBase for automatic pooling
-public class SpawnEnemyCommand : PooledCommandBase<SpawnEnemyCommand>
-{
-    public float X, Y;
-    public int EnemyType;
-
-    protected override void OnExecute()
-    {
-        EnemySpawner.SpawnAt(X, Y, EnemyType);
-    }
-
-    public override void Reset()
-    {
-        X = 0;
-        Y = 0;
-        EnemyType = 0;
-    }
-}
-
-// Rent from pool
-var cmd = SpawnEnemyCommand.Rent();
-cmd.X = 10;
-cmd.Y = 20;
-cmd.EnemyType = 1;
-
-// Execute - automatically returns to pool when done
-bus.Execute(cmd);
-```
-
-### CommandPool
-
-Pre-warm pools for better performance:
-
-```csharp
-// Access the pool
-CommandPool<SpawnEnemyCommand>.Instance.Prewarm(50);
-
-// Manual rent/return (if not using MessageBus.Execute)
-var cmd = CommandPool<SpawnEnemyCommand>.Instance.Rent();
-// ... use command ...
-CommandPool<SpawnEnemyCommand>.Instance.Return(cmd);
-```
-
-### Custom Pooled Commands
-
-Implement IPooledCommand for custom pooling:
-
-```csharp
-public class CustomCommand : ICommand, IPooledCommand
-{
-    public int Value;
-
-    public void Execute()
-    {
-        DoSomething(Value);
-    }
-
-    public void ReturnToPool()
-    {
-        Value = 0;
-        MyCustomPool.Return(this);
-    }
-}
-
-// MessageBus calls ReturnToPool() automatically after Execute()
-bus.Execute(myCommand);
-```
+An event handler that throws does not stop the publish: the exception is logged and the
+remaining subscribers still run. After three consecutive failing publishes of the same
+event type further exceptions are summarised until a publish succeeds. Signal and query
+handlers propagate their exceptions to the caller, since there is exactly one of them and
+the caller is waiting.
 
 ---
 
 ## Performance
 
-### Benchmarks
+Dispatch is array-indexed: each message type gets a small integer id on first use and the
+handler slot is read by index, without a dictionary lookup. `Publish` with no subscribers
+returns after one array read.
 
-MessageBus uses array-indexed dispatch for O(1) message routing:
+The numbers in `Documentation~/Benchmarks.md` are provisional (see the note at its top);
+the suite under `Tests/Runtime/Performance/MessageBusPerformanceTests.cs` and
+`Tests/Benchmarks/EventBusBenchmarks.cs` is what to run for a figure on your machine.
 
-| Operation | Time |
-|-----------|------|
-| Publish (1 subscriber) | ~20ns |
-| Publish (10 subscribers) | ~100ns |
-| Send Command | ~15ns |
-| Query | ~20ns |
-
-### Exception Isolation
-
-EventBus isolates handler exceptions — if one subscriber throws, other subscribers still receive the event. Exceptions are caught and logged without interrupting the publish loop.
-
-### Zero Allocation
-
-All message types must be structs:
+Messages must be structs. A class message would allocate on every publish:
 
 ```csharp
-// GOOD - struct, no allocation
-public struct DamageEvent { public int Amount; }
-
-// BAD - class, allocates
-public class DamageEvent { public int Amount; } // Don't do this
+public struct DamageEvent { public int Amount; }   // no allocation
 ```
 
-### Internal Architecture
+---
 
-```csharp
-// Type ID system for O(1) lookup
-private static class EventTypeId<T>
-{
-    public static readonly int Id = Interlocked.Increment(ref _nextTypeId);
-}
+## Editor Tooling
 
-// Array-indexed dispatch
-public void Publish<T>(ref T evt)
-{
-    var id = EventTypeId<T>.Id;
-    var channel = _eventChannels[id];
-    channel?.Publish(ref evt);
-}
-```
+`EventBus.Observer` (an `IMessageObserver`) sees every publish, send and query — type,
+payload, subscriber count or handled flag, and query timing. The editor's Bus Debugger
+attaches itself while logging and detaches on stop; with no observer attached the hook
+costs one null check per dispatch.
 
 ---
 
 ## Best Practices
 
-### 1. Use Structs for Messages
-
-```csharp
-// Good - struct
-public struct PlayerJumped { public int PlayerId; }
-
-// Avoid - class (allocates)
-public class PlayerJumped { public int PlayerId; }
-```
-
-### 2. Keep Messages Small
-
-```csharp
-// Good - minimal data
-public struct ItemCollected
-{
-    public int ItemId;
-    public int PlayerId;
-}
-
-// Avoid - too much data
-public struct ItemCollected
-{
-    public int ItemId;
-    public int PlayerId;
-    public string ItemName;    // Don't include strings
-    public ItemData FullData;  // Don't include large objects
-}
-```
-
-### 3. Unsubscribe to Prevent Leaks
-
-```csharp
-public class EnemyController : MonoBehaviour
-{
-    private MessageBus _bus;
-    private Action<DamageEvent> _handler;
-
-    void OnEnable()
-    {
-        _handler = OnDamage;
-        _bus.Subscribe(_handler);
-    }
-
-    void OnDisable()
-    {
-        _bus.Unsubscribe(_handler);
-    }
-}
-```
-
-### 4. Use Commands for Side Effects
-
-```csharp
-// Events - notify about something that happened
-bus.Publish(new EnemyDied { EntityId = 42 });
-
-// Commands - request an action
-bus.Send(new SpawnReward { Position = pos });
-```
-
-### 5. Use Queries for Data Retrieval
-
-```csharp
-// Query - get data without side effects
-var health = bus.Query<GetHealth, int>(new GetHealth { EntityId = id });
-
-// Don't use events/commands for getting data
-```
+1. **Structs only.** Every message type is a struct; keep it small and hold ids rather than
+   references to live objects.
+2. **Dispose what you subscribe.** Keep the token and dispose it when the subscriber goes
+   away. `BindingScope` collects tokens and disposes them together; the pattern base classes
+   do this for you.
+3. **Signals for side effects, queries for answers.** A signal tells one owner to do
+   something; a query asks one owner for a value. Neither is broadcast — that is what events
+   are for.
+4. **Do not use `Send` as a fallible call.** A missing handler throws; register the handler
+   before the first send.
 
 ---
 
 ## API Reference
 
-### IMessageBus
-
 ```csharp
+public interface IEventBus : ISignalBus, IQueryBus, IEventPublisher, IDisposable { }
+
 // Events
-void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Unsubscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Publish<TEvent>(TEvent evt) where TEvent : struct;
-void Publish<TEvent>(ref TEvent evt) where TEvent : struct;
+SubscriptionToken Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
+void Publish<TEvent>(TEvent message) where TEvent : struct;
+void Publish<TEvent>(ref TEvent message) where TEvent : struct;
 int GetSubscriberCount<TEvent>() where TEvent : struct;
 
-// Struct Commands
-void RegisterCommandHandler<TCommand>(Action<TCommand> handler) where TCommand : struct;
-void RegisterCommandHandler<TCommand>(ICommandHandler<TCommand> handler) where TCommand : struct;
-void Send<TCommand>(TCommand command) where TCommand : struct;
-void Send<TCommand>(ref TCommand command) where TCommand : struct;
-
-// Object Commands (pooled/async)
-void Execute(ICommand command);                              // Auto-returns pooled
-void ExecuteAsync(IAsyncCommand command, Action onComplete); // Auto-returns pooled
+// Signals
+SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct;
+SubscriptionToken RegisterSignalHandler<TSignal>(ISignalHandler<TSignal> handler) where TSignal : struct;
+bool HasSignalHandler<TSignal>() where TSignal : struct;
+void Send<TSignal>(TSignal signal) where TSignal : struct;
+void Send<TSignal>(ref TSignal signal) where TSignal : struct;
 
 // Queries
-void RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler)
-    where TQuery : struct, IQuery<TResult>;
-void RegisterQueryHandler<TQuery, TResult>(IQueryHandler<TQuery, TResult> handler)
-    where TQuery : struct, IQuery<TResult>;
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(IQueryHandler<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(ref TQuery query) where TQuery : struct, IQuery<TResult>;
 
-// Lifecycle
-void Clear();
+// Async
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(IAsyncSignalHandler<TSignal> handler) where TSignal : struct;
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken cancellationToken = default) where TSignal : struct;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(IAsyncQueryHandler<TQuery, TResult> handler) where TQuery : struct, IAsyncQuery<TResult>;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken cancellationToken = default) where TQuery : struct, IAsyncQuery<TResult>;
+
+// Lifetime and tooling
+void Clear();                       // removes every handler and subscriber
 void Dispose();
+IMessageObserver Observer { get; set; }
 ```
 
 ### Interfaces
 
 ```csharp
 public interface IQuery<TResult> { }
+public interface IAsyncQuery<TResult> { }
+public interface IQueryHandler<TQuery, TResult> where TQuery : struct, IQuery<TResult> { TResult Handle(ref TQuery query); }
+public interface IAsyncQueryHandler<TQuery, TResult> where TQuery : struct, IAsyncQuery<TResult> { ValueTask<TResult> HandleAsync(TQuery query, CancellationToken ct = default); }
 
-public interface IQueryHandler<TQuery, TResult> where TQuery : struct, IQuery<TResult>
-{
-    TResult Handle(ref TQuery query);
-}
+// Strada.Core.Commands
+public interface ISignalHandler<in TSignal> where TSignal : struct { void Handle(TSignal signal); }
+public interface IAsyncSignalHandler<in TSignal> where TSignal : struct { ValueTask HandleAsync(TSignal signal, CancellationToken ct = default); }
 
-public interface ICommand
+// Strada.Core.Communication
+public interface IMessageObserver
 {
-    void Execute();
-}
-
-public interface IAsyncCommand
-{
-    void Execute(Action onComplete);
-}
-
-public interface IPooledCommand
-{
-    void ReturnToPool();
-}
-
-public interface ICommandHandler<TCommand> where TCommand : struct
-{
-    void Handle(TCommand command);
+    void OnEvent(Type eventType, object payload, int subscriberCount);
+    void OnSignal(Type signalType, object payload, bool handled);
+    void OnQuery(Type queryType, object payload, double milliseconds, bool handled);
 }
 ```
 
@@ -484,9 +261,9 @@ idempotent and thread-safe, and the signal/query overloads use
 been replaced.
 
 The legacy `Unsubscribe(handler)` / `UnregisterSignalHandler<T>()` /
-`UnregisterQueryHandler<TQuery,TResult>()` methods are marked
-`[Obsolete]` (warning-only) and remain functional during the deprecation
-period. They are scheduled for removal in the next major release.
+`UnregisterQueryHandler<TQuery,TResult>()` methods are **removed** as of
+2.0.0-alpha.1 (see CHANGELOG, "BREAKING CHANGES — Phase 2B"); code that still
+calls them does not compile. Replace each call with the token pattern below.
 
 | Before (legacy) | After (token) |
 |-----------------|---------------|

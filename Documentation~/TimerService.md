@@ -18,10 +18,12 @@ Strada's TimerService provides managed timers with pooling, pause/resume support
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Bootstrap;
 using Strada.Core.Services;
 
-// Get service from DI container
-var timerService = container.Resolve<TimerService>();
+// The bootstrapper's TimerService (or inject TimerService into a controller or service)
+var timerService = GameBootstrapper.Services.Get<TimerService>();
 
 // One-shot timer (fires once after delay)
 timerService.After(2.0f, () => Debug.Log("2 seconds passed!"));
@@ -29,11 +31,8 @@ timerService.After(2.0f, () => Debug.Log("2 seconds passed!"));
 // Repeating timer (fires every interval)
 timerService.Every(1.0f, () => Debug.Log("Tick!"));
 
-// Update in your game loop
-void Update()
-{
-    timerService.Update(Time.deltaTime);
-}
+// GameBootstrapper ticks the container's TimerService every frame: do not call Update on it.
+// Only a TimerService you create yourself needs Update (see Integration below).
 ```
 
 ---
@@ -45,39 +44,41 @@ void Update()
 Execute callback once after a delay:
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Services;
+
+var timerService = new TimerService();   // in a game: the bootstrapper's instance
+
 // Simple delayed action
-timerService.After(3.0f, () =>
-{
-    SpawnEnemy();
-});
+timerService.After(3.0f, () => Debug.Log("spawn enemy"));
 
 // Store handle for later control
-TimerHandle handle = timerService.After(5.0f, OnTimerComplete);
+TimerHandle handle = timerService.After(5.0f, () => Debug.Log("complete"));
+
+// Infinite repeating (repeatCount = -1, the default)
+timerService.Every(0.5f, () => Debug.Log("score"));
+
+// Limited repeats: fires 5 times, then stops
+timerService.Every(1.0f, () => Debug.Log("wave"), repeatCount: 5);
 ```
 
 ### Repeating Timer (Every)
 
-Execute callback repeatedly at fixed intervals:
-
-```csharp
-// Infinite repeating (repeatCount = -1)
-timerService.Every(0.5f, () =>
-{
-    UpdateScore();
-});
-
-// Limited repeats
-timerService.Every(1.0f, () =>
-{
-    SpawnWave();
-}, repeatCount: 5); // Fires 5 times then stops
-```
+`Every(interval, callback, repeatCount = -1)` fires after `interval`, then every `interval`,
+`repeatCount` times (forever when -1); see the sample above.
 
 ### Custom Schedule
 
 Full control over timing behavior:
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Services;
+
+var timerService = new TimerService();
+Action OnTick = () => Debug.Log("tick");
+Action OnComplete = () => Debug.Log("done");
+
 // Schedule(delay, interval, repeatCount, callback)
 
 // Fire after 2s, then every 0.5s, 10 times total
@@ -110,10 +111,12 @@ bool running = handle.IsActive;
 
 ### Handle as Struct
 
-`TimerHandle` is a lightweight struct (12 bytes) containing:
-- Reference to TimerService
-- Timer ID for validation
-- Index for O(1) lookup
+`TimerHandle` is a small readonly struct holding:
+- a reference to its TimerService
+- the timer's ID, so a handle to a finished timer whose slot was reused stays inert
+- the slot index, for O(1) lookup
+
+A `default(TimerHandle)` is not valid; calling `Cancel`/`Pause`/`Resume` on it does nothing.
 
 ```csharp
 // Safe to store, copy, pass around
@@ -139,28 +142,27 @@ void CancelRespawn()
 Stop a timer before it completes:
 
 ```csharp
-TimerHandle handle = timerService.After(10.0f, OnTimeout);
+// doc-sample: compiles
+using Strada.Core.Services;
 
-// Cancel via handle
-handle.Cancel();
+var timerService = new TimerService();
+TimerHandle handle = timerService.After(10.0f, () => Debug.Log("timeout"));
 
-// Or cancel via service
-timerService.Cancel(handle);
+handle.Cancel();     // the handle forwards to TimerService.Cancel(id, index)
+bool stillActive = handle.IsActive;   // false
+
+TimerHandle ticking = timerService.Every(1.0f, () => Debug.Log("tick"));
+ticking.Pause();     // stops counting down
+ticking.Resume();    // continues from where it paused
+
+timerService.CancelAll();
+timerService.Dispose();
 ```
 
 ### Pause and Resume
 
-Temporarily stop timer progression:
-
-```csharp
-TimerHandle handle = timerService.Every(1.0f, OnTick);
-
-// Pause - timer stops counting down
-handle.Pause();
-
-// Resume - timer continues from where it paused
-handle.Resume();
-```
+`handle.Pause()` stops the timer counting down; `handle.Resume()` continues from where it
+paused (see the sample above).
 
 ### Check Status
 
@@ -188,51 +190,55 @@ timerService.CancelAll();
 
 ## Integration
 
-### Registration with DI
+### Getting the TimerService
+
+`GameBootstrapper` creates one `TimerService`, registers it in the container, ticks it once
+per frame (before the `Update` phase of the systems) and disposes it at shutdown. Resolve it;
+do not register it again. A module that registers `TimerService` is ignored with a warning,
+because the container would otherwise serve an instance nobody ticks.
 
 ```csharp
-// In ModuleConfig
-protected override void Configure(IModuleBuilder builder)
+// doc-sample: compiles
+using Strada.Core.Bootstrap;
+using Strada.Core.DI.Attributes;
+using Strada.Core.Patterns;
+using Strada.Core.Services;
+
+// In a controller or service: constructor or [Inject] injection
+public class WaveController : Controller
 {
-    builder.RegisterService<TimerService>();
+    private TimerService _timers;
+
+    [Inject]
+    public void InjectTimers(TimerService timers) => _timers = timers;
+
+    protected override void OnInitialize() => _timers.Every(30f, SpawnWave);
+
+    private void SpawnWave() { }
 }
+
+// Anywhere else, once the bootstrapper is ready
+var timers = GameBootstrapper.Services.Get<TimerService>();
+timers.After(2f, () => UnityEngine.Debug.Log("two seconds later"));
 ```
 
 ### Updating Timers
 
-TimerService must be updated each frame:
+Do not call `Update` on the framework's `TimerService`: the bootstrapper already ticks it every
+frame, and an `Update` call on it is ignored with a warning (it used to run every timer at double
+speed). A `TimerService` you create yourself, outside the bootstrapper, is yours to tick:
 
 ```csharp
-// Option 1: In MonoBehaviour
-public class GameManager : MonoBehaviour
+// doc-sample: compiles
+using Strada.Core.Services;
+
+public class StandaloneTimers : UnityEngine.MonoBehaviour
 {
-    private TimerService _timerService;
+    private readonly TimerService _timers = new TimerService();
 
-    void Start()
-    {
-        _timerService = GameBootstrapper.Services.Get<TimerService>();
-    }
+    void Update() => _timers.Update(UnityEngine.Time.deltaTime);
 
-    void Update()
-    {
-        _timerService.Update(Time.deltaTime);
-    }
-}
-
-// Option 2: In ECS System
-public class TimerSystem : SystemBase
-{
-    private TimerService _timerService;
-
-    protected override void OnInitialize()
-    {
-        _timerService = GameBootstrapper.Services.Get<TimerService>();
-    }
-
-    protected override void OnUpdate(float deltaTime)
-    {
-        _timerService.Update(deltaTime);
-    }
+    void OnDestroy() => _timers.Dispose();
 }
 ```
 
@@ -276,22 +282,9 @@ void OnDestroy()
 
 ## Performance
 
-### Benchmarks
-
-| Operation | Time |
-|-----------|------|
-| Create Timer | ~50ns |
-| Cancel Timer | ~20ns |
-| Update (per timer) | ~15ns |
-| Pause/Resume | ~10ns |
-
-### Memory
-
-| Metric | Value |
-|--------|-------|
-| TimerHandle size | 12 bytes |
-| TimerEntry size | ~64 bytes |
-| Pool overhead | Minimal (reuses entries) |
+No timing figures are published for TimerService: none has been measured with the benchmark
+harness. What is tested is allocation: scheduling a timer and ticking live timers allocate
+nothing after warm-up (`TimerService_UpdateWithLiveTimers_DoesNotAllocate`, `NoAlloc` category).
 
 ### Pooling
 
@@ -414,7 +407,11 @@ public sealed class TimerService : IService, IDisposable
     // Create custom scheduled timer
     TimerHandle Schedule(float delay, float interval, int repeatCount, Action callback);
 
-    // Update all timers (call every frame)
+    // IService; does nothing
+    void Initialize();
+
+    // Advance all timers. Only for a TimerService you created: on the bootstrapper's
+    // instance this is ignored with a warning, because the bootstrapper ticks it.
     void Update(float deltaTime);
 
     // Cancel specific timer

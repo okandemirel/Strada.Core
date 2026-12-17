@@ -13,6 +13,10 @@ namespace Strada.Core.DI
         private readonly IContainerScope _innerScope;
         private readonly Func<Type, CancellationToken, ValueTask<object>>[] _asyncFactories;
         private readonly object[] _asyncInstances;
+        // The async-factory slots in the order their instances were published, so teardown can
+        // release them last-acquired first (M10-15). Sized once; a slot is published at most once.
+        private readonly int[] _acquisitionOrder;
+        private int _acquiredCount;
         private readonly int[] _typeIdToAsyncIndex;
         private readonly int _maxAsyncTypeId;
 
@@ -41,6 +45,7 @@ namespace Strada.Core.DI
             _innerScope = innerScope;
             _asyncFactories = asyncFactories ?? Array.Empty<Func<Type, CancellationToken, ValueTask<object>>>();
             _asyncInstances = new object[_asyncFactories.Length];
+            _acquisitionOrder = new int[_asyncFactories.Length];
             _typeIdToAsyncIndex = typeIdToAsyncIndex ?? Array.Empty<int>();
             _maxAsyncTypeId = maxAsyncTypeId;
 
@@ -55,6 +60,27 @@ namespace Strada.Core.DI
                         _initialized.Add(instance, Initialized);
                 }
             }
+
+            // The root container tears down the scopes it created, and it only knows the inner
+            // scope. Hooking its disposal is how the root's Dispose reaches the instances this
+            // wrapper caches from its async factories; without it they outlived the container
+            // and kept resolving after it was gone (DI-05).
+            // Atomically with the inner scope's own disposed check: if the root was disposed
+            // while BuildAsync was still pre-warming, the inner scope is already gone and this
+            // wrapper is born disposed instead of subscribing to an event that has fired.
+            if (innerScope is ContainerScope inner && !inner.TryAddDisposing(OnInnerScopeDisposing))
+                _disposed = 1;
+        }
+
+        // Guards the async cache against a result being published after the disposer has
+        // walked it: the writer checks disposal and writes under it, the disposer flips the
+        // flag and empties the cache under it. Never held across user code.
+        private readonly object _publishLock = new object();
+
+        private void OnInnerScopeDisposing()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            DisposeAsyncFactoryInstances();
         }
 
         private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
@@ -73,6 +99,9 @@ namespace Strada.Core.DI
         public bool IsRegistered(Type type) => _innerScope.IsRegistered(type);
 
         public IContainerScope CreateScope() => _innerScope.CreateScope();
+
+        /// <summary>The wrapped scope, for <see cref="ScopeBuilderExtensions.CreateScope"/>.</summary>
+        internal IContainerScope InnerScope => _innerScope;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public async ValueTask<T> ResolveAsync<T>(CancellationToken cancellation = default) where T : class
@@ -133,8 +162,29 @@ namespace Strada.Core.DI
                 cached = _asyncInstances[asyncIndex];
                 if (cached == null)
                 {
-                    cached = await _asyncFactories[asyncIndex](type, cancellation).ConfigureAwait(false);
-                    Volatile.Write(ref _asyncInstances[asyncIndex], cached);
+                    var created = await _asyncFactories[asyncIndex](type, cancellation).ConfigureAwait(false);
+                    // The scope may have been disposed while the factory was running. Its
+                    // teardown has already walked the cache, so a result written now would
+                    // never be released; the late result is released here and the caller
+                    // learns the scope is gone (DI-05).
+                    bool dead;
+                    lock (_publishLock)
+                    {
+                        dead = IsDisposed;
+                        if (!dead)
+                        {
+                            Volatile.Write(ref _asyncInstances[asyncIndex], created);
+                            // A null result is not cached, and the factory runs again on the
+                            // next resolve: only an instance takes a place in the order.
+                            if (created != null) _acquisitionOrder[_acquiredCount++] = asyncIndex;
+                        }
+                    }
+                    if (dead)
+                    {
+                        Release(created);
+                        throw new ObjectDisposedException(nameof(AsyncContainerScope));
+                    }
+                    cached = created;
                 }
             }
             finally
@@ -153,10 +203,22 @@ namespace Strada.Core.DI
             await _initLock.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
+                // The scope may have died while this waited for the lock. The cached-initialized
+                // early return used to skip the check below, handing back an object the
+                // teardown had already disposed.
+                if (IsDisposed)
+                    throw new ObjectDisposedException(nameof(AsyncContainerScope));
+
                 if (_initialized.TryGetValue(instance, out _))
                     return;
 
                 await asyncInit.InitializeAsync(cancellation).ConfigureAwait(false);
+
+                // The instance belongs to the inner scope, which disposed it if the scope went
+                // away during InitializeAsync; nothing to release here, but the caller must not
+                // receive an object that has already been torn down.
+                if (IsDisposed)
+                    throw new ObjectDisposedException(nameof(AsyncContainerScope));
 
                 // Recorded only after success, so a failed initialization can be retried.
                 _initialized.Add(instance, Initialized);
@@ -169,35 +231,126 @@ namespace Strada.Core.DI
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (!ClaimDisposal(out var instances)) return;
 
-            DisposeAsyncFactoryInstances();
-            _innerScope.Dispose();
+            try
+            {
+                for (int i = 0; i < instances.Length; i++)
+                    Release(instances[i]);
+            }
+            finally
+            {
+                _innerScope.Dispose();
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (!ClaimDisposal(out var instances)) return;
 
-            for (int i = 0; i < _asyncInstances.Length; i++)
+            // Each instance isolated, and the inner scope released whatever happened: the
+            // first DisposeAsync that threw used to leave every later instance and the inner
+            // scope alive, and with the flag already set nothing could try again.
+            try
             {
-                var instance = Interlocked.Exchange(ref _asyncInstances[i], null);
-                if (instance is IAsyncDisposable asyncDisposable)
-                    await asyncDisposable.DisposeAsync().ConfigureAwait(false);
-                else
-                    (instance as IDisposable)?.Dispose();
+                for (int i = 0; i < instances.Length; i++)
+                {
+                    var instance = instances[i];
+                    if (instance == null) continue;
+                    try
+                    {
+                        if (instance is IAsyncDisposable asyncDisposable)
+                            await asyncDisposable.DisposeAsync().ConfigureAwait(false);
+                        else
+                            (instance as IDisposable)?.Dispose();
+                    }
+                    catch (Exception e)
+                    {
+                        UnityEngine.Debug.LogException(e);
+                    }
+                }
             }
+            finally
+            {
+                if (_innerScope is IAsyncDisposable innerAsync)
+                    await innerAsync.DisposeAsync().ConfigureAwait(false);
+                else
+                    _innerScope.Dispose();
+            }
+        }
 
-            if (_innerScope is IAsyncDisposable innerAsync)
-                await innerAsync.DisposeAsync().ConfigureAwait(false);
-            else
-                _innerScope.Dispose();
+        /// <summary>
+        /// Flips the disposed flag and empties the cache in one critical section with the
+        /// publisher, so no result can land in the cache after it was drained. Returns false
+        /// when another disposer got there first.
+        /// </summary>
+        private bool ClaimDisposal(out object[] instances)
+        {
+            lock (_publishLock)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    instances = Array.Empty<object>();
+                    return false;
+                }
+                instances = TakeInstancesLastAcquiredFirst();
+                return true;
+            }
         }
 
         private void DisposeAsyncFactoryInstances()
         {
-            for (int i = 0; i < _asyncInstances.Length; i++)
-                (Interlocked.Exchange(ref _asyncInstances[i], null) as IDisposable)?.Dispose();
+            object[] instances;
+            lock (_publishLock) instances = TakeInstancesLastAcquiredFirst();
+            for (int i = 0; i < instances.Length; i++)
+                Release(instances[i]);
+        }
+
+        /// <summary>
+        /// Empties the cache and returns what it held in the reverse of the order it was
+        /// acquired: an instance acquired after another may use it while it is released, so it
+        /// goes first. Slot order is registration order, which released a connection
+        /// registered first before the component that flushes through it (M10-15). Called
+        /// under <see cref="_publishLock"/>.
+        /// </summary>
+        private object[] TakeInstancesLastAcquiredFirst()
+        {
+            var instances = new object[_acquiredCount];
+            for (int i = 0; i < instances.Length; i++)
+                instances[i] = Interlocked.Exchange(ref _asyncInstances[_acquisitionOrder[_acquiredCount - 1 - i]], null);
+            _acquiredCount = 0;
+            return instances;
+        }
+
+        /// <summary>
+        /// Releases one cached instance on the synchronous path. An instance that is only
+        /// IAsyncDisposable used to be skipped entirely here; its DisposeAsync is started and
+        /// observed instead, so the release is at least begun and any failure is logged.
+        /// </summary>
+        private static void Release(object instance)
+        {
+            if (instance == null) return;
+            try
+            {
+                if (instance is IDisposable disposable)
+                {
+                    disposable.Dispose();
+                }
+                else if (instance is IAsyncDisposable asyncDisposable)
+                {
+                    var pending = asyncDisposable.DisposeAsync();
+                    if (!pending.IsCompletedSuccessfully)
+                    {
+                        pending.AsTask().ContinueWith(
+                            t => UnityEngine.Debug.LogException(t.Exception),
+                            TaskContinuationOptions.OnlyOnFaulted);
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                UnityEngine.Debug.LogException(e);
+            }
         }
     }
 }

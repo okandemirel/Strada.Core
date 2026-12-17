@@ -203,7 +203,7 @@ public class GameModuleConfig : ModuleConfig
 
     public override void Initialize(IServiceLocator services)
     {
-        var gameService = services.Resolve<IGameService>();
+        var gameService = services.Get<IGameService>();
         gameService.SetSpeed(_gameSpeed);
     }
 }
@@ -339,6 +339,8 @@ Systems can be configured entirely through the Inspector.
 ### Marking Systems for Discovery
 
 ```csharp
+using Strada.Core.ECS.Systems;
+using Strada.Core.ECS.World; // UpdatePhase
 using Strada.Core.Modules;
 
 [StradaSystem(
@@ -414,13 +416,14 @@ IModuleBuilder Register<TInterface, TImplementation>(Lifetime lifetime = Lifetim
 IModuleBuilder Register<T>(Lifetime lifetime = Lifetime.Singleton)
 
 // Runtime types
-IModuleBuilder Register(Type interfaceType, Type implementationType, Lifetime lifetime)
+IModuleBuilder Register(Type interfaceType, Type implementationType, Lifetime lifetime = Lifetime.Singleton)
 
 // Pre-created instance
 IModuleBuilder RegisterInstance<T>(T instance)
+IModuleBuilder RegisterInstance(Type serviceType, object instance)
 
 // Factory function
-IModuleBuilder RegisterFactory<T>(Func<IServiceLocator, T> factory, Lifetime lifetime)
+IModuleBuilder RegisterFactory<T>(Func<IServiceLocator, T> factory, Lifetime lifetime = Lifetime.Singleton)
 ```
 
 ### Convenience Methods
@@ -449,7 +452,7 @@ protected override void Configure(IModuleBuilder builder)
         .RegisterService<ISpawnService, SpawnService>()
         .RegisterController<WaveController>()
         .RegisterFactory(services => new EnemyPool(
-            services.Resolve<IEnemyFactory>(),
+            services.Get<IEnemyFactory>(),
             initialSize: 50
         ));
 }
@@ -485,6 +488,9 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### RuntimeSystemDiscovery API
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Modules;
+
 // Discover all systems
 var systems = RuntimeSystemDiscovery.DiscoverSystems();
 
@@ -505,7 +511,7 @@ RuntimeSystemDiscovery.Refresh();
 ```csharp
 public class GameModuleInstaller : IModuleInstaller
 {
-    public void Install(ContainerBuilder builder)
+    public void Install(IContainerBuilder builder)
     {
         builder.Register<IGameService, GameService>();
     }
@@ -529,14 +535,14 @@ public class GameModuleConfig : ModuleConfig
 
     public override void Initialize(IServiceLocator services)
     {
-        var service = services.Resolve<IGameService>();
+        var service = services.Get<IGameService>();
     }
 }
 ```
 
 ### From BootstrapConfig
 
-**Before:** Use `BootstrapConfig` with assembly patterns and `IModuleInstaller` classes.
+**Before:** Use `BootstrapConfig` (no longer in the package) with assembly patterns and `IModuleInstaller` classes (now `[Obsolete]`).
 
 **After:** Use `GameBootstrapperConfig` with `ModuleConfig` ScriptableObjects.
 
@@ -545,7 +551,7 @@ public class GameModuleConfig : ModuleConfig
 | Legacy | New |
 |--------|-----|
 | `IModuleInstaller` classes | `ModuleConfig` ScriptableObjects |
-| `ContainerBuilder` directly | `IModuleBuilder` wrapper |
+| `IContainerBuilder` directly | `IModuleBuilder` wrapper |
 | `IContainer` for resolution | `IServiceLocator` (read-only) |
 | Code-only system registration | Inspector + code systems |
 | Assembly pattern scanning | Explicit module references |
@@ -590,12 +596,39 @@ Use `Configure()` for:
 ### 5. Use IServiceLocator in Initialize
 
 ```csharp
-public override void Initialize(IServiceLocator services)
+// doc-sample: compiles
+using Strada.Core.Modules;
+
+public interface IGameService : Strada.Core.Patterns.Interfaces.IService { }
+
+public class GameModule : ModuleConfig
 {
-    // Read-only access - cannot register new services
-    var game = services.Resolve<IGameService>();
+    public override void Initialize(IServiceLocator services)
+    {
+        // Read-only access: Get<T>() throws for an unknown service, TryGet<T>() does not.
+        var game = services.Get<IGameService>();
+        if (services.TryGet<IGameService>(out var maybe)) { }
+    }
 }
 ```
+
+### 6. Generated service interfaces extend `IService`
+
+The module generator's `I{Name}Service` now derives from `Strada.Core.Patterns.Interfaces.IService`,
+so the pattern manager can initialize and dispose the service with the others. A project
+that implemented an older generated interface with an explicit member
+
+```csharp
+void IInventoryService.Initialize() { ... }
+```
+
+must change it to the interface that now declares the member:
+
+```csharp
+void IService.Initialize() { ... }
+```
+
+Implicit implementations (`public void Initialize()`) need no change.
 
 ---
 
@@ -603,4 +636,4 @@ public override void Initialize(IServiceLocator services)
 
 - [DI Container](DI.md) - Dependency injection details
 - [ECS System](ECS.md) - Entity Component System
-- [Messaging](Messaging.md) - MessageBus communication
+- [Messaging](Messaging.md) - EventBus communication

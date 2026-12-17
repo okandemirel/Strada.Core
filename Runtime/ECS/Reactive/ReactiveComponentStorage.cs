@@ -9,6 +9,13 @@ namespace Strada.Core.ECS.Reactive
     internal interface IReactiveStorage
     {
         bool Remove(int entityIndex);
+        /// <summary>Removes every component, notifying OnRemove for each.</summary>
+        void Clear();
+        /// <summary>Removes without OnRemove: the last resort against a callback that keeps re-adding.</summary>
+        bool RemoveWithoutNotify(int entityIndex);
+        /// <summary>Clears without OnRemove, for the same reason.</summary>
+        void ClearWithoutNotify();
+        int Count { get; }
     }
 
     public sealed class ReactiveComponentStorage<T> : IDisposable, IReactiveStorage where T : unmanaged, IComponent
@@ -16,9 +23,23 @@ namespace Strada.Core.ECS.Reactive
         private const int MaxNotifyDepth = 8;
 
         private readonly ComponentStorage<T> _storage;
-        private readonly List<Action<int, T>> _onAddCallbacks = new(4);
-        private readonly List<Action<int, T>> _onRemoveCallbacks = new(4);
-        private readonly List<Action<int, T, T>> _onChangeCallbacks = new(4);
+        // Copy-on-write arrays, replaced on subscribe/unsubscribe and read as-is by the
+        // notifications. The lists they replace were copied with ToArray() on EVERY
+        // notification, so each add, remove or change of a reactive component allocated
+        // (QA-02, caught by AllocationRegressionTests).
+        // Each subscription is its own entry, so a token removes exactly the subscription it
+        // was issued for even when the same delegate was subscribed twice (A, B, A: disposing
+        // the first token leaves B, A — the order List.Remove kept, which a search from the
+        // end had reversed).
+        private Entry<Action<int, T>>[] _onAddCallbacks = Array.Empty<Entry<Action<int, T>>>();
+        private Entry<Action<int, T>>[] _onRemoveCallbacks = Array.Empty<Entry<Action<int, T>>>();
+        private Entry<Action<int, T, T>>[] _onChangeCallbacks = Array.Empty<Entry<Action<int, T, T>>>();
+
+        private sealed class Entry<TCallback> where TCallback : Delegate
+        {
+            public readonly TCallback Callback;
+            public Entry(TCallback callback) => Callback = callback;
+        }
         private int _notifyDepth;
 
         public ComponentStorage<T> Storage => _storage;
@@ -40,24 +61,30 @@ namespace Strada.Core.ECS.Reactive
         /// have. The token closes over the list and the delegate, so it works for any callback,
         /// and can be enrolled in a BindingScope or a SystemBase's disposables.
         /// </remarks>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public SubscriptionToken SubscribeOnAdd(Action<int, T> callback) => Subscribe(_onAddCallbacks, callback);
-
-        /// <inheritdoc cref="SubscribeOnAdd"/>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public SubscriptionToken SubscribeOnRemove(Action<int, T> callback) => Subscribe(_onRemoveCallbacks, callback);
-
-        /// <inheritdoc cref="SubscribeOnAdd"/>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public SubscriptionToken SubscribeOnChange(Action<int, T, T> callback) => Subscribe(_onChangeCallbacks, callback);
-
-        private static SubscriptionToken Subscribe<TCallback>(List<TCallback> callbacks, TCallback callback)
-            where TCallback : Delegate
+        public SubscriptionToken SubscribeOnAdd(Action<int, T> callback)
         {
             if (callback == null) throw new ArgumentNullException(nameof(callback));
+            var entry = new Entry<Action<int, T>>(callback);
+            _onAddCallbacks = Sync.ReactiveHandlers.Append(_onAddCallbacks, entry);
+            return new SubscriptionToken(() => _onAddCallbacks = Sync.ReactiveHandlers.Remove(_onAddCallbacks, entry));
+        }
 
-            callbacks.Add(callback);
-            return new SubscriptionToken(() => callbacks.Remove(callback));
+        /// <inheritdoc cref="SubscribeOnAdd"/>
+        public SubscriptionToken SubscribeOnRemove(Action<int, T> callback)
+        {
+            if (callback == null) throw new ArgumentNullException(nameof(callback));
+            var entry = new Entry<Action<int, T>>(callback);
+            _onRemoveCallbacks = Sync.ReactiveHandlers.Append(_onRemoveCallbacks, entry);
+            return new SubscriptionToken(() => _onRemoveCallbacks = Sync.ReactiveHandlers.Remove(_onRemoveCallbacks, entry));
+        }
+
+        /// <inheritdoc cref="SubscribeOnAdd"/>
+        public SubscriptionToken SubscribeOnChange(Action<int, T, T> callback)
+        {
+            if (callback == null) throw new ArgumentNullException(nameof(callback));
+            var entry = new Entry<Action<int, T, T>>(callback);
+            _onChangeCallbacks = Sync.ReactiveHandlers.Append(_onChangeCallbacks, entry);
+            return new SubscriptionToken(() => _onChangeCallbacks = Sync.ReactiveHandlers.Remove(_onChangeCallbacks, entry));
         }
 
         /// <summary>
@@ -66,13 +93,32 @@ namespace Strada.Core.ECS.Reactive
         /// only works when the caller still holds the exact delegate instance it subscribed with.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void UnsubscribeOnAdd(Action<int, T> callback) => _onAddCallbacks.Remove(callback);
+        public void UnsubscribeOnAdd(Action<int, T> callback) => _onAddCallbacks = RemoveEqual(_onAddCallbacks, callback);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void UnsubscribeOnRemove(Action<int, T> callback) => _onRemoveCallbacks.Remove(callback);
+        public void UnsubscribeOnRemove(Action<int, T> callback) => _onRemoveCallbacks = RemoveEqual(_onRemoveCallbacks, callback);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void UnsubscribeOnChange(Action<int, T, T> callback) => _onChangeCallbacks.Remove(callback);
+        public void UnsubscribeOnChange(Action<int, T, T> callback) => _onChangeCallbacks = RemoveEqual(_onChangeCallbacks, callback);
+
+        // Delegate EQUALITY, not reference identity: a caller unsubscribing a method group
+        // (`Unsubscribe(OnAdd)`) hands over a fresh delegate instance every time, equal to the
+        // subscribed one but not the same object. The tokens hold the exact instance, so
+        // they work either way.
+        private static Entry<TCallback>[] RemoveEqual<TCallback>(Entry<TCallback>[] current, TCallback callback) where TCallback : Delegate
+        {
+            if (callback == null) return current;
+            for (int i = 0; i < current.Length; i++)
+            {
+                if (!callback.Equals(current[i].Callback)) continue;
+                if (current.Length == 1) return Array.Empty<Entry<TCallback>>();
+                var shrunk = new Entry<TCallback>[current.Length - 1];
+                Array.Copy(current, 0, shrunk, 0, i);
+                Array.Copy(current, i + 1, shrunk, i, current.Length - i - 1);
+                return shrunk;
+            }
+            return current;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Add(int entityIndex, T component)
@@ -146,10 +192,10 @@ namespace Strada.Core.ECS.Reactive
             _notifyDepth++;
             try
             {
-                var snapshot = _onAddCallbacks.ToArray();
-                foreach (var callback in snapshot)
+                var snapshot = _onAddCallbacks;
+                for (int i = 0; i < snapshot.Length; i++)
                 {
-                    try { callback(entityIndex, component); }
+                    try { snapshot[i].Callback(entityIndex, component); }
                     catch (Exception ex) { Debug.LogError($"[ReactiveComponentStorage<{typeof(T).Name}>] Exception in OnAdd callback: {ex}"); }
                 }
             }
@@ -167,10 +213,10 @@ namespace Strada.Core.ECS.Reactive
             _notifyDepth++;
             try
             {
-                var snapshot = _onRemoveCallbacks.ToArray();
-                foreach (var callback in snapshot)
+                var snapshot = _onRemoveCallbacks;
+                for (int i = 0; i < snapshot.Length; i++)
                 {
-                    try { callback(entityIndex, component); }
+                    try { snapshot[i].Callback(entityIndex, component); }
                     catch (Exception ex) { Debug.LogError($"[ReactiveComponentStorage<{typeof(T).Name}>] Exception in OnRemove callback: {ex}"); }
                 }
             }
@@ -188,15 +234,21 @@ namespace Strada.Core.ECS.Reactive
             _notifyDepth++;
             try
             {
-                var snapshot = _onChangeCallbacks.ToArray();
-                foreach (var callback in snapshot)
+                var snapshot = _onChangeCallbacks;
+                for (int i = 0; i < snapshot.Length; i++)
                 {
-                    try { callback(entityIndex, oldValue, newValue); }
+                    try { snapshot[i].Callback(entityIndex, oldValue, newValue); }
                     catch (Exception ex) { Debug.LogError($"[ReactiveComponentStorage<{typeof(T).Name}>] Exception in OnChange callback: {ex}"); }
                 }
             }
             finally { _notifyDepth--; }
         }
+
+        /// <inheritdoc/>
+        public bool RemoveWithoutNotify(int entityIndex) => _storage.Remove(entityIndex);
+
+        /// <inheritdoc/>
+        public void ClearWithoutNotify() => _storage.Clear();
 
         /// <summary>
         /// Removes every component, raising OnRemove for each one.
@@ -209,7 +261,7 @@ namespace Strada.Core.ECS.Reactive
         /// </remarks>
         public void Clear()
         {
-            if (_onRemoveCallbacks.Count == 0)
+            if (_onRemoveCallbacks.Length == 0)
             {
                 _storage.Clear();
                 return;
@@ -239,9 +291,9 @@ namespace Strada.Core.ECS.Reactive
         /// </remarks>
         public void Dispose()
         {
-            _onAddCallbacks.Clear();
-            _onRemoveCallbacks.Clear();
-            _onChangeCallbacks.Clear();
+            _onAddCallbacks = Array.Empty<Entry<Action<int, T>>>();
+            _onRemoveCallbacks = Array.Empty<Entry<Action<int, T>>>();
+            _onChangeCallbacks = Array.Empty<Entry<Action<int, T, T>>>();
             _storage.Dispose();
         }
     }

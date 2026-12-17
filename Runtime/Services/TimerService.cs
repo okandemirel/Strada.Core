@@ -14,6 +14,13 @@ namespace Strada.Core.Services
         private int _nextId = 1;
         private int _updatePass;
 
+        // Set on the instance GameBootstrapper creates and ticks itself, every frame, through
+        // Tick. An Update call on it is ignored, once with a warning: the docs used to tell
+        // users to tick it as well, and every timer then ran at double speed (M01-04). A
+        // TimerService the caller created and drives is unaffected.
+        internal bool FrameworkOwned;
+        private bool _warnedExternalUpdate;
+
         public TimerService()
         {
             _entryPool = new ObjectPool<TimerEntry>(() => new TimerEntry(), 32);
@@ -74,6 +81,27 @@ namespace Strada.Core.Services
         }
 
         public void Update(float deltaTime)
+        {
+            if (FrameworkOwned)
+            {
+                RejectExternalUpdate();
+                return;
+            }
+            Tick(deltaTime);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private void RejectExternalUpdate()
+        {
+            if (_warnedExternalUpdate) return;
+            _warnedExternalUpdate = true;
+            UnityEngine.Debug.LogWarning(
+                "TimerService is already ticked by GameBootstrapper every frame, so this Update call on the framework's " +
+                "TimerService is ignored (and this warning is shown once). Remove it.");
+        }
+
+        /// <summary>Advances every timer by <paramref name="deltaTime"/>; GameBootstrapper's per-frame tick.</summary>
+        internal void Tick(float deltaTime)
         {
             unchecked { _updatePass++; }
             int pass = _updatePass;

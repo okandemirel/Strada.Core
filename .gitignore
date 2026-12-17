@@ -98,3 +98,27 @@ InitTestScene*.unity*
 # Auto-generated scenes by play mode tests
 /[Aa]ssets/[Ii]nit[Tt]est[Ss]cene*.unity*
 .claude/
+
+# --- Source generator project ---------------------------------------------------------
+# Unity ignores folders ending in `~`, which is why the generator sources live there; but a
+# common global gitignore rule (`*~`, editor backup files) and the `*.csproj` rule above
+# both hid the project file from git, so a clean checkout could not rebuild the analyzer.
+# Re-include exactly the inputs a rebuild needs; keep build products out.
+!SourceGeneration~/
+!SourceGeneration~/Strada.SourceGeneration.csproj
+!SourceGeneration~/*.meta
+SourceGeneration~/bin/
+SourceGeneration~/obj/
+SourceGenerationECS~/bin/
+SourceGenerationECS~/obj/
+
+# --- Unity-free test project (see Tools/dotnet-tests~/Strada.Core.DotnetTests.csproj) ---
+!Tools/dotnet-tests~/
+!Tools/dotnet-tests~/**
+Tools/dotnet-tests~/bin/
+Tools/dotnet-tests~/obj/
+
+# Unity "~" folders (Documentation~, Tools/*~) are content, not editor backup files; a
+# global *~ rule silently kept new files in them out of every commit.
+!*~
+!*~/**

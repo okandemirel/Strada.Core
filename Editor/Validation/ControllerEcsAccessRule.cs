@@ -35,7 +35,12 @@ namespace Strada.Core.Editor.Validation
 
         public bool AppliesTo(Type type)
         {
-            if (type == null || type.IsInterface || type.IsAbstract)
+            if (type == null || type.IsInterface)
+                return false;
+            // The framework's own base classes (Controller, TickableController, …) are the
+            // ones excluded; a user's abstract controller base is validated like any other,
+            // since DeclaredOnly scanning means nobody else looks at its members.
+            if (type.Assembly == typeof(Controller).Assembly)
                 return false;
 
             return typeof(Controller).IsAssignableFrom(type);
@@ -43,8 +48,12 @@ namespace Strada.Core.Editor.Validation
 
         public IEnumerable<ValidationIssue> Validate(Type type)
         {
-            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Static | 
-                                        BindingFlags.Public | BindingFlags.NonPublic);
+            // DeclaredOnly, like the method scan below: the framework's own Base class gives
+            // every controller a World and an EntityManager property, and scanning inherited
+            // members reported those two as violations on an empty controller (ED-04). A
+            // user base class is validated on its own when the walk reaches it.
+            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Static |
+                                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
             foreach (var field in fields)
             {
                 if (IsEcsType(field.FieldType))
@@ -56,8 +65,8 @@ namespace Strada.Core.Editor.Validation
                 }
             }
 
-            var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Static | 
-                                                BindingFlags.Public | BindingFlags.NonPublic);
+            var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Static |
+                                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
             foreach (var prop in properties)
             {
                 if (IsEcsType(prop.PropertyType))

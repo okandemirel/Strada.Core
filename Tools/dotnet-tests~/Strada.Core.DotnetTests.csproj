@@ -1,0 +1,58 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Tests that need no Unity: pure decision logic lifted out of Runtime into files that
+    reference nothing from UnityEngine, compiled here against the same sources the package
+    ships. CI runs these on every push (they take seconds); the Unity test assemblies
+    under Tests/ cover everything that touches the engine.
+
+    The generated-source compilation tests additionally need a Unity installation and a
+    host project the package has been compiled in (STRADA_BENCH_DIR, UNITY_EDITOR_DIR or
+    UNITY); without them they report themselves as skipped, never as passed.
+
+    The folder ends in `~` so Unity never imports these sources into a host project's
+    Assembly-CSharp. Run:  dotnet test Tools/dotnet-tests~
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>disable</Nullable>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <RootNamespace>Strada.Core.DotnetTests</RootNamespace>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <NoWarn>$(NoWarn);CS1591;CS8632;RS1036;RS2008</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Package sources under test. Each must compile without UnityEngine. -->
+    <Compile Include="../../Runtime/Play/PlaythroughVerdict.cs" Link="Runtime/Play/PlaythroughVerdict.cs" />
+    <Compile Include="../../Runtime/Play/PlaythroughIdentity.cs" Link="Runtime/Play/PlaythroughIdentity.cs" />
+    <Compile Include="../../Runtime/Play/PlaythroughRun.cs" Link="Runtime/Play/PlaythroughRun.cs" />
+    <Compile Include="../../Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" Link="Editor/ModuleGenerator/Templates/ModuleSourceTemplates.cs" />
+    <!-- The layout table the templates take their folders from, its selection model, and
+         the pure migration of older config assets to the current numbering. -->
+    <Compile Include="../../Editor/ModuleGenerator/Models/ModuleDefinition.cs" Link="Editor/ModuleGenerator/Models/ModuleDefinition.cs" />
+    <Compile Include="../../Editor/ModuleGenerator/Config/ModuleLayout.cs" Link="Editor/ModuleGenerator/Config/ModuleLayout.cs" />
+    <Compile Include="../../Editor/ModuleGenerator/Config/DirectoryLayoutMigration.cs" Link="Editor/ModuleGenerator/Config/DirectoryLayoutMigration.cs" />
+    <!-- The factory generator itself, so its diagnostics can be exercised through a
+         CSharpGeneratorDriver without a Unity project. -->
+    <Compile Include="../../SourceGenerationECS~/StradaFactoryGenerator.cs" Link="SourceGenerationECS/StradaFactoryGenerator.cs" />
+    <!-- The Burst AOT job registration generator (M02-07). -->
+    <Compile Include="../../SourceGenerationECS~/JobRegistrationGenerator.cs" Link="SourceGenerationECS/JobRegistrationGenerator.cs" />
+    <!-- Constructor calls for plainly registered types (Faz 12). -->
+    <Compile Include="../../SourceGenerationECS~/RegistrationConstructorGenerator.cs" Link="SourceGenerationECS/RegistrationConstructorGenerator.cs" />
+    <!-- Tests -->
+    <Compile Include="**/*Tests.cs" />
+    <Compile Include="Support/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="NUnit" Version="3.14.0" />
+    <PackageReference Include="NUnit3TestAdapter" Version="4.6.0" />
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" />
+  </ItemGroup>
+
+</Project>

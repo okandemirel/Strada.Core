@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.RegularExpressions;
@@ -12,24 +13,18 @@ namespace Strada.Core.Editor.Validation
     /// </summary>
     public class ModuleStructureValidator
     {
-        private static readonly string[] RequiredFolders =
+        // The folders a module may have, from the same table the generator creates them
+        // from. The validator used to require Controllers/Data/Interfaces/Systems of every
+        // module — folders the generator only creates for the components an author selects
+        // — and to list Commands and Signals folders the generator no longer produces.
+        private static IEnumerable<string> KnownScriptFolders()
         {
-            "Controllers",
-            "Data",
-            "Interfaces",
-            "Systems"
-        };
-
-        private static readonly string[] OptionalFolders =
-        {
-            "Data/UnityObjects",
-            "Data/ValueObjects",
-            "Views",
-            "Services",
-            "Commands",
-            "Signals",
-            "StateMachines"
-        };
+            foreach (var entry in ModuleGenerator.Config.ModuleLayout.DefaultEntries())
+            {
+                if (entry.Path.StartsWith("Scripts/", System.StringComparison.Ordinal))
+                    yield return entry.Path.Substring("Scripts/".Length);
+            }
+        }
 
         private static readonly Regex PascalCasePattern = new Regex(@"^[A-Z][a-zA-Z0-9]*$", RegexOptions.Compiled);
 
@@ -120,24 +115,29 @@ namespace Strada.Core.Editor.Validation
                 return issues;
             }
 
-            foreach (var required in RequiredFolders)
+            // A folder under Scripts/ the layout does not know is worth a look, not an error:
+            // the generator never made it, so either the author added it on purpose or it
+            // is a leftover (Scripts/Commands from an older generator, say).
+            var known = new HashSet<string>(KnownScriptFolders());
+            foreach (var dir in Directory.GetDirectories(scriptsPath))
             {
-                var folderPath = Path.Combine(scriptsPath, required);
-                if (!Directory.Exists(folderPath))
-                {
-                    issues.Add(new ValidationIssue(
-                        ValidationSeverity.Error,
-                        $"Module '{moduleName}' is missing required folder: Scripts/{required}",
-                        $"Create folder: {Path.Combine(scriptsPath, required)}")
-                        .WithFile(scriptsPath));
-                }
+                var relative = Path.GetFileName(dir);
+                if (known.Contains(relative) || known.Any(k => k.StartsWith(relative + "/", System.StringComparison.Ordinal)))
+                    continue;
+                issues.Add(new ValidationIssue(
+                    ValidationSeverity.Info,
+                    $"Module '{moduleName}' has a folder the module layout does not define: Scripts/{relative}",
+                    "Known folders: " + string.Join(", ", known))
+                    .WithFile(dir));
             }
 
-            var assemblyDefPath = Path.Combine(scriptsPath, $"{baseName}.asmdef");
-            if (!File.Exists(assemblyDefPath))
+            // The generator writes {Name}.asmdef at the module root; older hand-made modules
+            // kept it under Scripts/. Either satisfies the check.
+            var assemblyDefPath = Path.Combine(modulePath, $"{baseName}.asmdef");
+            if (!File.Exists(assemblyDefPath) && !File.Exists(Path.Combine(scriptsPath, $"{baseName}.asmdef")))
             {
-                var altPath = Path.Combine(scriptsPath, $"{moduleName}.asmdef");
-                if (!File.Exists(altPath))
+                var altPath = Path.Combine(modulePath, $"{moduleName}.asmdef");
+                if (!File.Exists(altPath) && !File.Exists(Path.Combine(scriptsPath, $"{moduleName}.asmdef")))
                 {
                     issues.Add(new ValidationIssue(
                         ValidationSeverity.Warning,

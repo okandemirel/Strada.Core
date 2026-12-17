@@ -65,7 +65,16 @@ namespace Strada.Core.Modules
         /// </summary>
         /// <param name="installer">The module installer to register.</param>
         /// <param name="priority">Optional priority for initialization order. Lower values initialize first.</param>
-        public void RegisterModule(IModuleInstaller installer, int priority = 0)
+        public void RegisterModule(IModuleInstaller installer, int priority = 0) =>
+            RegisterModule(installer, priority, null);
+
+        /// <summary>
+        /// Registers a module installer with its dependencies given explicitly, in addition
+        /// to any <see cref="ModuleDependsOnAttribute"/> on its type. For modules wired
+        /// programmatically (a test building a graph, a tool composing modules at runtime)
+        /// the attribute is not an option, since it is fixed per type.
+        /// </summary>
+        public void RegisterModule(IModuleInstaller installer, int priority, IEnumerable<Type> dependencies)
         {
             if (installer == null)
             {
@@ -88,6 +97,14 @@ namespace Strada.Core.Modules
                 Priority = priority,
                 Dependencies = ExtractDependencies(type)
             };
+            if (dependencies != null)
+            {
+                foreach (var dependency in dependencies)
+                {
+                    if (dependency != null && !moduleInfo.Dependencies.Contains(dependency))
+                        moduleInfo.Dependencies.Add(dependency);
+                }
+            }
 
             _modules.Add(moduleInfo);
             _registeredTypes.Add(type);

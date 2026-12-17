@@ -24,6 +24,7 @@ namespace Strada.Core.Editor.Windows
         private float _criticalThresholdMs = 5.0f;
 
         private SystemProfiler _profiler;
+        private Profiling.SystemTimingCollector _collector;
         private bool _isRecording;
         private double _lastUpdateTime;
         private float _updateInterval = 0.1f;
@@ -115,6 +116,7 @@ namespace Strada.Core.Editor.Windows
         private void OnEnable()
         {
             _profiler = new SystemProfiler();
+            _collector = new Profiling.SystemTimingCollector(_profiler);
             _phaseFoldouts = new Dictionary<UpdatePhase, bool>();
             _systemDetailFoldouts = new Dictionary<Type, bool>();
 
@@ -1000,39 +1002,12 @@ namespace Strada.Core.Editor.Windows
 
         private void RefreshSystemList()
         {
-            if (World.Current == null) return;
-
-            var scheduler = World.Current.SystemScheduler;
-            if (scheduler == null) return;
-
             try
             {
-                var schedulerType = scheduler.GetType();
-                var systemsByPhaseField = schedulerType.GetField("_systemsByPhase",
-                    System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
-
-                if (systemsByPhaseField != null)
-                {
-                    var systemsByPhase = systemsByPhaseField.GetValue(scheduler) as System.Collections.IList[];
-                    if (systemsByPhase != null)
-                    {
-                        for (int phaseIndex = 0; phaseIndex < systemsByPhase.Length; phaseIndex++)
-                        {
-                            var systems = systemsByPhase[phaseIndex];
-                            if (systems == null) continue;
-
-                            var phase = ConvertToEditorPhase((ECS.World.UpdatePhase)phaseIndex);
-
-                            foreach (var system in systems)
-                            {
-                                if (system != null)
-                                {
-                                    _profiler.RegisterSystem(system.GetType(), phase);
-                                }
-                            }
-                        }
-                    }
-                }
+                // Every runner the editor can see — the World's scheduler AND the
+                // bootstrapper's SystemRunner — through the typed contract rather than a
+                // reflected private field of one of them (EDX-03).
+                _collector.RegisterSystems(Profiling.SystemTimingSources.All());
             }
             catch (Exception ex)
             {
@@ -1040,32 +1015,11 @@ namespace Strada.Core.Editor.Windows
             }
         }
 
-        private UpdatePhase ConvertToEditorPhase(ECS.World.UpdatePhase runtimePhase)
-        {
-            return runtimePhase switch
-            {
-                ECS.World.UpdatePhase.Initialization => UpdatePhase.PreUpdate,
-                ECS.World.UpdatePhase.Update => UpdatePhase.Update,
-                ECS.World.UpdatePhase.LateUpdate => UpdatePhase.LateUpdate,
-                ECS.World.UpdatePhase.FixedUpdate => UpdatePhase.FixedUpdate,
-                _ => UpdatePhase.Update
-            };
-        }
-
         private void CollectTimingSamples()
         {
-            if (World.Current == null) return;
-
-            var scheduler = World.Current.SystemScheduler;
-            if (scheduler == null) return;
-
             try
             {
-                var executionTimes = scheduler.LastExecutionTimes;
-                foreach (var kvp in executionTimes)
-                {
-                    _profiler.RecordSample(kvp.Key, kvp.Value);
-                }
+                _collector.Collect(Profiling.SystemTimingSources.All());
             }
             catch (Exception ex)
             {

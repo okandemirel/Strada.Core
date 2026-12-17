@@ -10,6 +10,10 @@ namespace Strada.Core.ECS.Reactive
         private readonly EntityManager _entityManager;
         private readonly bool _ownsEntityManager;
         private readonly Dictionary<Type, object> _reactiveStorages = new(16);
+        // The same storages as a list, so a destroy can walk them by index while an OnRemove
+        // callback registers a new storage: enumerating the dictionary's Values threw on that
+        // mutation and left the entity alive with only some of its components gone (ECS-03).
+        private readonly List<IReactiveStorage> _storageList = new(16);
 
         public EntityManager Entities => _entityManager;
 
@@ -17,6 +21,67 @@ namespace Strada.Core.ECS.Reactive
         {
             _entityManager = new EntityManager();
             _ownsEntityManager = true;
+            Attach();
+        }
+
+        /// <summary>
+        /// Every path that destroys or clears entities goes through the EntityManager — this
+        /// wrapper, the World, a command buffer, a direct call — so that is where the reactive
+        /// storages learn about it. They used to be cleaned only by this wrapper's own
+        /// DestroyEntity; any other path left the reactive components behind, keyed by index,
+        /// for the next entity issued that index to inherit (ECS-02).
+        /// </summary>
+        private void Attach()
+        {
+            _entityManager.EntityDestroying += OnEntityDestroying;
+            _entityManager.Clearing += OnClearing;
+        }
+
+        // How many removal passes a destroy makes before giving up on an OnRemove callback
+        // that re-adds a component every time it is removed.
+        private const int MaxDestroyPasses = 8;
+
+        private void OnEntityDestroying(Entity entity)
+        {
+            // An OnRemove callback can add a component back — to a storage this walk already
+            // passed, or to a storage it creates — and a single pass by index left it behind
+            // for the next entity issued this index. Walk again until a pass removes nothing.
+            for (int pass = 0; pass < MaxDestroyPasses; pass++)
+            {
+                bool removedAny = false;
+                for (int i = 0; i < _storageList.Count; i++)
+                    removedAny |= _storageList[i].Remove(entity.Index);
+                if (!removedAny)
+                    return;
+            }
+
+            // A callback that re-adds on every pass would otherwise leave its component on a
+            // recycled index for the next entity to inherit. The entity is being destroyed;
+            // the component goes, without a notification the callback would only answer again.
+            UnityEngine.Debug.LogError(
+                $"[ReactiveEntityManager] An OnRemove callback keeps re-adding a component to entity {entity.Index} while it is being destroyed; removed without notification after {MaxDestroyPasses} passes.");
+            for (int i = 0; i < _storageList.Count; i++)
+                _storageList[i].RemoveWithoutNotify(entity.Index);
+        }
+
+        private void OnClearing()
+        {
+            // Clear notifies, and a callback may add components back; repeat until a pass
+            // finds every storage empty, then drop whatever a stubborn callback left, silently.
+            for (int pass = 0; pass < MaxDestroyPasses; pass++)
+            {
+                bool any = false;
+                for (int i = 0; i < _storageList.Count; i++)
+                {
+                    if (_storageList[i].Count == 0) continue;
+                    any = true;
+                    _storageList[i].Clear();
+                }
+                if (!any) return;
+            }
+            UnityEngine.Debug.LogError($"[ReactiveEntityManager] An OnRemove callback keeps re-adding components during Clear; cleared without notification after {MaxDestroyPasses} passes.");
+            for (int i = 0; i < _storageList.Count; i++)
+                _storageList[i].ClearWithoutNotify();
         }
 
         /// <summary>
@@ -32,6 +97,7 @@ namespace Strada.Core.ECS.Reactive
         {
             _entityManager = entityManager ?? throw new ArgumentNullException(nameof(entityManager));
             _ownsEntityManager = false;
+            Attach();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -43,30 +109,20 @@ namespace Strada.Core.ECS.Reactive
 
             var newStorage = new ReactiveComponentStorage<T>();
             _reactiveStorages[type] = newStorage;
+            _storageList.Add(newStorage);
             return newStorage;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Entity CreateEntity() => _entityManager.CreateEntity();
 
+        /// <summary>
+        /// Destroys the entity. The reactive components are removed (with their OnRemove
+        /// notifications) by the EntityManager's destroy hook, so this is the same operation
+        /// whichever path destroys the entity; a stale handle is rejected by the manager.
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void DestroyEntity(Entity entity)
-        {
-            // The cleanup loop keys on entity.Index alone, but EntityManager recycles indices, so
-            // a stale handle carries a live index with a dead version. Without this guard the two
-            // halves of the method disagreed about which entity they were operating on: the loop
-            // stripped the reactive components off whichever entity currently holds the index,
-            // while EntityManager.DestroyEntity correctly did nothing.
-            if (!_entityManager.Exists(entity))
-                return;
-
-            foreach (var storage in _reactiveStorages.Values)
-            {
-                if (storage is IReactiveStorage reactive)
-                    reactive.Remove(entity.Index);
-            }
-            _entityManager.DestroyEntity(entity);
-        }
+        public void DestroyEntity(Entity entity) => _entityManager.DestroyEntity(entity);
 
         // Each of these used to take entity.Index and ignore entity.Version, so a stale handle
         // read or wrote the reactive components of whichever entity had since been given that
@@ -147,12 +203,16 @@ namespace Strada.Core.ECS.Reactive
 
         public void Dispose()
         {
+            _entityManager.EntityDestroying -= OnEntityDestroying;
+            _entityManager.Clearing -= OnClearing;
+
             foreach (var storage in _reactiveStorages.Values)
             {
                 if (storage is IDisposable d)
                     d.Dispose();
             }
             _reactiveStorages.Clear();
+            _storageList.Clear();
 
             if (_ownsEntityManager)
                 _entityManager.Dispose();

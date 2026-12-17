@@ -18,7 +18,9 @@ Strada's ECS provides high-performance entity management with SparseSet storage 
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
 using Strada.Core.ECS.Query;
 
 // 1. Create EntityManager
@@ -27,18 +29,21 @@ var entityManager = new EntityManager();
 // 2. Define components (must be unmanaged structs)
 public struct Position : IComponent { public float X, Y, Z; }
 public struct Velocity : IComponent { public float X, Y, Z; }
+public struct Step { public float DeltaTime; }
 
 // 3. Create entities with components
 var entity = entityManager.CreateEntity();
 entityManager.AddComponent(entity, new Position { X = 0, Y = 0, Z = 0 });
 entityManager.AddComponent(entity, new Velocity { X = 1, Y = 0, Z = 0 });
 
-// 4. Query and update
-entityManager.ForEach<Position, Velocity>((int idx, ref Position pos, ref Velocity vel) =>
+// 4. Query and update. deltaTime travels in a state struct passed by ref, so the
+//    lambda captures nothing and the call allocates nothing (see "Passing state").
+var step = new Step { DeltaTime = 0.016f };
+entityManager.ForEach(ref step, static (ref Step s, int idx, ref Position pos, ref Velocity vel) =>
 {
-    pos.X += vel.X * deltaTime;
-    pos.Y += vel.Y * deltaTime;
-    pos.Z += vel.Z * deltaTime;
+    pos.X += vel.X * s.DeltaTime;
+    pos.Y += vel.Y * s.DeltaTime;
+    pos.Z += vel.Z * s.DeltaTime;
 });
 ```
 
@@ -144,6 +149,78 @@ Assert.IsFalse(entityManager.Exists(entity1)); // Version mismatch
 Assert.IsTrue(entityManager.Exists(entity2));
 ```
 
+### Batch Changes
+
+Adding, removing and destroying in bulk has batch forms: by an array of handles, or by
+component (every entity that holds one). A batch leaves the world exactly as the
+per-entity loop would: dead handles and repeats are skipped, the dense order is the same,
+destroyed indices are recycled in the same order. Each storage waits for its jobs once (only
+if the batch changes it), grows at most once and changes structurally once, and nothing is
+allocated once the manager's batch buffer has reached the batch size. With a
+`ReactiveEntityManager` attached, a batch destroy goes entity by entity so every `OnRemove`
+callback still runs.
+
+Creating entities together with their first components has its own form,
+`CreateEntities(entities, components1[, components2])`: the same world as `CreateEntities`
+followed by one `AddComponents` per value array, without the per-entity liveness checks the
+general batch add makes, because the entities were just created.
+
+The by-component forms rely on every member of a storage being a live entity, which holds by
+construction while the members change only through `EntityManager` (its adds check or create
+the entity; a destroy removes the entity from every storage; `Clear` and `RestoreState` empty
+them). With that known, adding a component to an empty storage for every holder of another
+copies the holder's membership in blocks, and removing a component from every holder resets
+the storage without visiting each member, however much the membership changed in between.
+Anything that can put a member in without that check marks the storage, and the next batch over
+it reads the members once (then trusts them again): `ComponentStorage<T>.Add` by bare index
+(which `ComponentStore.RestoreComponentBoxed`, the inspector and `ReactiveComponentStorage` go
+through), and every writable route to the sparse set: `GetSparseSet()`, the set's own `Add` and
+`AddRange`, `GetDenseEntityPtr`, `GetSparsePtr` and `GetEntitySlice`. Strada's own queries and jobs
+read through internal accessors and the read-only pointers (`GetDenseEntityReadOnlyPtr`,
+`GetSparseReadOnlyPtr`), so they mark nothing; code that only reads should use those too. The
+generated 9–16 component queries go through `GetSparseSet()`, so a batch after one of them pays
+the one read. Two things are not seen: a writable pointer or slice kept past a batch call and
+written afterwards, and a copy of the `SparseSet` struct taken before a batch call and written
+through afterwards (its pointers, or its own `Add`, which marks only the copy). Do not write
+through a pointer, slice or set copy obtained before the last structural change or batch call.
+
+The per-entity work of the batches runs in Burst-compiled kernels called on the main thread.
+In the Editor they compile synchronously, so the first batch call of a session can pause while
+Burst compiles them (seconds; longer on a busy machine), and later calls run at full speed.
+Players are compiled ahead of time and do not pause.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Unity.Collections;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Velocity : IComponent { public float X, Y, Z; }
+public struct Frozen : IComponent { }
+
+var entityManager = new EntityManager();
+var entities = new NativeArray<Entity>(1000, Allocator.Temp);
+var positions = new NativeArray<Position>(1000, Allocator.Temp);
+
+entityManager.CreateEntities(entities);
+entityManager.AddComponents(entities, positions);          // one value per entity
+entityManager.AddComponents<Frozen>(entities);             // a zero-size tag: the same value for all
+entityManager.RemoveComponents<Frozen>(entities);
+
+entityManager.AddComponentToAllWith<Position, Frozen>();   // every entity holding Position
+entityManager.RemoveComponentFromAll<Frozen>();
+entityManager.DestroyAllWith<Position>();                  // or DestroyEntities(entities)
+
+var velocities = new NativeArray<Velocity>(1000, Allocator.Temp);
+entityManager.CreateEntities(entities, positions, velocities);   // create and add both, in one batch
+velocities.Dispose();
+
+entities.Dispose();
+positions.Dispose();
+entityManager.Dispose();
+```
+
 ---
 
 ## Queries
@@ -155,18 +232,20 @@ Queries iterate over entities matching component requirements.
 ```csharp
 using Strada.Core.ECS.Query;
 
-// Single component
-entityManager.ForEach<Position>((int entity, ref Position pos) =>
+// Single component. deltaTime goes in as state, so the lambda captures nothing and the
+// call allocates nothing (see "Passing state without allocating" below).
+var step = new Step { DeltaTime = deltaTime };
+entityManager.ForEach(ref step, static (ref Step s, int entity, ref Position pos) =>
 {
-    pos.Y -= 9.8f * deltaTime; // Gravity
+    pos.Y -= 9.8f * s.DeltaTime; // Gravity
 });
 
 // Two components
-entityManager.ForEach<Position, Velocity>((int entity, ref Position pos, ref Velocity vel) =>
+entityManager.ForEach(ref step, static (ref Step s, int entity, ref Position pos, ref Velocity vel) =>
 {
-    pos.X += vel.X * deltaTime;
-    pos.Y += vel.Y * deltaTime;
-    pos.Z += vel.Z * deltaTime;
+    pos.X += vel.X * s.DeltaTime;
+    pos.Y += vel.Y * s.DeltaTime;
+    pos.Z += vel.Z * s.DeltaTime;
 });
 
 // Three components
@@ -177,6 +256,40 @@ entityManager.ForEach<Position, Velocity, Health>((int e, ref Position p, ref Ve
     h.Current -= 1;
 });
 ```
+
+### Passing state without allocating
+
+A lambda that uses a local, a parameter (such as `deltaTime`) or a member of `this` is a
+closure: every call allocates a closure object and a delegate. Run each frame, by every
+system, that is steady garbage. Every `ForEach` (1 to 8 components, on `EntityManager`,
+`SystemBase` and `EntityQuery`) has a state-carrying overload instead: pass the data the
+callback needs as `ref` state, and the lambda captures nothing. Mark it `static` and the
+compiler rejects an accidental capture.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Strada.Core.ECS.Query;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Velocity : IComponent { public float X, Y, Z; }
+public struct Gravity { public float DeltaTime; public float Strength; public int Moved; }
+
+var entityManager = new EntityManager();
+
+var gravity = new Gravity { DeltaTime = 0.016f, Strength = 9.8f };
+entityManager.ForEach(ref gravity, static (ref Gravity g, int entity, ref Position pos, ref Velocity vel) =>
+{
+    vel.Y -= g.Strength * g.DeltaTime;
+    pos.Y += vel.Y * g.DeltaTime;
+    g.Moved++;                    // writes to the state are visible to the caller
+});
+UnityEngine.Debug.Log($"moved {gravity.Moved} entities");
+```
+
+The state is any type; a struct keeps it on the stack. The delegate-only overloads remain,
+and a lambda that captures nothing costs nothing with them either.
 
 ### QueryBuilder
 
@@ -196,11 +309,24 @@ query.ForEach((int entity, ref Position pos, ref Velocity vel) =>
 
 ### Filtered Queries
 
+`Query().Filter<...>()` (1 to 3 components) returns a builder that narrows the match with
+`Also<T>()` (the entity must also have `T`) and `None<T>()` (it must not have `T`):
+
 ```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Strada.Core.ECS.Query;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Dead : IComponent { }
+
+var entityManager = new EntityManager();
+
 // Filter by component presence
 var query = entityManager.Query()
-    .Select<Position>()
-    .Without<Dead>(); // Exclude entities with Dead component
+    .Filter<Position>()
+    .None<Dead>(); // Exclude entities with Dead component
 
 query.ForEach((int e, ref Position p) =>
 {
@@ -217,17 +343,27 @@ Systems encapsulate update logic with automatic query iteration.
 ### Basic System
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
 using Strada.Core.ECS.Systems;
+
+public struct Position : IComponent { public float X, Y, Z; }
+public struct Velocity : IComponent { public float X, Y, Z; }
 
 public class MovementSystem : SystemBase
 {
+    private struct Step { public float Dt; }
+
     protected override void OnUpdate(float deltaTime)
     {
-        ForEach<Position, Velocity>((int e, ref Position p, ref Velocity v) =>
+        // deltaTime goes in through the state: a lambda that captured it would allocate a
+        // closure and a delegate on every update.
+        var step = new Step { Dt = deltaTime };
+        ForEach(ref step, static (ref Step s, int e, ref Position p, ref Velocity v) =>
         {
-            p.X += v.X * deltaTime;
-            p.Y += v.Y * deltaTime;
-            p.Z += v.Z * deltaTime;
+            p.X += v.X * s.Dt;
+            p.Y += v.Y * s.Dt;
+            p.Z += v.Z * s.Dt;
         });
     }
 }
@@ -285,7 +421,9 @@ public class DamageSystem : SystemBase
 {
     protected override void OnUpdate(float deltaTime)
     {
-        // EntityManager, EventBus, and HandleRegistry are available
+        // EntityManager, EventBus, and HandleRegistry are available. Using them from the
+        // lambda captures `this`, which allocates a delegate per call; pass `this` (or what
+        // it needs) as the state of ForEach(ref state, ...) when that matters.
         ForEach<Health, Damage>((int e, ref Health h, ref Damage d) =>
         {
             h.Current -= d.Amount;
@@ -342,6 +480,8 @@ public class SpawnSystem : SystemBase
 Mark systems for automatic discovery:
 
 ```csharp
+using Strada.Core.ECS.Systems;
+using Strada.Core.ECS.World; // UpdatePhase
 using Strada.Core.Modules;
 
 [StradaSystem(
@@ -391,6 +531,15 @@ public struct MoveJob : IJobComponent<Position, Velocity>
     }
 }
 ```
+
+Burst compiles the job wrappers ahead of time in a player only when each closed wrapper
+type is registered with `[assembly: RegisterGenericJobType(...)]`. Strada's source
+generator emits those registrations for every non-generic `IJobComponent` struct that
+carries its own `[BurstCompile]` and that assembly-level code can name (not a `private`
+nested one); a wrapper you registered by hand is not registered twice. A job without
+`[BurstCompile]` is left alone, so it cannot fail a player build. That the generated
+attributes are present is tested; an IL2CPP player build with them has not yet been
+verified, so keep hand-written registrations where a player build depends on them.
 
 ### Scheduling Jobs
 
@@ -491,10 +640,11 @@ entityManager.ForEach<Position, Enemy>((int e, ref Position p, ref Enemy _) =>
 ### 3. Prefer Queries Over Direct Access
 
 ```csharp
-// Good - batch processing
-entityManager.ForEach<Health>((int e, ref Health h) =>
+// Good - batch processing (deltaTime as state: no closure, no allocation)
+var regen = new Step { DeltaTime = deltaTime };
+entityManager.ForEach(ref regen, static (ref Step s, int e, ref Health h) =>
 {
-    h.Current += h.RegenRate * deltaTime;
+    h.Current += h.RegenRate * s.DeltaTime;
 });
 
 // Avoid - individual access in loops
@@ -539,9 +689,23 @@ void OnDestroy()
 ```csharp
 // Entity operations
 Entity CreateEntity()
+void CreateEntities(NativeArray<Entity> entities)
+void CreateEntities<T1>(NativeArray<Entity> entities, NativeArray<T1> components1)
+void CreateEntities<T1, T2>(NativeArray<Entity> entities, NativeArray<T1> components1, NativeArray<T2> components2)
 void DestroyEntity(Entity entity)
+void DestroyEntities(NativeArray<Entity> entities)
+void DestroyAllWith<T>() where T : unmanaged, IComponent
 bool Exists(Entity entity)
 int EntityCount { get; }
+
+// Batch component operations
+void AddComponents<T>(NativeArray<Entity> entities)
+void AddComponents<T>(NativeArray<Entity> entities, T component)
+void AddComponents<T>(NativeArray<Entity> entities, NativeArray<T> components)
+void RemoveComponents<T>(NativeArray<Entity> entities)
+void AddComponentToAllWith<TWith, T>()
+void AddComponentToAllWith<TWith, T>(T component)
+void RemoveComponentFromAll<T>()
 
 // Component operations
 void AddComponent<T>(Entity entity, T component) where T : unmanaged, IComponent
@@ -551,19 +715,24 @@ bool HasComponent<T>(Entity entity) where T : unmanaged, IComponent
 T GetComponent<T>(Entity entity) where T : unmanaged, IComponent
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent
 
-// Queries
-QueryBuilder Query()
 void Clear()
 void Dispose()
+
+// Queries: extension methods in Strada.Core.ECS.Query (EntityManagerQueryExtensions)
+QueryBuilder Query()
+void ForEach<T1, ...>(QueryDelegate<T1, ...> action)                                // 1 to 8 components
+void ForEach<TState, T1, ...>(ref TState state, QueryDelegateWithState<TState, T1, ...> action)
 ```
 
 ### Entity
 
 ```csharp
-public readonly struct Entity
+public readonly struct Entity : IEquatable<Entity>
 {
-    public int Index { get; }
-    public int Version { get; }
+    public readonly int Index;
+    public readonly int Version;
+    public static readonly Entity Null;
+    public bool IsNull { get; }
 }
 ```
 
@@ -580,10 +749,14 @@ protected virtual void OnInitialize() { }
 protected abstract void OnUpdate(float deltaTime);
 protected virtual void OnDispose() { }
 
-// Query helpers
+// Query helpers (1 to 8 components)
 protected void ForEach<T1>(QueryDelegate<T1> action);
 protected void ForEach<T1, T2>(QueryDelegate<T1, T2> action);
 protected void ForEach<T1, T2, T3>(QueryDelegate<T1, T2, T3> action);
+// State-carrying: no closure, no allocation
+protected void ForEach<TState, T1>(ref TState state, QueryDelegateWithState<TState, T1> action);
+protected void ForEach<TState, T1, T2>(ref TState state, QueryDelegateWithState<TState, T1, T2> action);
+protected void ForEach<TState, T1, T2, T3>(ref TState state, QueryDelegateWithState<TState, T1, T2, T3> action);
 
 // Entity operations
 protected Entity CreateEntity();

@@ -26,8 +26,9 @@ namespace Strada.Core.Play
     ///       [-stradaPlaythroughBootDeadline 30] [-stradaCaptureDir /tmp/out]
     /// Writes the record (same field names as the editor test, plus medium
     /// "player"), captures a screenshot every 15 frames when a capture dir is
-    /// given, and quits: exit 0 when every requested session reached an
-    /// outcome, 30 otherwise.
+    /// given, and quits with the code <see cref="PlaythroughVerdict"/> decides:
+    /// 0 when every requested session started and (if required) reached an
+    /// outcome, 31 when a session was refused, 30 otherwise.
     /// </summary>
     public sealed class PlayerPlaythroughRunner : MonoBehaviour
     {
@@ -53,6 +54,13 @@ namespace Strada.Core.Play
             public int playFrames;
             public float worstFrameMs;
             public int sessionCount = -1;
+            /// <summary>How many sessions -stradaPlaythroughSessions asked for.</summary>
+            public int requestedSessions;
+            /// <summary>Requested sessions this run did not play because of the per-run limit (exit 32).</summary>
+            public int sessionsBeyondLimit;
+            /// <summary>Why the process exited as it did: "ok", "no-session", "start-rejected", "identity-mismatch", "play-exception", "no-outcome", "session-limit", or "no-driver"/"no-bootstrap"/"aborted" when play never finished.</summary>
+            public string exitReason = "";
+            public int exitCode = -1;
             public List<SessionRecord> sessions = new List<SessionRecord>();
             public List<string> errors = new List<string>();
             public RuntimeDump runtime;
@@ -95,7 +103,8 @@ namespace Strada.Core.Play
                 foreach (var root in scene.GetRootGameObjects())
                 {
                     names.Add(root.name);
-                    if (names.Count >= 60) break;
+                    if (names.Count >= 60)
+                        break;
                 }
                 names.Sort(StringComparer.Ordinal);
                 var renderers = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None).Length;
@@ -104,7 +113,8 @@ namespace Strada.Core.Play
                 {
                     // FNV-1a: short, stable, and no dependency on a hash library.
                     var hash = 2166136261u;
-                    for (var i = 0; i < text.Length; i++) { hash ^= text[i]; hash *= 16777619u; }
+                    for (var i = 0; i < text.Length; i++)
+                    { hash ^= text[i]; hash *= 16777619u; }
                     return hash.ToString("x8") + "-" + names.Count.ToString() + "-" + renderers.ToString();
                 }
             }
@@ -127,34 +137,43 @@ namespace Strada.Core.Play
                     var sr = r as SpriteRenderer;
                     if (sr != null)
                     {
-                        d.spriteRenderers++; d.worldRenderers++;
+                        d.spriteRenderers++;
+                        d.worldRenderers++;
                         var name = sr.sprite != null ? sr.sprite.name : null;
-                        if (!string.IsNullOrEmpty(name) && seenSprites.Add(name) && d.sprites.Count < 40) d.sprites.Add(name);
+                        if (!string.IsNullOrEmpty(name) && seenSprites.Add(name) && d.sprites.Count < 40)
+                            d.sprites.Add(name);
                         continue;
                     }
                     if (r is MeshRenderer || r is SkinnedMeshRenderer)
                     {
-                        d.meshRenderers++; d.worldRenderers++;
+                        d.meshRenderers++;
+                        d.worldRenderers++;
                         Mesh mesh = null;
                         var smr = r as SkinnedMeshRenderer;
-                        if (smr != null) mesh = smr.sharedMesh;
-                        else { var mf = r.GetComponent<MeshFilter>(); if (mf != null) mesh = mf.sharedMesh; }
+                        if (smr != null)
+                            mesh = smr.sharedMesh;
+                        else
+                        { var mf = r.GetComponent<MeshFilter>(); if (mf != null) mesh = mf.sharedMesh; }
                         var mname = mesh != null ? mesh.name : null;
                         if (!string.IsNullOrEmpty(mname))
                         {
-                            if (mname == "Cube" || mname == "Sphere" || mname == "Capsule" || mname == "Cylinder" || mname == "Plane" || mname == "Quad") d.primitiveMeshes++;
-                            if (seenMeshes.Add(mname) && d.meshes.Count < 40) d.meshes.Add(mname);
+                            if (mname == "Cube" || mname == "Sphere" || mname == "Capsule" || mname == "Cylinder" || mname == "Plane" || mname == "Quad")
+                                d.primitiveMeshes++;
+                            if (seenMeshes.Add(mname) && d.meshes.Count < 40)
+                                d.meshes.Add(mname);
                         }
                         continue;
                     }
-                    if (r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) d.worldRenderers++;
+                    if (r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer)
+                        d.worldRenderers++;
                 }
                 d.canvases = UnityEngine.Object.FindObjectsByType<Canvas>(FindObjectsSortMode.None).Length;
                 d.particleSystems = UnityEngine.Object.FindObjectsByType<ParticleSystem>(FindObjectsSortMode.None).Length;
                 foreach (var a in UnityEngine.Object.FindObjectsByType<AudioSource>(FindObjectsSortMode.None))
                 {
                     d.audioSources++;
-                    if (a.isPlaying) d.audioPlaying++;
+                    if (a.isPlaying)
+                        d.audioPlaying++;
                 }
             }
             catch (Exception) { /* a dump that fails leaves zeros; the frames still speak */ }
@@ -172,6 +191,8 @@ namespace Strada.Core.Play
             public bool reachedOutcome;
             public float seconds;
             public string lastPhase = "";
+            /// <summary>Exceptions the driver's Act threw during this session; any fails the run (exit 30).</summary>
+            public int playErrors;
             /// <summary>The index this run ASKED for (the first session is 1).</summary>
             public int requestedIndex;
             /// <summary>
@@ -226,7 +247,7 @@ namespace Strada.Core.Play
         // screenshot is a small PNG.
         const int MaxFrames = MaxSessionsPerRun * MaxFramesPerSession + 8;
         const int FramesBetweenCaptures = 15;
-        const int MaxSessionsPerRun = 12;
+        const int MaxSessionsPerRun = PlaythroughVerdict.MaxSessionsPerRun;
         /// <summary>
         /// Frames reserved for EACH session.
         ///
@@ -239,14 +260,24 @@ namespace Strada.Core.Play
         const int MaxFramesPerSession = 12;
 
         /// <summary>The session a capture belongs to, and how many it has had.</summary>
-        int capturingSession;
-        int sessionFrames;
+        int _capturingSession;
+        int _sessionFrames;
+
+        /// <summary>Where the arguments come from; a test substitutes its own.</summary>
+        internal static Func<string[]> CommandLine = Environment.GetCommandLineArgs;
+
+        /// <summary>How the player is quit; a test substitutes its own so play mode survives.</summary>
+        internal static Action<int> Quit = Application.Quit;
+
+        /// <summary>The record being written, for a test that drives the runner in play mode.</summary>
+        internal Record Current => _record;
 
         static string Arg(string name)
         {
-            var args = Environment.GetCommandLineArgs();
+            var args = CommandLine();
             for (var i = 0; i + 1 < args.Length; i++)
-                if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+                if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase))
+                    return args[i + 1];
             return null;
         }
 
@@ -259,67 +290,68 @@ namespace Strada.Core.Play
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         static void Arm()
         {
-            if (Application.isEditor) return;
+            if (Application.isEditor)
+                return;
             var jsonPath = Arg("-stradaPlaythrough");
-            if (string.IsNullOrEmpty(jsonPath)) return;
+            if (string.IsNullOrEmpty(jsonPath))
+                return;
+            Launch(jsonPath);
+        }
+
+        /// <summary>Creates the runner object; it starts on its first frame and quits the player when done.</summary>
+        internal static PlayerPlaythroughRunner Launch(string jsonPath)
+        {
             var go = new GameObject("Strada.PlayerPlaythroughRunner");
             go.hideFlags = HideFlags.HideAndDontSave;
             DontDestroyOnLoad(go);
-            go.AddComponent<PlayerPlaythroughRunner>().jsonPath = jsonPath;
+            var runner = go.AddComponent<PlayerPlaythroughRunner>();
+            runner._jsonPath = jsonPath;
+            return runner;
         }
 
-        string jsonPath;
-        readonly Record record = new Record();
+        string _jsonPath;
+        readonly Record _record = new Record();
 
         void Start()
         {
             StartCoroutine(Run());
         }
 
-        static List<int> SessionIndices(string spec, int defaultIndex, int catalogCount)
-        {
-            var result = new List<int>();
-            if (string.IsNullOrEmpty(spec)) { result.Add(defaultIndex); return result; }
-            spec = spec.Trim().ToLowerInvariant();
-            if (spec == "all")
-            {
-                if (catalogCount <= 0) { result.Add(defaultIndex); return result; }
-                for (var i = 1; i <= Math.Min(catalogCount, MaxSessionsPerRun); i++) result.Add(i);
-                return result;
-            }
-            foreach (var part in spec.Split(','))
-            {
-                var range = part.Trim().Split('-');
-                int a, b;
-                if (range.Length == 2 && int.TryParse(range[0], out a) && int.TryParse(range[1], out b))
-                {
-                    for (var i = a; i <= b && result.Count < MaxSessionsPerRun; i++) result.Add(i);
-                }
-                else if (int.TryParse(part.Trim(), out a) && result.Count < MaxSessionsPerRun) result.Add(a);
-            }
-            if (result.Count == 0) result.Add(defaultIndex);
-            return result;
-        }
-
         static string Phase(IPlaythroughDriver driver)
         {
-            try { return driver.Phase ?? ""; } catch { return ""; }
+            try
+            { return driver.Phase ?? ""; }
+            catch { return ""; }
         }
 
         void Mirror(SessionRecord s)
         {
-            record.session = s.index;
-            record.startAccepted = s.startAccepted;
-            record.actions = s.actions;
-            record.outcome = s.outcome;
-            record.reachedOutcome = s.reachedOutcome;
-            record.phasesSeen = s.phasesSeen;
+            _record.session = s.index;
+            _record.startAccepted = s.startAccepted;
+            _record.actions = s.actions;
+            _record.outcome = s.outcome;
+            _record.reachedOutcome = s.reachedOutcome;
+            _record.phasesSeen = s.phasesSeen;
+        }
+
+        // GameBootstrapper.Services is published as soon as the container is built, while the
+        // modules are still initializing, so it no longer means "booted". A failed bootstrap
+        // clears it again, so this stays false for one.
+        static bool BootstrapFinished()
+        {
+            if (GameBootstrapper.Services == null)
+                return false;
+            var bootstrapper = UnityEngine.Object.FindFirstObjectByType<GameBootstrapper>();
+            return bootstrapper != null && bootstrapper.IsInitialized;
         }
 
         IEnumerator Run()
         {
             var started = Time.realtimeSinceStartup;
             var captureDir = Arg("-stradaCaptureDir");
+            // An empty value means no captures; CreateDirectory("") threw and aborted the run (M04-08).
+            if (string.IsNullOrEmpty(captureDir))
+                captureDir = null;
             var maxActions = ArgInt("-stradaPlaythroughMaxActions", 60);
             // DOES THE DOCUMENT REQUIRE A SESSION TO END? An endless or
             // sandbox session that stays interactive is behaving as designed,
@@ -328,26 +360,28 @@ namespace Strada.Core.Play
             var outcomeRequired = ArgInt("-stradaPlaythroughOutcomeRequired", 0) == 1;
             var deadlineSeconds = ArgInt("-stradaPlaythroughDeadline", 45);
             var bootSeconds = ArgInt("-stradaPlaythroughBootDeadline", 30);
-            record.session = ArgInt("-stradaPlaythroughSession", 1);
-            record.scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
-            record.targetFrameRate = Application.targetFrameRate;
-            record.vSyncCount = QualitySettings.vSyncCount;
-            record.screenWidth = Screen.width;
-            record.screenHeight = Screen.height;
+            _record.session = ArgInt("-stradaPlaythroughSession", 1);
+            _record.scene = UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
+            _record.targetFrameRate = Application.targetFrameRate;
+            _record.vSyncCount = QualitySettings.vSyncCount;
+            _record.screenWidth = Screen.width;
+            _record.screenHeight = Screen.height;
             Application.LogCallback watch = (condition, stackTrace, type) =>
             {
-                if ((type == LogType.Error || type == LogType.Exception || type == LogType.Assert) && record.errors.Count < 20)
-                    record.errors.Add("[" + type + "] " + condition);
+                if ((type == LogType.Error || type == LogType.Exception || type == LogType.Assert) && _record.errors.Count < 20)
+                    _record.errors.Add("[" + type + "] " + condition);
             };
             Application.logMessageReceived += watch;
             var exitCode = 30;
             try
             {
                 var bootDeadline = started + bootSeconds;
-                while (Time.realtimeSinceStartup < bootDeadline && GameBootstrapper.Services == null) yield return null;
-                if (GameBootstrapper.Services == null)
+                while (Time.realtimeSinceStartup < bootDeadline && !BootstrapFinished())
+                    yield return null;
+                if (!BootstrapFinished())
                 {
-                    record.missing = "GameBootstrapper.Services stayed null for " + bootSeconds + " s — the entry scene holds no GameBootstrapper, or its config is unassigned, or a module threw while starting";
+                    _record.missing = "GameBootstrapper.Services stayed null for " + bootSeconds + " s — the entry scene holds no GameBootstrapper, or its config is unassigned, or a module threw while starting";
+                    _record.exitReason = "no-bootstrap";
                     yield break;
                 }
                 // FROM THE PROCESS'S OWN START, not from the moment this
@@ -359,46 +393,59 @@ namespace Strada.Core.Play
                 // `Time.realtimeSinceStartup` is measured from application
                 // launch, which is what a cold-boot requirement means; the
                 // runner's own arming time stays the play-loop's origin.
-                record.bootSeconds = Time.realtimeSinceStartup;
+                _record.bootSeconds = Time.realtimeSinceStartup;
 
                 IPlaythroughDriver driver = null;
                 var serviceDeadline = Time.realtimeSinceStartup + 10f;
                 while (Time.realtimeSinceStartup < serviceDeadline && driver == null)
                 {
-                    try { GameBootstrapper.Services.TryGet(out driver); } catch { driver = null; }
-                    if (driver == null) yield return null;
+                    try
+                    { GameBootstrapper.Services.TryGet(out driver); }
+                    catch { driver = null; }
+                    if (driver == null)
+                        yield return null;
                 }
                 if (driver == null)
                 {
-                    record.missing = "the game registers no " + record.driverType + " — it cannot be played by the framework";
+                    _record.missing = "the game registers no " + _record.driverType + " — it cannot be played by the framework";
+                    _record.exitReason = "no-driver";
                     yield break;
                 }
                 var idleDeadline = Time.realtimeSinceStartup + 2f;
-                while (Time.realtimeSinceStartup < idleDeadline) yield return null;
-                record.phaseAfterBoot = Phase(driver);
-                try { record.autoStarted = driver.IsSessionActive; } catch { record.autoStarted = false; }
+                while (Time.realtimeSinceStartup < idleDeadline)
+                    yield return null;
+                _record.phaseAfterBoot = Phase(driver);
+                try
+                { _record.autoStarted = driver.IsSessionActive; }
+                catch { _record.autoStarted = false; }
                 ISessionCatalog catalog = null;
-                try { GameBootstrapper.Services.TryGet(out catalog); } catch { catalog = null; }
+                try
+                { GameBootstrapper.Services.TryGet(out catalog); }
+                catch { catalog = null; }
                 if (catalog != null)
                 {
-                    try { record.sessionCount = catalog.SessionCount; }
-                    catch (Exception e) { if (record.errors.Count < 20) record.errors.Add("[SessionCount] " + e.GetType().Name + ": " + e.Message); }
+                    try
+                    { _record.sessionCount = catalog.SessionCount; }
+                    catch (Exception e) { if (_record.errors.Count < 20) _record.errors.Add("[SessionCount] " + e.GetType().Name + ": " + e.Message); }
                 }
-                if (captureDir != null) Directory.CreateDirectory(captureDir);
+                if (captureDir != null)
+                    Directory.CreateDirectory(captureDir);
                 Capture(captureDir);
 
-                var indices = SessionIndices(Arg("-stradaPlaythroughSessions"), record.session, record.sessionCount);
+                // Past the per-run limit the rest are counted, recorded and fail the run (exit 32);
+                // they used to be dropped without a trace (M04-09).
+                var indices = PlaythroughSessions.Parse(Arg("-stradaPlaythroughSessions"), _record.session, _record.sessionCount, MaxSessionsPerRun, out _record.requestedSessions);
+                _record.sessionsBeyondLimit = _record.requestedSessions - indices.Count;
                 var frame = 0;
                 var wallPlaySeconds = 0f;
-                var allEnded = true;
                 for (var si = 0; si < indices.Count; si++)
                 {
                     var s = new SessionRecord { index = indices[si], requestedIndex = indices[si] };
-                    record.sessions.Add(s);
+                    _record.sessions.Add(s);
                     // THIS session's own capture budget and name (AG#6).
-                    capturingSession = s.index;
-                    sessionFrames = 0;
-                    if (si == 0 && record.autoStarted)
+                    _capturingSession = s.index;
+                    _sessionFrames = 0;
+                    if (si == 0 && _record.autoStarted)
                     {
                         // ADOPTING WHAT THE GAME ALREADY STARTED. Which session
                         // that is, only the game can say: without
@@ -407,37 +454,46 @@ namespace Strada.Core.Play
                         // level 7 (Codex 2026-09-12 X).
                         s.startAccepted = true;
                         IActiveSession active = null;
-                        try { GameBootstrapper.Services.TryGet(out active); } catch { active = null; }
+                        try
+                        { GameBootstrapper.Services.TryGet(out active); }
+                        catch { active = null; }
                         var observed = 0;
                         if (active != null)
                         {
-                            try { observed = active.ActiveSession; }
-                            catch (Exception e) { if (record.errors.Count < 20) record.errors.Add("[ActiveSession] " + e.GetType().Name + ": " + e.Message); }
+                            try
+                            { observed = active.ActiveSession; }
+                            catch (Exception e) { if (_record.errors.Count < 20) _record.errors.Add("[ActiveSession] " + e.GetType().Name + ": " + e.Message); }
                         }
-                        s.observedIndex = active != null ? observed : -1;
                         // A PRESENT SERVICE REPORTING ZERO means NO session is
                         // running — the contract says so — and reading that as
                         // "cannot tell" verified the session we hoped for (Codex
-                        // 2026-09-12 AA#3). Only a game that registers no identity
-                        // service keeps the benefit of the doubt.
+                        // 2026-09-12 AA#3). The rules live in PlaythroughIdentity.
                         s.contentFingerprint = ContentFingerprint();
-                        s.identityVerified = observed == s.requestedIndex;
-                        s.identitySource = s.identityVerified ? "active-session" : "unverified";
-                        if (observed > 0) s.index = observed;
+                        var adoptedJudgement = PlaythroughIdentity.Judge(adopted: true, servicePresent: active != null, s.requestedIndex, observed, timedOut: false, deadlineSeconds);
+                        s.observedIndex = adoptedJudgement.ObservedIndex;
+                        s.identityVerified = adoptedJudgement.Verified;
+                        s.identitySource = adoptedJudgement.Source;
+                        s.index = adoptedJudgement.EffectiveIndex;
                     }
                     else
                     {
-                        if (si > 0) for (var settle = 0; settle < 5; settle++) yield return null;
-                        try { s.startAccepted = driver.StartSession(s.index); }
+                        if (si > 0)
+                            for (var settle = 0; settle < 5; settle++)
+                                yield return null;
+                        try
+                        { s.startAccepted = driver.StartSession(s.index); }
                         catch (Exception e)
                         {
                             s.startAccepted = false;
-                            if (record.errors.Count < 20) record.errors.Add("[StartSession " + s.index + "] " + e.GetType().Name + ": " + e.Message);
+                            if (_record.errors.Count < 20)
+                                _record.errors.Add("[StartSession " + s.index + "] " + e.GetType().Name + ": " + e.Message);
                         }
                     }
-                    if (si == 0) Mirror(s);
+                    if (si == 0)
+                        Mirror(s);
                     yield return null;
-                    if (!s.startAccepted) { s.outcome = "None"; if (si == 0) Mirror(s); allEnded = false; break; }
+                    if (!s.startAccepted)
+                    { s.outcome = "None"; if (si == 0) Mirror(s); break; }
                     // THE SESSION'S OWN ALLOWANCE, from the moment it was
                     // accepted: waiting for identity and playing share ONE
                     // budget — the one the document stated. A separate
@@ -453,10 +509,13 @@ namespace Strada.Core.Play
                     // (Codex 2026-09-12 Z#6). A game that registers no
                     // IActiveSession cannot be checked, so its own acceptance
                     // stands; one that contradicts the request is believed.
-                    if (!(si == 0 && record.autoStarted))
+                    if (!(si == 0 && _record.autoStarted))
                     {
                         IActiveSession activeNow = null;
-                        try { GameBootstrapper.Services.TryGet(out activeNow); } catch { activeNow = null; }
+                        var readyTimedOut = false;
+                        try
+                        { GameBootstrapper.Services.TryGet(out activeNow); }
+                        catch { activeNow = null; }
                         var running = 0;
                         if (activeNow != null)
                         {
@@ -468,39 +527,38 @@ namespace Strada.Core.Play
                             // AG#4). The requested session is waited for
                             // within the session's own allowance; anything
                             // else is believed at once.
-                            var readyTimedOut = false;
                             while (true)
                             {
-                                try { running = activeNow.ActiveSession; }
-                                catch (Exception e) { if (record.errors.Count < 20) record.errors.Add("[ActiveSession] " + e.GetType().Name + ": " + e.Message); break; }
-                                if (running == s.requestedIndex) break;
-                                if (running != 0) break; // a DIFFERENT session is running: that is the answer
-                                if (Time.realtimeSinceStartup >= sessionDeadline) { readyTimedOut = true; break; }
+                                try
+                                { running = activeNow.ActiveSession; }
+                                catch (Exception e) { if (_record.errors.Count < 20) _record.errors.Add("[ActiveSession] " + e.GetType().Name + ": " + e.Message); break; }
+                                if (PlaythroughIdentity.Settled(s.requestedIndex, running))
+                                    break;
+                                if (Time.realtimeSinceStartup >= sessionDeadline)
+                                { readyTimedOut = true; break; }
                                 yield return null;
                             }
                             // WHY it is unverified: never became active, as
                             // opposed to a different session running. The two
                             // were one flag (AI#4).
-                            if (readyTimedOut && record.errors.Count < 20)
-                            {
-                                record.errors.Add("[ActiveSession] session " + s.requestedIndex + " never became active within its "
-                                    + deadlineSeconds.ToString("0.#") + " s allowance");
-                            }
                         }
-                        s.observedIndex = activeNow != null ? running : -1;
                         // A PRESENT SERVICE REPORTING ZERO is no session running,
                         // not "cannot tell": accepting it verified a session the
                         // game had not started (Codex 2026-09-12 AA#3). Only a
                         // game with no identity service keeps its own acceptance.
+                        // The rules live in PlaythroughIdentity, where they are
+                        // tested without a player.
                         // WHAT THE RUNNER ITSELF SEES of the loaded content
                         // (AG#1): the game's own identity claim is checked
                         // against nothing else, and this is something else.
                         s.contentFingerprint = ContentFingerprint();
-                        s.identityVerified = activeNow == null || running == s.requestedIndex;
-                        s.identitySource = activeNow == null
-                            ? "start-acceptance"
-                            : (s.identityVerified ? "active-session" : "unverified");
-                        if (running > 0) s.index = running;
+                        var judgement = PlaythroughIdentity.Judge(adopted: false, servicePresent: activeNow != null, s.requestedIndex, running, readyTimedOut, deadlineSeconds);
+                        if (judgement.Error != null && _record.errors.Count < 20)
+                            _record.errors.Add(judgement.Error);
+                        s.observedIndex = judgement.ObservedIndex;
+                        s.identityVerified = judgement.Verified;
+                        s.identitySource = judgement.Source;
+                        s.index = judgement.EffectiveIndex;
                     }
 
                     var playDeadline = sessionDeadline;
@@ -512,15 +570,19 @@ namespace Strada.Core.Play
                         if (!skipDelta)
                         {
                             var ms = Time.unscaledDeltaTime * 1000f;
-                            record.playFrames++;
-                            record.playSeconds += Time.unscaledDeltaTime;
-                            if (ms > record.worstFrameMs) record.worstFrameMs = ms;
+                            _record.playFrames++;
+                            _record.playSeconds += Time.unscaledDeltaTime;
+                            if (ms > _record.worstFrameMs)
+                                _record.worstFrameMs = ms;
                         }
                         skipDelta = false;
                         var phase = Phase(driver);
-                        if (phase != last) { s.phasesSeen.Add(phase); last = phase; }
+                        if (phase != last)
+                        { s.phasesSeen.Add(phase); last = phase; }
                         PlaythroughOutcome outcome;
-                        try { outcome = driver.Outcome; } catch { outcome = PlaythroughOutcome.None; }
+                        try
+                        { outcome = driver.Outcome; }
+                        catch { outcome = PlaythroughOutcome.None; }
                         if (outcome != PlaythroughOutcome.None)
                         {
                             s.outcome = outcome.ToString();
@@ -529,8 +591,14 @@ namespace Strada.Core.Play
                         }
                         if (s.actions < maxActions)
                         {
-                            try { if (driver.Act()) s.actions++; }
-                            catch (Exception e) { if (record.errors.Count < 20) record.errors.Add("[Act] " + e.GetType().Name + ": " + e.Message); }
+                            try
+                            { if (driver.Act()) s.actions++; }
+                            catch (Exception e)
+                            {
+                                s.playErrors++;
+                                if (_record.errors.Count < 20)
+                                    _record.errors.Add("[Act] " + e.GetType().Name + ": " + e.Message);
+                            }
                         }
                         // THE CAPTURE HAPPENS BEFORE THE YIELD whose delta it
                         // distorts. Capturing after the yield stalled the frame
@@ -548,63 +616,96 @@ namespace Strada.Core.Play
                     s.seconds = Time.realtimeSinceStartup - playStarted;
                     wallPlaySeconds += s.seconds;
                     s.lastPhase = last;
-                    if (!s.reachedOutcome) { s.outcome = "None"; allEnded = false; }
-                    if (si == 0) Mirror(s);
+                    if (!s.reachedOutcome)
+                        s.outcome = "None";
+                    if (si == 0)
+                        Mirror(s);
                     // AN END-OF-SESSION FRAME, always: a session whose budget
                     // was spent mid-play still shows how it ENDED (AG#6).
-                    sessionFrames = 0;
+                    _sessionFrames = 0;
                     Capture(captureDir);
                     // A SESSION THAT DID NOT END stops the run only when an
                     // outcome was required: otherwise the next session is
                     // still owed its turn (AH#1).
-                    if (!s.reachedOutcome && outcomeRequired) break;
+                    if (!s.reachedOutcome && outcomeRequired)
+                        break;
                 }
-                if (record.playFrames == 0) record.playSeconds = wallPlaySeconds;
-                record.runtime = DumpRuntime();
+                if (_record.playFrames == 0)
+                    _record.playSeconds = wallPlaySeconds;
+                _record.runtime = DumpRuntime();
                 Capture(captureDir);
                 // Screenshots are written asynchronously at the end of a frame.
                 yield return null;
                 yield return null;
-                if (record.sessions.Count > 0 && (allEnded || !outcomeRequired)) exitCode = 0;
+                // THE VERDICT IS NOT "ENDED OR NOT REQUIRED TO". That expression
+                // let a session the game REFUSED to start exit 0 whenever no
+                // outcome was demanded — the default — and a CI layer reading
+                // the code took an unplayable build for a played one. Starting
+                // and ending are separate questions; PlaythroughVerdict asks
+                // them in order.
+                // A session the game started on its own was asked for only if the command line
+                // named one; otherwise the default index is a guess, not a request.
+                var sessionNamed = Arg("-stradaPlaythroughSession") != null || Arg("-stradaPlaythroughSessions") != null;
+                var results = new SessionResult[_record.sessions.Count];
+                for (var i = 0; i < results.Length; i++)
+                {
+                    var r = _record.sessions[i];
+                    // The game answered (observedIndex is not -1) and did not confirm the session
+                    // asked for: a different one ran, or none within the allowance (M10-19).
+                    var adopted = i == 0 && _record.autoStarted;
+                    var identityMismatch = r.startAccepted && r.observedIndex != -1 && !r.identityVerified
+                        && (!adopted || sessionNamed);
+                    results[i] = new SessionResult(r.index, r.startAccepted, r.reachedOutcome, identityMismatch, r.playErrors);
+                }
+                exitCode = PlaythroughVerdict.Decide(results, outcomeRequired, _record.sessionsBeyondLimit, out _record.exitReason);
             }
             finally
             {
-                record.elapsedSeconds = Time.realtimeSinceStartup - started;
+                // The reason is written where the failure is seen; an empty one here means
+                // the coroutine left the try block some other way — an exception in play.
+                if (_record.exitReason.Length == 0)
+                    _record.exitReason = "aborted";
+                _record.exitCode = exitCode;
+                _record.elapsedSeconds = Time.realtimeSinceStartup - started;
                 Application.logMessageReceived -= watch;
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(jsonPath));
-                    File.WriteAllText(jsonPath, JsonUtility.ToJson(record, true));
-                }
-                catch (Exception e) { Debug.LogWarning("player play-through record not written: " + e.Message); }
+                // The record is the run's only output: a bare file name goes to the working
+                // directory, and a record that cannot be written turns success into 33 (M04-08).
+                string writeError;
+                var written = PlaythroughRecordFile.TryWrite(_jsonPath, JsonUtility.ToJson(_record, true), out writeError);
+                if (!written)
+                    Debug.LogWarning("player play-through record not written: " + writeError);
+                exitCode = PlaythroughVerdict.AfterRecordWrite(exitCode, written);
                 // QUIT ON EVERY EXIT. `yield break` above — no bootstrap
                 // services, no registered driver — runs this block and then
                 // ends the iterator, so the player never quit and the tool
                 // waited out its whole timeout before killing it (Codex
                 // 2026-09-12 X).
-                Application.Quit(exitCode);
+                Quit(exitCode);
             }
         }
 
         /// <summary>Takes a screenshot; false when nothing was captured (no directory, or the frame budget is spent).</summary>
         bool Capture(string dir)
         {
-            if (dir == null || record.framesCaptured >= MaxFrames) return false;
+            if (dir == null || _record.framesCaptured >= MaxFrames)
+                return false;
             // EACH SESSION KEEPS ITS OWN BUDGET (Codex 2026-09-13 AG#6).
-            if (capturingSession > 0 && sessionFrames >= MaxFramesPerSession) return false;
+            if (_capturingSession > 0 && _sessionFrames >= MaxFramesPerSession)
+                return false;
             try
             {
-                var name = capturingSession > 0
-                    ? "frame_s" + capturingSession.ToString("D2") + "_" + record.framesCaptured.ToString("D5") + ".png"
-                    : "frame_" + record.framesCaptured.ToString("D5") + ".png";
+                var name = _capturingSession > 0
+                    ? "frame_s" + _capturingSession.ToString("D2") + "_" + _record.framesCaptured.ToString("D5") + ".png"
+                    : "frame_" + _record.framesCaptured.ToString("D5") + ".png";
                 ScreenCapture.CaptureScreenshot(Path.Combine(dir, name));
-                record.framesCaptured++;
-                sessionFrames++;
+                _record.framesCaptured++;
+                _sessionFrames++;
                 return true;
             }
             catch (Exception e)
             {
-                if (record.errors.Count < 20) record.errors.Add("[Capture] " + e.GetType().Name + ": " + e.Message);
+                if (_record.errors.Count < 20)
+                    _record.errors.Add("[Capture] " + e.GetType().Name + ": " + e.Message);
                 return false;
             }
         }

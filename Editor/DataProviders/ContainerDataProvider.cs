@@ -110,6 +110,7 @@ namespace Strada.Core.Editor.DataProviders
                 var lifetimesField = containerType.GetField("_lifetimes", flags);
                 var singletonsField = containerType.GetField("_singletons", flags);
                 var registeredCountField = containerType.GetField("_registeredCount", flags);
+                var implementationTypesField = containerType.GetField("_registeredImplementationTypes", flags);
 
                 if (registeredTypesField == null || lifetimesField == null)
                 {
@@ -121,6 +122,10 @@ namespace Strada.Core.Editor.DataProviders
                 var lifetimes = (Lifetime[])lifetimesField.GetValue(fastContainer);
                 var singletons = (object[])singletonsField?.GetValue(fastContainer);
                 var registeredCount = (int)registeredCountField.GetValue(fastContainer);
+                // The implementation each service was registered with — known from build time,
+                // instance or not. Reading it only off a live singleton left every other
+                // interface binding with an empty dependency list (A-08).
+                var implementationTypes = implementationTypesField?.GetValue(fastContainer) as Type[];
 
                 for (int i = 0; i < registeredCount; i++)
                 {
@@ -130,16 +135,21 @@ namespace Strada.Core.Editor.DataProviders
                     var registration = new ServiceRegistrationInfo
                     {
                         ServiceType = serviceType,
-                        ImplementationType = serviceType,
+                        ImplementationType = (implementationTypes != null && i < implementationTypes.Length ? implementationTypes[i] : null) ?? serviceType,
                         Lifetime = lifetimes[i],
-                        HasInstance = singletons != null && singletons[i] != null,
-                        Dependencies = GetConstructorDependencies(serviceType)
+                        HasInstance = singletons != null && singletons[i] != null
                     };
 
                     if (registration.HasInstance)
                     {
                         registration.ImplementationType = singletons[i].GetType();
                     }
+
+                    // Dependencies come from the implementation's constructor. Asking the
+                    // service type gave an empty list for every interface binding, so the
+                    // graph showed those services as having no dependencies at all (A-08);
+                    // for an interface without a live instance they are genuinely unknown.
+                    registration.Dependencies = GetConstructorDependencies(registration.ImplementationType);
 
                     registrations.Add(registration);
                 }

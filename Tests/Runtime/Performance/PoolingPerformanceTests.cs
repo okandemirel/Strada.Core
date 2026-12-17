@@ -1,6 +1,5 @@
 using NUnit.Framework;
 using Strada.Core.Pooling;
-using Unity.PerformanceTesting;
 
 namespace Strada.Core.Tests.Tests.Runtime.Performance
 {
@@ -29,24 +28,21 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             public void OnDespawn() { }
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_10k_PoolSpawnDespawn()
         {
             var pool = new ObjectPool<HeavyPoolable>(() => new HeavyPoolable(), 100);
             pool.Prewarm(100);
             int createdBeforeRun = pool.TotalCreated;
 
-            Measure.Method(() =>
+            Bench.Measure("PoolingPerformanceTests.Benchmark_10k_PoolSpawnDespawn", () =>
             {
                 for (var i = 0; i < 10000; i++)
                 {
                     var obj = pool.Spawn();
                     pool.Despawn(obj);
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             // The pooled leg is only a fair comparison against direct allocation if it really
             // recycles. A pool that quietly constructed a fresh object per Spawn would post
@@ -60,12 +56,12 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.AreEqual(HeavyPoolable.SpawnMarker, reused.Data[0], "Spawn should run OnSpawn");
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_10k_DirectAllocation()
         {
             HeavyPoolable last = null;
 
-            Measure.Method(() =>
+            Bench.Measure("PoolingPerformanceTests.Benchmark_10k_DirectAllocation", () =>
             {
                 for (var i = 0; i < 10000; i++)
                 {
@@ -73,10 +69,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
                     obj.OnSpawn();
                     last = obj;
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             // Roots the allocation so the loop cannot be eliminated as dead, and pins that this
             // leg does the same spawn work the pooled leg does.
@@ -84,7 +77,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             Assert.AreEqual(HeavyPoolable.SpawnMarker, last.Data[0]);
         }
 
-        [Test, Performance]
+        [Test]
         public void Benchmark_PoolRegistry_SpawnByType()
         {
             var registry = new PoolRegistry();
@@ -92,17 +85,14 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             registry.Get<HeavyPoolable>().Prewarm(50);
             int createdBeforeRun = registry.Get<HeavyPoolable>().TotalCreated;
 
-            Measure.Method(() =>
+            Bench.Measure("PoolingPerformanceTests.Benchmark_PoolRegistry_SpawnByType", () =>
             {
                 for (var i = 0; i < 10000; i++)
                 {
                     var obj = registry.Spawn<HeavyPoolable>();
                     registry.Despawn(obj);
                 }
-            })
-            .WarmupCount(3)
-            .MeasurementCount(10)
-            .Run();
+            }, warmup: 3, samples: 10);
 
             Assert.AreEqual(createdBeforeRun, registry.Get<HeavyPoolable>().TotalCreated,
                 "Registry spawn/despawn must recycle rather than construct");

@@ -4,8 +4,8 @@
 
 > **言語**: [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [한국어](README.ko.md)
 
-[![Tests](https://img.shields.io/badge/tests-324%20passing-brightgreen)]()
-[![Unity](https://img.shields.io/badge/Unity-6000.0%2B-blue)]()
+[![Tests](https://img.shields.io/badge/tests-814%20passing-brightgreen)]()
+[![Unity](https://img.shields.io/badge/Unity-6000.3%2B-blue)]()
 [![.NET](https://img.shields.io/badge/.NET-Standard%202.1-purple)]()
 
 Stradaは、エンタープライズグレードの依存性注入とパフォーマンス重視のECSを組み合わせ、クリーンなモジュラーアーキテクチャで包括したフレームワークです。UIの構築には馴染みのあるパターンを使用しつつ、高性能シミュレーションにはECSを活用できます。パラダイムの選択に悩む必要はありません。
@@ -41,20 +41,19 @@ Stradaは、エンタープライズグレードの依存性注入とパフォ�
 - **SparseSetストレージ**: キャッシュフレンドリーなコンポーネントイテレーション（エンティティあたり6〜28ns）
 - **クエリシステム**: `ForEach<T1...T16>()` — 最大8つは手書き、9〜16はソース生成
 - **安全性**: `EntityCommandBuffer` によるイテレーション中の安全な構造変更
-- **並列ジョブ**: Burstコンパイル済みジョブで逐次処理の17倍高速化
+- **並列ジョブ**: Burstコンパイル済み並列ジョブ（以前の「17倍」はマネージドループとBurstジョブの比較だったため撤回し、再計測中）
 - **エンティティリサイクル**: バージョントラッキングによるインデックスの自動再利用
 - **ソース生成**: 9〜16コンポーネント用のコンパイル時クエリ生成
 
 ### メッセージング ([ドキュメント](Documentation~/Messaging.md))
-- **MessageBus**: 配列インデックスディスパッチによる統一コマンド/クエリ/イベントバス（4ns/ディスパッチ）
-- **プールドコマンド**: ICommandオブジェクトの実行と自動プール返却
+- **EventBus**: イベント（パブリッシュ/サブスクライブ）、シグナル（ハンドラ1つ、fire-and-forget）、クエリ（ハンドラ1つ、値を返す）を1つのバスで扱い、配列インデックスディスパッチと非同期版を備える
 - **ゼロアロケーション配信**: 構造体ベースのメッセージ、ボクシングなし
 - **例外分離**: ハンドラの失敗が他のサブスクライバに影響しない
 
 ### Patterns-ECS同期 ([ドキュメント](Documentation~/Sync.md))
 - **イベント駆動統合**: ECSシステムがComponentChangedイベントを発行し、Patternsコントローラがサブスクライブ
-- **EntityMediator**: ECSエンティティとUIビューをバインドし、自動同期とMessageBus統合を実現
-- **双方向フロー**: コントローラがMessageBus経由でECSにコマンドを送信し、イベントを受信
+- **EntityMediator**: ECSエンティティとUIビューをバインドし、自動同期とEventBus統合を実現
+- **双方向フロー**: コントローラがEventBus経由でECSにシグナルを送信し、イベントを受信
 
 ### リアクティブバインディング ([ドキュメント](Documentation~/Sync.md))
 - **ReactiveProperty**: 変更通知付きのオブザーバブルな値
@@ -90,8 +89,15 @@ Unityプロジェクトの `Packages/manifest.json` に以下を追加します�
 または、`Packages/com.strada.core` フォルダを直接プロジェクトにコピーしてください。
 
 **要件：**
-- Unity 6000.0+（Unity 6）
+- Unity 6000.3.22f1 以降（Unity 6）
 - .NET Standard 2.1
+
+**検証済み環境。** `package.json` は最小バージョンを示し、実際にコンパイル・テストしている組み合わせを以下に列挙します。これより古いパッケージバージョンはテストしておらず、動作を保証しません。
+
+| 役割 | Unity | com.unity.burst | com.unity.collections | 場所 |
+|------|-------|-----------------|-----------------------|-------|
+| 最小（package.json） | 6000.3.22f1 | 1.8.24 | 2.5.1 | 開発マシン、全テストスイート |
+| CIホスト | 6000.5.7f1 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`、GitHub Actions（dispatch） |
 
 ---
 
@@ -159,24 +165,29 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### メッセージング
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Communication;
 
 // メッセージを構造体として定義
 public struct PlayerDamaged { public int EntityId; public int Damage; }
 public struct SpawnEnemy { public float X, Y; }
+public struct EnemyCount : IQuery<int> { }
 
-// バスのセットアップ
-var bus = new MessageBus();
+// イベント・シグナル・クエリを1つのバスで
+var bus = new EventBus();
 
-// イベントをサブスクライブ
-bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+// イベント：サブスクライバは何個でも。トークンでこのサブスクリプションを解除
+var token = bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });   // ゼロアロケーション
+token.Dispose();
 
-// イベントを配信（ゼロアロケーション）
-bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });
-
-// コマンドハンドラを登録
-bus.RegisterCommandHandler<SpawnEnemy>(cmd => SpawnEnemyAt(cmd.X, cmd.Y));
+// シグナル：ハンドラはちょうど1つ、fire-and-forget
+bus.RegisterSignalHandler<SpawnEnemy>(s => SpawnEnemyAt(s.X, s.Y));
 bus.Send(new SpawnEnemy { X = 10, Y = 20 });
+
+// クエリ：ハンドラはちょうど1つ、値を返す
+bus.RegisterQueryHandler<EnemyCount, int>(q => 3);
+int enemies = bus.Query<EnemyCount, int>(new EnemyCount());
 ```
 
 ### リアクティブプロパティ
@@ -198,49 +209,39 @@ health.Value = 75; // healthBarが自動的に更新される
 
 ## パフォーマンス
 
-**正直なベンチマーク** — Apple Silicon（Unity 6、Mono）で計測：
+Stradaが競合するフレームワークと同一マシン・同一インターリーブ実行で計測（2026-09-17 20:30）。Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 26.6.2, Editor/Mono, batchmode. Median of 7 interleaved samples after 2 warm-ups per candidate; ns per operation; "alloc" = one operation allocates managed memory in steady state. チェックサムのある行では、サンプルごとに全候補の値が一致することを要求します（チェックサムのない行は ¹ を参照）。手動 `new()`、C# event、素の配列は下限であり競合ではありません。スイートは3回実行し、すべての行の優劣は3回とも同じでした。`Tools/comparative-bench~/`（README参照）で再現でき、主張ごとの詳細は `Documentation~/Benchmarks.md` にあります。
 
-### DIコンテナ
+> **¹ 再計測まで撤回（2026年12月の監査）。** 3つの行で Strada に有利な不均等な処理を計測していました。*child scope* では競合だけが計測区間内で型の登録と子コンテナの構築を行い、*tag add/remove* では Unity Entities を（スイートの他の箇所ではバッチAPIを使っているのに）1エンティティずつ操作させ、*create 100k* では計測区間に全エンティティの破棄も含まれていました。build、scope、churn の行にはまだチェックサムがありません。修正後のスイートの結果で置き換えます。
 
-| 操作 | 時間 | 備考 |
-|------|------|------|
-| 単純なトランジェント | **0.11μs** | 単一クラス、依存関係なし |
-| 4階層の依存チェーン | **0.27μs** | A→B→C→Dの依存チェーン |
-| 広範なサービス（5依存） | **0.42μs** | 5つの注入された依存関係を持つクラス |
-| シングルトンルックアップ | **61ns** | 作成済みシングルトン |
-| スコープドルックアップ | **21ns** | 既存スコープ内 |
-| コンテナビルド（100型） | **0.05ms** | 登録あたり約0.5μs |
-| **手動 `new()` との比較** | **1.56倍** | Unity向けDIの中でトップクラス |
+### メッセージング
+
+| Scenario | C# event | Strada EventBus | MessagePipe | Zenject SignalBus | Strada vs best other |
+|---|---:|---:|---:|---:|---:|
+| Publish struct event, 1 subscriber | 3.7 ns | 10.1 ns | 14.0 ns | 1.02 µs (alloc) | 1.39x faster |
+| Publish struct event, 10 subscribers | 45.6 ns | 40.3 ns | 42.9 ns | 1.83 µs (alloc) | 1.07x faster |
+| Subscribe + unsubscribe churn | 183.6 ns | 477.6 ns | 489.4 ns | 1.46 µs | 1.02x faster |
+
+### 依存性注入
+
+| Scenario | Manual new() | Strada | VContainer | Reflex | Zenject (Extenject) | Strada vs best other |
+|---|---:|---:|---:|---:|---:|---:|
+| Container build, 100 transient registrations (+ first resolve not included) | 100.0 ns | 124.40 µs | 206.50 µs | 79.20 µs | 220.30 µs | 0.64x SLOWER |
+| Container build, 100 types + cold resolve of each | 2.87 µs | 2.74 µs | 3.61 µs | 1.78 µs | 8.00 µs | 0.65x SLOWER |
+| Child scope: create + scoped resolve + dispose | 31.2 ns | 1.06 µs | 5.77 µs | 5.30 µs | 17.02 µs | withdrawn, re-measuring ¹ |
+| Singleton resolve (cached instance) | 6.8 ns | 84.5 ns | 118.9 ns | 233.2 ns | 1.76 µs | 1.41x faster |
+| Transient resolve, 4-level chain (4 objects) | 183.8 ns (alloc) | 340.9 ns (alloc) | 2.51 µs (alloc) | 1.68 µs (alloc) | 11.62 µs (alloc) | 4.92x faster |
 
 ### ECS
 
-| 操作 | 時間 | 備考 |
-|------|------|------|
-| エンティティ生成 | **54ns** | 空のエンティティ |
-| エンティティ + 3コンポーネント | **374ns** | フルエンティティセットアップ |
-| 単一コンポーネントクエリ | **6.6ns/エンティティ** | 10万エンティティ |
-| 2コンポーネントクエリ | **18ns/エンティティ** | 10万エンティティ |
-| 3コンポーネントクエリ | **28ns/エンティティ** | 10万エンティティ |
-| GetComponent | **67ns** | ランダムアクセス |
-| シミュレーション（10万、10フレーム） | **1.62ms/フレーム** | Position += Velocity |
-| **並列ジョブ高速化** | **17倍** | 逐次ForEachとの比較 |
+| Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other |
+|---|---:|---:|---:|---:|
+| Add + remove a tag component on 100k entities | 0.6 ns | 33.3 ns | 403.0 ns | withdrawn, re-measuring ¹ |
+| Create 100k entities with 2 components | 11.3 ns | 255.3 ns | 495.3 ns | withdrawn, re-measuring ¹ |
+| Create + destroy 100k entities one by one | 12.0 ns | 245.8 ns | 481.8 ns | 1.96x faster |
+| Iterate 2 components, main thread, 100k × 10 frames | 4.2 ns | 7.4 ns | 20.7 ns | 2.79x faster |
+| Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.4 ns | 0.3 ns | 0.5 ns | 1.46x faster |
 
-### メモリ
-
-| 指標 | 値 |
-|------|-----|
-| エンティティあたりのメモリ（2コンポーネント） | 56バイト |
-| GCアロケーション（シングルトン解決） | 0バイト |
-| GCアロケーション（スコープド解決） | 0バイト |
-
-### 比較
-
-| フレームワーク | 解決速度 | 手動比 |
-|--------------|---------|--------|
-| **Strada** | 0.11-0.27μs | **1.56倍** |
-| VContainer | 約0.2-0.3μs | 約2倍 |
-| Reflex | 約0.5-1.0μs | 約3-5倍 |
-| Zenject | 約2-5μs | 約20-50倍 |
+Editor/Mono の数値です。パッケージ内のスイート（`Tests/Runtime/Performance`、`Tests/Benchmarks`）にはテストごとの固定上限はありますが、ベースラインとの比較はまだないため、大きな退行しか検出できません。機能テストはホットパスでの定常状態アロケーションがゼロであることを検証します（`Tests/Runtime/Allocation`）。`ForEach`、プール、タイマー、コマンドバッファ、バインディングはまだ対象外です。
 
 ---
 
@@ -251,7 +252,7 @@ health.Value = 75; // healthBarが自動的に更新される
 | [Modules](Documentation~/Modules.md) | モジュラーアーキテクチャ、ModuleConfig、インスペクタ設定可能なシステム |
 | [DI Container](Documentation~/DI.md) | 依存性注入、ライフタイム、スコープ |
 | [ECS System](Documentation~/ECS.md) | エンティティ、コンポーネント、クエリ、システム |
-| [Messaging](Documentation~/Messaging.md) | MessageBus、コマンド、イベント、クエリ |
+| [Messaging](Documentation~/Messaging.md) | EventBus：イベント、シグナル、クエリ |
 | [Sync](Documentation~/Sync.md) | リアクティブプロパティ、バインディング、EntityMediator |
 | [Pooling](Documentation~/Pooling.md) | オブジェクトプール、ライフサイクルフック |
 | [StateMachine](Documentation~/StateMachine.md) | トランジション付きFSM |
@@ -297,8 +298,8 @@ health.Value = 75; // healthBarが自動的に更新される
 │                └───────────┬───────────────────┘                        │
 │                            │                                            │
 │                ┌───────────▼───────────┐                                │
-│                │      MessageBus       │                                │
-│                │  (Events/Commands/    │                                │
+│                │       EventBus        │                                │
+│                │  (Events/Signals/     │                                │
 │                │       Queries)        │                                │
 │                └───────────┬───────────┘                                │
 │                            │                                            │
@@ -317,8 +318,8 @@ health.Value = 75; // healthBarが自動的に更新される
 ### データフロー
 
 ```
-┌──────────────┐   Commands    ┌──────────────┐   Component     ┌──────────┐
-│  Controller  │──────────────▶│  MessageBus  │───Updates──────▶│   ECS    │
+┌──────────────┐   Signals     ┌──────────────┐   Component     ┌──────────┐
+│  Controller  │──────────────▶│   EventBus   │───Updates──────▶│   ECS    │
 │              │               │              │                 │  System  │
 └──────────────┘               └──────────────┘                 └──────────┘
        ▲                              │                               │
@@ -348,11 +349,9 @@ Packages/com.strada.core/
 │   │   ├── Systems/SystemBase.cs
 │   │   └── Jobs/ParallelComponentJob.cs
 │   ├── Communication/         # 統一メッセージング
-│   │   └── MessageBus.cs
-│   ├── Commands/              # コマンドパターン
-│   │   ├── ICommand.cs
-│   │   ├── CommandPool.cs
-│   │   └── CommandSequencer.cs
+│   │   └── EventBus.cs
+│   ├── Commands/              # シグナルハンドラ契約
+│   │   └── ICommand.cs        # ISignalHandler<T>, IAsyncSignalHandler<T>
 │   ├── Sync/                  # Patterns-ECS統合
 │   │   ├── ReactiveProperty.cs
 │   │   ├── ComputedProperty.cs
@@ -377,7 +376,7 @@ Packages/com.strada.core/
 │   ├── Modules.md             # モジュラーアーキテクチャガイド
 │   ├── DI.md                  # 依存性注入ガイド
 │   ├── ECS.md                 # エンティティコンポーネントシステムガイド
-│   ├── Messaging.md           # MessageBusメッセージングガイド
+│   ├── Messaging.md           # EventBusã¡ãã»ã¼ã¸ã³ã°ã¬ã¤ã
 │   ├── Sync.md                # リアクティブバインディングガイド
 │   ├── Pooling.md             # オブジェクトプーリングガイド
 │   ├── StateMachine.md        # FSMガイド
@@ -440,25 +439,33 @@ T GetComponent<T>(Entity entity) where T : unmanaged, IComponent;
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent;
 ```
 
-### MessageBus
+### EventBus
 
 ```csharp
-// イベント（パブリッシュ/サブスクライブ）
-void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Unsubscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
+// Events (publish/subscribe)
+SubscriptionToken Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
 void Publish<TEvent>(TEvent evt) where TEvent : struct;
+void Publish<TEvent>(ref TEvent evt) where TEvent : struct;
+int GetSubscriberCount<TEvent>() where TEvent : struct;
 
-// 構造体コマンド（リクエスト/レスポンス）
-void RegisterCommandHandler<TCommand>(Action<TCommand> handler) where TCommand : struct;
-void Send<TCommand>(TCommand command) where TCommand : struct;
+// Signals (one handler, fire-and-forget; Send throws when no handler is registered)
+SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct;
+SubscriptionToken RegisterSignalHandler<TSignal>(ISignalHandler<TSignal> handler) where TSignal : struct;
+void Send<TSignal>(TSignal signal) where TSignal : struct;
+bool HasSignalHandler<TSignal>() where TSignal : struct;
 
-// オブジェクトコマンド（プールド、非同期）
-void Execute(ICommand command);          // プールドコマンドを自動返却
-void ExecuteAsync(IAsyncCommand command, Action onComplete = null);
-
-// クエリ（戻り値付きリクエスト/レスポンス）
-void RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler);
+// Queries (one handler, returns a value; Query throws when no handler is registered)
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
+
+// Async
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken ct = default) where TSignal : struct;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct = default) where TQuery : struct, IAsyncQuery<TResult>;
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
+
+// Editor tooling hook (null when nothing is watching)
+IMessageObserver Observer { get; set; }
 ```
 
 ### ReactiveProperty

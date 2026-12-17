@@ -110,7 +110,10 @@ namespace Strada.Core.Modules
         /// <param name="builder">The module builder for registering dependencies.</param>
         public void Install(IModuleBuilder builder)
         {
-            builder.RegisterInstance(this);
+            // Under the CONCRETE type. RegisterInstance(this) from this base class inferred T
+            // as ModuleConfig, so no module was resolvable by its own type and the single
+            // ModuleConfig key held whichever asset installed last (DI-02).
+            builder.RegisterInstance(GetType(), this);
 
             foreach (var service in GetEnabledServices())
             {
@@ -119,7 +122,12 @@ namespace Strada.Core.Modules
 
                 if (interfaceType != null && implType != null)
                 {
-                    builder.Register(interfaceType, implType, service.Lifetime);
+                    // The same path as RegisterService in code, so a Service subclass gets its
+                    // [Inject] members (M04-04). A builder of another kind keeps the plain path.
+                    if (builder is ModuleBuilder moduleBuilder)
+                        moduleBuilder.RegisterService(interfaceType, implType, service.Lifetime);
+                    else
+                        builder.Register(interfaceType, implType, service.Lifetime);
                 }
             }
 

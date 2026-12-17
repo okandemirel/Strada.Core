@@ -46,6 +46,13 @@ namespace Strada.Core.Modules
         IModuleBuilder RegisterInstance<T>(T instance) where T : class;
 
         /// <summary>
+        /// Registers a pre-created instance under a service type known only at runtime. Each
+        /// service type may be registered this way once per module build: a second module
+        /// asset of the same type is an error, not a silent replacement.
+        /// </summary>
+        IModuleBuilder RegisterInstance(Type serviceType, object instance);
+
+        /// <summary>
         /// Registers a factory function for creating instances.
         /// </summary>
         /// <typeparam name="T">The type the factory creates.</typeparam>
@@ -71,6 +78,13 @@ namespace Strada.Core.Modules
         /// <typeparam name="T">The controller type.</typeparam>
         /// <returns>The builder for chaining.</returns>
         IModuleBuilder RegisterController<T>() where T : class;
+
+        /// <summary>
+        /// Registers a service by its concrete type (no interface) as a singleton, with member
+        /// injection, so a service that declares no interface still receives its framework
+        /// dependencies.
+        /// </summary>
+        IModuleBuilder RegisterService<T>() where T : class;
 
         /// <summary>
         /// Registers a service type with singleton lifetime.

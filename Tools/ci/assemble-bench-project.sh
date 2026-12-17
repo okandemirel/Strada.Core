@@ -23,10 +23,8 @@ cat > "$PROJ/Packages/manifest.json" <<JSON
 {
   "dependencies": {
     "com.strada.core": "file:$PKG_ROOT",
-    "com.unity.entities": "1.3.8",
     "com.unity.burst": "1.8.24",
     "com.unity.collections": "2.5.1",
-    "com.unity.mathematics": "1.3.2",
     "com.unity.test-framework": "1.4.5",
     "com.unity.test-framework.performance": "3.1.0",
     "com.unity.modules.jsonserialize": "1.0.0",
@@ -35,7 +33,9 @@ cat > "$PROJ/Packages/manifest.json" <<JSON
     "com.unity.modules.ui": "1.0.0",
     "com.unity.modules.physics": "1.0.0",
     "com.unity.modules.animation": "1.0.0",
-    "com.unity.modules.unitywebrequest": "1.0.0"
+    "com.unity.modules.unitywebrequest": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.screencapture": "1.0.0"
   },
   "testables": [
     "com.strada.core"
@@ -44,8 +44,12 @@ cat > "$PROJ/Packages/manifest.json" <<JSON
 JSON
 
 # --- ProjectSettings --------------------------------------------------------
+# The Unity CLI's `test --allow-install` provisions whatever version is named here, so a
+# machine that only has another editor installed (a developer's 6000.3, say) needs to be
+# able to point the host project at it. STRADA_UNITY_VERSION is the same variable
+# unity-env.sh reads, so one export steers both this file and the editor lookup.
 cat > "$PROJ/ProjectSettings/ProjectVersion.txt" <<TXT
-m_EditorVersion: 6000.5.7f1
+m_EditorVersion: ${STRADA_UNITY_VERSION:-6000.5.7f1}
 TXT
 
 cat > "$PROJ/ProjectSettings/ProjectSettings.asset" <<'YAML'
@@ -62,6 +66,11 @@ PlayerSettings:
   gcIncremental: 1
   activeInputHandler: 0
 YAML
+if [ "${STRADA_PLAYTHROUGH_DEFINE:-1}" != "0" ]; then
+  # The play-through runner and its tests compile only behind this define (H-05). Set
+  # STRADA_PLAYTHROUGH_DEFINE=0 to assemble the project a consumer without it sees.
+  printf '  scriptingDefineSymbols:\n    Standalone: STRADA_PLAYTHROUGH\n' >> "$PROJ/ProjectSettings/ProjectSettings.asset"
+fi
 
 # --- CI build helper (IL2CPP config cannot be set from the CLI) -------------
 mkdir -p "$PROJ/Assets/Editor"
@@ -87,6 +96,47 @@ public static class CiBuild
     // ("Scripts have compiler errors.") when it did not.
     public static void CompileOnly()
     {
+        EditorApplication.Exit(0);
+    }
+
+    // M09-04: the editor compiles every assembly with UNITY_EDITOR defined, so a test that
+    // calls an editor-only member still builds there and fails only when a player is built
+    // with its tests (the IL2CPP job). This builds a player with its test assemblies, which
+    // compiles every runtime and test assembly as the player sees them, and does not run it.
+    // The target is -stradaPlayerTarget <BuildTarget> (default: the editor's active target,
+    // whose Mono player support ships with the editor). PlayerBuildInterface.CompilePlayerScripts
+    // would be faster but has no public option that includes the test assemblies.
+    // Compiler errors land in the log as "error CS...", which compile.sh turns into exit 1.
+    public static void CompilePlayerTests()
+    {
+        var target = EditorUserBuildSettings.activeBuildTarget;
+        var args = System.Environment.GetCommandLineArgs();
+        for (int i = 0; i < args.Length - 1; i++)
+            if (args[i] == "-stradaPlayerTarget") target = (BuildTarget)System.Enum.Parse(typeof(BuildTarget), args[i + 1]);
+
+        // A player needs a scene; an empty one is enough.
+        const string scenePath = "Assets/CiEmpty.unity";
+        var scene = UnityEditor.SceneManagement.EditorSceneManager.NewScene(
+            UnityEditor.SceneManagement.NewSceneSetup.EmptyScene, UnityEditor.SceneManagement.NewSceneMode.Single);
+        UnityEditor.SceneManagement.EditorSceneManager.SaveScene(scene, scenePath);
+
+        var output = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "strada-player-tests-" + target, "Player");
+        var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
+        {
+            scenes = new[] { scenePath },
+            target = target,
+            targetGroup = BuildPipeline.GetBuildTargetGroup(target),
+            locationPathName = output,
+            options = BuildOptions.IncludeTestAssemblies | BuildOptions.Development,
+        });
+        UnityEngine.Debug.Log("[CiBuild] player build with tests for " + target + ": " + report.summary.result
+            + ", " + report.summary.totalErrors + " error(s)");
+        if (report.summary.result != UnityEditor.Build.Reporting.BuildResult.Succeeded)
+        {
+            UnityEngine.Debug.LogError("[CiBuild] Compilation failed: the player build with tests did not succeed for " + target);
+            EditorApplication.Exit(1);
+            return;
+        }
         EditorApplication.Exit(0);
     }
 }

@@ -4,8 +4,8 @@
 
 > **Language**: [English](README.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md) | [한국어](README.ko.md)
 
-[![Tests](https://img.shields.io/badge/tests-564%20passing-brightgreen)]()
-[![Unity](https://img.shields.io/badge/Unity-6000.0%2B-blue)]()
+[![Tests](https://img.shields.io/badge/tests-814%20passing-brightgreen)]()
+[![Unity](https://img.shields.io/badge/Unity-6000.3%2B-blue)]()
 [![.NET](https://img.shields.io/badge/.NET-Standard%202.1-purple)]()
 
 Strada combines enterprise-grade dependency injection with performance-critical ECS, wrapped in a clean modular architecture. Build UI with familiar patterns while using ECS for high-performance simulation—without choosing between paradigms.
@@ -41,20 +41,19 @@ Strada combines enterprise-grade dependency injection with performance-critical 
 - **SparseSet Storage**: Cache-friendly component iteration (6-28ns per entity)
 - **Query System**: `ForEach<T1...T16>()` - up to 8 hand-written, 9-16 source-generated
 - **Safety**: `EntityCommandBuffer` for safe structural changes during iteration
-- **Parallel Jobs**: Burst-compiled jobs with 17x speedup over sequential
+- **Parallel Jobs**: Burst-compiled parallel jobs (the earlier "17x" figure compared a managed loop with a Burst job and is withdrawn; being re-measured)
 - **Entity Recycling**: Automatic index reuse with version tracking
 - **Source Generation**: Compile-time query generation for 9-16 components
 
 ### Messaging ([docs](Documentation~/Messaging.md))
-- **MessageBus**: Unified command/query/event bus with array-indexed dispatch (~15-20ns/dispatch)
-- **Pooled Commands**: Execute ICommand objects with automatic pool return
+- **EventBus**: One bus for events (publish/subscribe), signals (one handler, fire-and-forget) and queries (one handler, returns a value), with array-indexed dispatch and async variants
 - **Zero-alloc Publish**: Struct-based messages, no boxing
 - **Exception Isolation**: Handler failures don't interrupt other subscribers
 
 ### Patterns-ECS Sync ([docs](Documentation~/Sync.md))
 - **Event-Driven Integration**: ECS systems publish ComponentChanged events, Patterns controllers subscribe
-- **EntityMediator**: Binds ECS entities to UI views with auto-sync and MessageBus integration
-- **Bidirectional Flow**: Controllers send commands to ECS via MessageBus, receive events back
+- **EntityMediator**: Binds ECS entities to UI views with auto-sync and EventBus integration
+- **Bidirectional Flow**: Controllers send signals to ECS via the EventBus, receive events back
 
 ### Reactive Bindings ([docs](Documentation~/Sync.md))
 - **ReactiveProperty**: Observable values with change notification
@@ -90,8 +89,20 @@ Add to your Unity project's `Packages/manifest.json`:
 Or copy the `Packages/com.strada.core` folder directly into your project.
 
 **Requirements:**
-- Unity 6000.0+ (Unity 6)
+- Unity 6000.3.22f1 or newer (Unity 6)
 - .NET Standard 2.1
+
+**Verified environments.** `package.json` states the minimum; every combination the
+package is actually compiled and tested in is listed here. Older package versions are not
+tested and are not claimed to work.
+
+| Role | Unity | com.unity.burst | com.unity.collections | Where |
+|------|-------|-----------------|-----------------------|-------|
+| Minimum (package.json) | 6000.3.22f1 | 1.8.24 | 2.5.1 | Developer machine, full test suite |
+| CI host | 6000.5.7f1 | 1.8.24 | 2.5.1 | `Tools/ci/assemble-bench-project.sh`, GitHub Actions (dispatch) |
+
+Unity Entities and Unity Mathematics are not dependencies (Strada's ECS is its own); only the
+comparative benchmark project (`Tools/comparative-bench~`) installs Entities, to measure against it.
 
 ---
 
@@ -159,24 +170,29 @@ public class MovementSystem : SystemBase<Position, Velocity>
 ### Messaging
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Communication;
 
 // Define messages as structs
 public struct PlayerDamaged { public int EntityId; public int Damage; }
 public struct SpawnEnemy { public float X, Y; }
+public struct EnemyCount : IQuery<int> { }
 
-// Setup bus
-var bus = new MessageBus();
+// One bus for events, signals and queries
+var bus = new EventBus();
 
-// Subscribe to events
-bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+// Events: any number of subscribers; the token removes this subscription
+var token = bus.Subscribe<PlayerDamaged>(e => Debug.Log($"Player took {e.Damage} damage"));
+bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });   // zero allocation
+token.Dispose();
 
-// Publish events (zero allocation)
-bus.Publish(new PlayerDamaged { EntityId = 1, Damage = 10 });
-
-// Register command handlers
-bus.RegisterCommandHandler<SpawnEnemy>(cmd => SpawnEnemyAt(cmd.X, cmd.Y));
+// Signals: exactly one handler, fire-and-forget
+bus.RegisterSignalHandler<SpawnEnemy>(s => SpawnEnemyAt(s.X, s.Y));
 bus.Send(new SpawnEnemy { X = 10, Y = 20 });
+
+// Queries: exactly one handler, returns a value
+bus.RegisterQueryHandler<EnemyCount, int>(q => 3);
+int enemies = bus.Query<EnemyCount, int>(new EnemyCount());
 ```
 
 ### Reactive Properties
@@ -198,62 +214,99 @@ health.Value = 75; // healthBar updates automatically
 
 ## Performance
 
-Measured on Apple Silicon, Unity 6, **Mono, in the Editor**.
+Measured against the frameworks Strada competes with, on one machine: three interleaved runs of the comparative suite on commit `d03d448` (2026-12-16 18:33; busy machine: 1-minute load average 22.2 at the start, 39.9–44.3 at the end of each run). Unity 6000.3.22f1, Apple M1 Pro (8 cores), Mac OS X 27.0.1, Editor/Mono, batchmode. Median of interleaved samples (7 after 2 warm-ups per candidate; the heavy build and ECS structural rows use 5 after 1–2); ns per operation. The absolute numbers are run 1; the last column is the range of Strada's ratio over the three runs. Every row has a work-specific checksum, checked after every warm-up and every sample of every candidate. Manual `new()`, a C# event and plain arrays are the floor, not competitors. In the Editor, Strada is ahead of the best other framework on every row in all three runs; the IL2CPP player results follow the Editor tables, with the three rows where Strada is not ahead in every player run. Reproduce with `Tools/comparative-bench~/` (see its README); the full per-claim status is in `Documentation~/Benchmarks.md`.
 
-> **Read these numbers with the following caveats.** They are Editor-Mono figures; shipped
-> games run IL2CPP, where the DI container's `Expression.Compile()` path behaves differently
-> and no IL2CPP measurement has been taken yet. Most timings below come from single-sample
-> `Stopwatch` benchmarks with no median or outlier rejection, so they carry unknown variance.
-> Only the entries explicitly marked as asserted are currently backed by a measurement that
-> can fail. See `Documentation~/Benchmarks.md` for per-claim status.
+Read the tables with these limits:
 
-### DI Container
+- **One machine.** These are medians from one Apple M1 Pro under a 1-minute load average of 22–44; other hardware, and the same machine under other load, will give other numbers.
+- **Some floor cells are above Strada.** In the Editor these are load spikes in single runs: the C# event on ten subscribers measured 49.9 ns in run 1 (25.4 and 25.0 ns in runs 2 and 3), plain arrays on the fastest-path create 32.9 and 26.7 ns in runs 1 and 3 (7.9 ns in run 2), and Manual `new()` on the validated build 100.0 ns in runs 1 and 3 (0.0 ns in run 2). In the IL2CPP player the plain-array fastest-path create measures 13.7–15.0 ns against Strada's 3.6 ns in every run.
+- **"Fastest path per ECS" rows compare each library's own batch API** (Unity Entities: query batch, or batch create with bulk component copy; Strada: the by-component batch calls, or `CreateEntities` with component value arrays). The "per-entity on every ECS" rows drive both one entity at a time.
+- **The by-component tag rows measure Strada's trusted path**, including the "after the source's membership changed" row, whose replacements go through `EntityManager`. After raw storage access (`GetSparseSet()`, a writable pointer or slice, an add by bare index, a generated 9–16 component query) the next by-component call first reads every member of the storage once. No row measures that case; a scratch measurement described in `Tools/comparative-bench~/README.md` puts that add behind Unity Entities' query batch.
+- **Allocation is an Editor measurement.** "(alloc)" comes from Unity's allocation callback: one operation in steady state allocates managed memory; no marker means it measured zero; " ·" means not measured. In a player the GC allocation recorder reports nothing, so the player numbers below carry no allocation information.
 
-| Operation | Time | Notes |
-|-----------|------|-------|
-| Simple Transient | **0.11μs** | Single class, no dependencies |
-| 4-Level Deep Chain | **0.27μs** | A→B→C→D dependency chain |
-| Wide Service (5 deps) | **0.42μs** | Class with 5 injected dependencies |
-| Singleton Lookup | **61ns** | Already-created singleton |
-| Scoped Lookup | **21ns** | Within existing scope |
-| Container Build (100 types) | **~2ms** | ~20μs per registration |
-| **vs Manual `new()`** | **1.56x** | Competitive with best Unity DI |
+### Messaging
+
+| Scenario | C# event | Strada EventBus | MessagePipe | Zenject SignalBus | Strada vs best other (run 1) | Range over 3 runs |
+|---|---:|---:|---:|---:|---:|---:|
+| Publish struct event, 1 subscriber | 3.9 ns | 8.8 ns | 14.2 ns | 1.06 µs (alloc) | 1.61x faster | 1.61–1.65x |
+| Publish struct event, 10 subscribers | 49.9 ns | 43.1 ns | 47.2 ns | 1.88 µs (alloc) | 1.09x faster | 1.09–1.11x |
+| Subscribe + unsubscribe churn (one subscribe and one unsubscribe per op) | 518.5 ns (alloc) | 428.8 ns (alloc) | 579.8 ns (alloc) | 1.69 µs (alloc) | 1.35x faster | 1.35–1.50x |
+
+### Dependency injection
+
+| Scenario | Manual new() | Strada | VContainer | Reflex | Zenject (Extenject) | Strada vs best other (run 1) | Range over 3 runs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Container build, 100 transient registrations (+ first resolve not included); Strada validated (ValidateOnBuild on: Editor/Development default) | 100.0 ns | 68.70 µs (alloc) | 229.60 µs (alloc) | 88.40 µs (alloc) | 120.20 µs (alloc) | 1.29x faster | 1.22–1.42x |
+| Container build, release (no validation): 100 transient registrations (+ first resolve not included); Strada ValidateOnBuild off (release-player default) | 0.0 ns | 52.60 µs (alloc) | 209.00 µs (alloc) | 89.20 µs (alloc) | 133.80 µs (alloc) | 1.70x faster | 1.59–1.70x |
+| Container build, 100 types + cold resolve of each | 2.63 µs (alloc) | 779.0 ns (alloc) | 3.69 µs (alloc) | 1.74 µs (alloc) | 7.14 µs (alloc) | 2.23x faster | 2.17–2.23x |
+| Child scope, type registered inside the scope: create + register + resolve + dispose | 61.0 ns (alloc) | 1.24 µs (alloc) | 5.87 µs (alloc) | 5.37 µs (alloc) | 17.91 µs (alloc) | 4.34x faster | 4.34–5.06x |
+| Child scope, scoped type registered on the parent: create + resolve + dispose | 53.1 ns (alloc) | 738.3 ns (alloc) | 4.07 µs (alloc) | 4.26 µs (alloc) | — | 5.52x faster | 5.52–6.27x |
+| Child scope, scoped type registered on a parent that also holds 100 transients: create + resolve + dispose | 57.6 ns (alloc) | 770.7 ns (alloc) | 4.35 µs (alloc) | 73.12 µs (alloc) | — | 5.64x faster | 5.64–6.08x |
+| Singleton resolve (cached instance) | 2.6 ns | 72.4 ns | 113.4 ns | 202.3 ns | 1.73 µs | 1.57x faster | 1.57–2.34x |
+| Transient resolve, 4-level chain (4 objects) | 162.7 ns (alloc) | 314.1 ns (alloc) | 2.60 µs (alloc) | 1.65 µs (alloc) | 11.91 µs (alloc) | 5.27x faster | 5.27–6.31x |
 
 ### ECS
 
-| Operation | Time | Notes |
-|-----------|------|-------|
-| Entity Creation | **54ns** | Bare entity |
-| Entity + 3 Components | **374ns** | Full entity setup |
-| Single Component Query | **6.6ns/entity** | 100k entities |
-| Two Component Query | **18ns/entity** | 100k entities |
-| Three Component Query | **28ns/entity** | 100k entities |
-| GetComponent | **67ns** | Random access |
-| Simulation (100k, 10 frames) | **1.62ms/frame** | Position += Velocity |
-| **Parallel Job Speedup** | **17x** | vs sequential ForEach |
+| Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other (run 1) | Range over 3 runs |
+|---|---:|---:|---:|---:|---:|
+| Add a zero-size tag component on 100k entities, fastest path per ECS (Unity Entities: query batch; Strada: batch by component) | 0.7 ns · | 0.2 ns · | 0.7 ns · | 2.65x faster | 2.33–2.65x |
+| Add a zero-size tag component on 100k entities, fastest path per ECS (Unity Entities: query batch; Strada: batch by component), after the source's membership changed (one holder destroyed and re-created per entity) | 0.7 ns · | 0.3 ns · | 0.6 ns · | 2.51x faster | 1.86–2.51x |
+| Add a zero-size tag component on 100k entities, per-entity on every ECS | 0.7 ns · | 37.2 ns · | 383.1 ns · | 10.31x faster | 10.20–10.41x |
+| Create 100k entities with 2 components, fastest path per ECS (Unity Entities: batch create + bulk component copy; Strada: batch create with component value arrays) | 32.9 ns · | 15.0 ns · | 19.3 ns · | 1.29x faster | 1.29–1.40x |
+| Create 100k entities with 2 components, per-entity on every ECS | 6.7 ns · | 131.4 ns · | 497.6 ns · | 3.79x faster | 3.49–3.79x |
+| Create + destroy 100k entities, per-entity on every ECS | 8.5 ns · | 289.2 ns · | 717.8 ns · | 2.48x faster | 2.38–2.48x |
+| Iterate 2 components, main thread, managed (no Burst either side), 100k × 10 frames | 4.8 ns · | 7.6 ns · | 21.5 ns · | 2.82x faster | 2.78–2.83x |
+| Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 4.6 ns · | 0.4 ns · | 0.6 ns · | 1.48x faster | 1.46–1.49x |
+| Remove a zero-size tag component on 100k entities, fastest path per ECS (Unity Entities: query batch; Strada: batch by component) | 0.6 ns · | 0.1 ns · | 0.6 ns · | 6.82x faster | 6.61–7.59x |
+| Remove a zero-size tag component on 100k entities, per-entity on every ECS | 0.6 ns · | 42.2 ns · | 285.2 ns · | 6.75x faster | 5.98–6.75x |
 
-### Memory
+### IL2CPP player
 
-| Metric | Value |
-|--------|-------|
-| Memory per Entity (2 components) | **46.5 bytes** (native storage; managed heap contributes 0) |
-| GC Allocation (Singleton resolve) | **0 bytes** (asserted with `Is.Not.AllocatingGCMemory`) |
-| GC Allocation (Scoped resolve) | not yet re-measured — see note below |
+The same suite on the same commit in a macOS IL2CPP Release player (arm64; IL2CPP compiler configuration Release, code generation OptimizeSpeed, managed stripping Minimal; not a development build), three runs back to back on 2026-12-16 18:36–18:37, right after the Editor runs. The 1-minute load average was 34.3, 39.5 and 42.7 at the start of the three runs and 39.5, 42.7 and 41.3 at their end, so read small margins as noise. The tables have the Editor tables' form: run 1's numbers, Strada's ratio in run 1 and its range over the three runs. There is no allocation marker: the GC allocation recorder reports nothing in a player (a probe body that allocates `object[16]` reports no allocation). Nothing is compiled at run time in this player (`dynamicCodeSupported=False`; a probe that resolves a transient 20 times finds no compiled activator), so a type registered with plain `Register<T>` is constructed by its generated constructor call (`GeneratedConstructors`) and any other type through `ConstructorInfo.Invoke`. On `ff2c629`, before the generated calls, the 4-level transient chain took 828.6 ns here; on `d03d448` it takes 197.1 ns.
 
-### Comparison
+Strada is ahead on 18 of the 21 rows in all three runs. The other three:
 
-**No cross-framework comparison is published here at present.** The table that used to sit in
-this section quoted competitor figures that were not measured on the same machine, in the same
-harness, or in some cases measured at all — Reflex publishes a directly comparable benchmark
-(10k transient resolves through a 4-level chain) whose number is *faster* than the figure that
-was attributed to it here, and `Documentation~/Benchmarks.md` simultaneously listed VContainer
-ahead of Strada. Quoting a competitor's worst case against your own best case is not a
-comparison.
+- **Publish struct event, 10 subscribers: a shared floor, not a win.** The C# event, Strada and MessagePipe all sit at the cost of ten handler bodies, about 36–37 ns: 36.45, 36.94 and 36.63 ns in run 1, 37.22, 36.46 and 36.82 in run 2, 36.71, 36.33 and 36.86 in run 3 (C# event, Strada, MessagePipe). Strada's ratio is 0.99x, 1.01x and 1.01x; the differences are noise, and this row is not won. Twenty alternating player runs made for the IL2CPP build-path change gave the same picture (medians: C# event 36.60 ns, Strada 36.61, MessagePipe 36.89).
+- **Container build with Strada's validation on:** 0.92x against Reflex in run 1 (30.60 against 28.10 µs), then 1.21x and 1.14x. A release player skips that validation by default.
+- **Container build with validation off (the release-player default):** 0.98x against Reflex in run 1 (34.80 against 34.10 µs), then 1.18x and 1.30x. In run 1 Strada's unvalidated build measured slower than its validated one, which points at noise in that run, but Strada is not ahead in every run.
 
-A comparative suite that runs Strada, VContainer, Reflex, Zenject and manual `new()` through
-one adapter interface, on one machine, in one interleaved run, is the prerequisite for making
-this claim again. Until it exists and its raw output is published, treat any relative ordering
-as unmeasured.
+#### Messaging
+
+| Scenario | C# event | Strada EventBus | MessagePipe | Zenject SignalBus | Strada vs best other (run 1) | Range over 3 runs |
+|---|---:|---:|---:|---:|---:|---:|
+| Publish struct event, 1 subscriber | 3.6 ns | 8.8 ns | 9.4 ns | 337.0 ns | 1.06x faster | 1.05–1.06x |
+| Publish struct event, 10 subscribers | 36.4 ns | 36.9 ns | 36.6 ns | 475.4 ns | 0.99x SLOWER | 0.99–1.01x |
+| Subscribe + unsubscribe churn (one subscribe and one unsubscribe per op) | 346.0 ns | 211.4 ns | 308.6 ns | 749.6 ns | 1.46x faster | 1.43–1.50x |
+
+#### Dependency injection
+
+| Scenario | Manual new() | Strada | VContainer | Reflex | Zenject (Extenject) | Strada vs best other (run 1) | Range over 3 runs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Container build, 100 transient registrations (+ first resolve not included); Strada validated (ValidateOnBuild on: Editor/Development default) | 0.0 ns | 30.60 µs | 50.60 µs | 28.10 µs | 53.00 µs | 0.92x SLOWER | 0.92–1.21x |
+| Container build, release (no validation): 100 transient registrations (+ first resolve not included); Strada ValidateOnBuild off (release-player default) | 0.0 ns | 34.80 µs | 52.00 µs | 34.10 µs | 53.50 µs | 0.98x SLOWER | 0.98–1.30x |
+| Container build, 100 types + cold resolve of each | 1.09 µs | 678.0 ns | 1.32 µs | 1.07 µs | 2.63 µs | 1.58x faster | 1.33–1.58x |
+| Child scope, type registered inside the scope: create + register + resolve + dispose | 20.1 ns | 870.0 ns | 2.96 µs | 3.34 µs | 9.55 µs | 3.40x faster | 3.40–6.31x |
+| Child scope, scoped type registered on the parent: create + resolve + dispose | 22.0 ns | 300.8 ns | 2.27 µs | 2.58 µs | — | 7.55x faster | 7.55–8.61x |
+| Child scope, scoped type registered on a parent that also holds 100 transients: create + resolve + dispose | 23.4 ns | 308.0 ns | 2.15 µs | 33.78 µs | — | 6.98x faster | 6.98–8.05x |
+| Singleton resolve (cached instance) | 3.5 ns | 26.0 ns | 47.2 ns | 58.9 ns | 315.0 ns | 1.81x faster | 1.81–2.01x |
+| Transient resolve, 4-level chain (4 objects) | 74.6 ns | 197.1 ns | 967.6 ns | 1.21 µs | 3.72 µs | 4.91x faster | 4.91–5.07x |
+
+#### ECS
+
+| Scenario | Plain arrays | Strada ECS | Unity Entities 1.3 | Strada vs best other (run 1) | Range over 3 runs |
+|---|---:|---:|---:|---:|---:|
+| Add a zero-size tag component on 100k entities, fastest path per ECS (Unity Entities: query batch; Strada: batch by component) | 0.0 ns | 0.3 ns | 0.5 ns | 1.66x faster | 1.66–2.10x |
+| Add a zero-size tag component on 100k entities, fastest path per ECS (Unity Entities: query batch; Strada: batch by component), after the source's membership changed (one holder destroyed and re-created per entity) | 0.0 ns | 0.3 ns | 0.5 ns | 1.66x faster | 1.50–1.88x |
+| Add a zero-size tag component on 100k entities, per-entity on every ECS | 0.1 ns | 14.7 ns | 180.6 ns | 12.25x faster | 11.98–12.34x |
+| Create 100k entities with 2 components, fastest path per ECS (Unity Entities: batch create + bulk component copy; Strada: batch create with component value arrays) | 13.7 ns | 3.6 ns | 5.8 ns | 1.63x faster | 1.63–2.09x |
+| Create 100k entities with 2 components, per-entity on every ECS | 14.6 ns | 44.6 ns | 188.5 ns | 4.22x faster | 4.22–4.28x |
+| Create + destroy 100k entities, per-entity on every ECS | 14.3 ns | 74.4 ns | 297.0 ns | 3.99x faster | 3.99–4.11x |
+| Iterate 2 components, main thread, managed (no Burst either side), 100k × 10 frames | 0.4 ns | 3.4 ns | 11.0 ns | 3.25x faster | 3.25–3.80x |
+| Iterate 2 components, Burst parallel job, 100k × 50 frames (plain arrays: main thread) | 0.4 ns | 0.3 ns | 0.5 ns | 1.30x faster | 1.19–1.37x |
+| Remove a zero-size tag component on 100k entities, fastest path per ECS (Unity Entities: query batch; Strada: batch by component) | 0.0 ns | 0.1 ns | 0.5 ns | 6.36x faster | 6.15–6.58x |
+| Remove a zero-size tag component on 100k entities, per-entity on every ECS | 0.0 ns | 9.6 ns | 152.2 ns | 15.81x faster | 15.81–15.95x |
+
+The in-package suites (`Tests/Runtime/Performance`, `Tests/Benchmarks`) measure through one harness (`Bench.Measure`: warm-up, several samples, the median) and have fixed per-test bounds, which catch only large regressions; on `d03d448` they passed 129/129 in each of two Editor/Mono runs. There is no regression gate in CI: wall-clock numbers on shared runners vary too much. For a local check, record a baseline per machine with `Tools/ci/bench-compare.sh --record <unity-log> <baseline.tsv>`, then compare later runs on the same machine with `Tools/ci/bench-compare.sh <unity-log> <baseline.tsv>` (25 % tolerance by default). No baseline ships with the package; without one the script exits 2 and says it cannot read the baseline. The functional run asserts zero steady-state allocation for the paths `Tests/Runtime/Allocation` covers (entity create/destroy, publish/send/query, reactive propagation, scoped resolve, storage access); `ForEach`, pools, timers, command buffers and bindings are not covered yet.
 
 ---
 
@@ -264,7 +317,7 @@ as unmeasured.
 | [Modules](Documentation~/Modules.md) | Modular architecture, ModuleConfig, Inspector-configurable systems |
 | [DI Container](Documentation~/DI.md) | Dependency injection, lifetimes, scopes |
 | [ECS System](Documentation~/ECS.md) | Entities, components, queries, systems |
-| [Messaging](Documentation~/Messaging.md) | MessageBus, commands, events, queries |
+| [Messaging](Documentation~/Messaging.md) | EventBus: events, signals, queries |
 | [Sync](Documentation~/Sync.md) | Reactive properties, bindings, EntityMediator |
 | [Pooling](Documentation~/Pooling.md) | Object pools, lifecycle hooks |
 | [StateMachine](Documentation~/StateMachine.md) | FSM with transitions |
@@ -310,8 +363,8 @@ as unmeasured.
 │                └───────────┬───────────────────┘                        │
 │                            │                                            │
 │                ┌───────────▼───────────┐                                │
-│                │      MessageBus       │                                │
-│                │  (Events/Commands/    │                                │
+│                │       EventBus        │                                │
+│                │  (Events/Signals/     │                                │
 │                │       Queries)        │                                │
 │                └───────────┬───────────┘                                │
 │                            │                                            │
@@ -330,8 +383,8 @@ as unmeasured.
 ### Data Flow
 
 ```
-┌──────────────┐   Commands    ┌──────────────┐   Component     ┌──────────┐
-│  Controller  │──────────────▶│  MessageBus  │───Updates──────▶│   ECS    │
+┌──────────────┐   Signals     ┌──────────────┐   Component     ┌──────────┐
+│  Controller  │──────────────▶│   EventBus   │───Updates──────▶│   ECS    │
 │              │               │              │                 │  System  │
 └──────────────┘               └──────────────┘                 └──────────┘
        ▲                              │                               │
@@ -361,11 +414,9 @@ Packages/com.strada.core/
 │   │   ├── Systems/SystemBase.cs
 │   │   └── Jobs/ParallelComponentJob.cs
 │   ├── Communication/         # Unified Messaging
-│   │   └── MessageBus.cs
-│   ├── Commands/              # Command Pattern
-│   │   ├── ICommand.cs
-│   │   ├── CommandPool.cs
-│   │   └── CommandSequencer.cs
+│   │   └── EventBus.cs
+│   ├── Commands/              # Signal handler contracts
+│   │   └── ICommand.cs        # ISignalHandler<T>, IAsyncSignalHandler<T>
 │   ├── Sync/                  # Patterns-ECS Integration
 │   │   ├── ReactiveProperty.cs
 │   │   ├── ComputedProperty.cs
@@ -390,7 +441,7 @@ Packages/com.strada.core/
 │   ├── Modules.md             # Modular architecture guide
 │   ├── DI.md                  # Dependency injection guide
 │   ├── ECS.md                 # Entity Component System guide
-│   ├── Messaging.md           # MessageBus messaging guide
+│   ├── Messaging.md           # EventBus messaging guide
 │   ├── Sync.md                # Reactive bindings guide
 │   ├── Pooling.md             # Object pooling guide
 │   ├── StateMachine.md        # FSM guide
@@ -455,25 +506,33 @@ T GetComponent<T>(Entity entity) where T : unmanaged, IComponent;
 void SetComponent<T>(Entity entity, T component) where T : unmanaged, IComponent;
 ```
 
-### MessageBus
+### EventBus
 
 ```csharp
-// Events (pub/sub)
-void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-void Unsubscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
+// Events (publish/subscribe)
+SubscriptionToken Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
 void Publish<TEvent>(TEvent evt) where TEvent : struct;
+void Publish<TEvent>(ref TEvent evt) where TEvent : struct;
+int GetSubscriberCount<TEvent>() where TEvent : struct;
 
-// Struct Commands (request/response)
-void RegisterCommandHandler<TCommand>(Action<TCommand> handler) where TCommand : struct;
-void Send<TCommand>(TCommand command) where TCommand : struct;
+// Signals (one handler, fire-and-forget; Send throws when no handler is registered)
+SubscriptionToken RegisterSignalHandler<TSignal>(Action<TSignal> handler) where TSignal : struct;
+SubscriptionToken RegisterSignalHandler<TSignal>(ISignalHandler<TSignal> handler) where TSignal : struct;
+void Send<TSignal>(TSignal signal) where TSignal : struct;
+bool HasSignalHandler<TSignal>() where TSignal : struct;
 
-// Object Commands (pooled, async)
-void Execute(ICommand command);          // Auto-returns pooled commands
-void ExecuteAsync(IAsyncCommand command, Action onComplete = null);
-
-// Queries (request/response with return)
-void RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler);
+// Queries (one handler, returns a value; Query throws when no handler is registered)
+SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> handler) where TQuery : struct, IQuery<TResult>;
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
+
+// Async
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken ct = default) where TSignal : struct;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct = default) where TQuery : struct, IAsyncQuery<TResult>;
+SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
+SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
+
+// Editor tooling hook (null when nothing is watching)
+IMessageObserver Observer { get; set; }
 ```
 
 ### ReactiveProperty
@@ -562,20 +621,44 @@ Note that Unity marks the CLI experimental; the batchmode fallback is kept for t
 ```bash
 # Build the host project once, then compile and run the suite
 ./Tools/ci/assemble-bench-project.sh "$PWD" /tmp/StradaBench
-./Tools/ci/compile.sh   /tmp/StradaBench            # fails on any compiler error
-./Tools/ci/run-tests.sh /tmp/StradaBench playmode   # prints total/passed/failed
+./Tools/ci/compile.sh   /tmp/StradaBench            # exit 1 on any compiler error
+./Tools/ci/run-tests.sh /tmp/StradaBench editmode   # Tests/Editor
+./Tools/ci/run-tests.sh /tmp/StradaBench playmode   # Tests/Runtime; prints total/passed/failed
 
 # Functional tests only
 ./Tools/ci/run-tests.sh /tmp/StradaBench playmode -testCategory "!Performance;!Benchmark"
 ```
 
-The tests live in an assembly that targets all platforms, so they run under
-`-testPlatform playmode`; `editmode` discovers none of them.
+The exit code of `run-tests.sh` is the verdict, in this order: Unity's own exit code when it
+is non-zero; `2` when the results file is missing or unparsable; `3` when zero tests ran (a
+host project without `testables`); `1` when any test failed or was inconclusive; `0`
+otherwise. `Tools/ci/tests/run-tests-gate.sh` proves every row of that table with stand-in
+Unity executables and needs no Unity at all.
+
+`Tests/Runtime` targets all platforms, so those tests run under `playmode`; `Tests/Editor`
+holds the `editmode` tests.
 
 Set `UNITY` to pin an exact editor executable, or `STRADA_UNITY_VERSION` to pick a different
-installed version, e.g. `STRADA_UNITY_VERSION=6000.0.58f1 ./Tools/ci/compile.sh /tmp/StradaBench`.
+installed version. Both are read by every script, and the version also steers the host
+project's `ProjectVersion.txt`, so export them once:
 
-**Test Coverage:** 564 tests, all passing.
+```bash
+export STRADA_UNITY_VERSION=6000.3.22f1
+export UNITY=/Applications/Unity/Hub/Editor/6000.3.22f1/Unity.app/Contents/MacOS/Unity
+```
+
+### Without Unity
+
+Two checks need only the .NET SDK pinned in `global.json`:
+
+```bash
+./Tools/ci/build-generators.sh verify   # the shipped analyzer DLL matches a fresh build
+./Tools/ci/build-generators.sh install  # rebuild it after changing a generator, then commit
+dotnet test Tools/dotnet-tests~         # unit tests for engine-free logic (e.g. PlaythroughVerdict)
+```
+
+The generator build is deterministic and path-mapped, so `verify` gives the same answer on
+every machine; CI runs it, the gate tests and the dotnet tests on every push.
 
 ---
 

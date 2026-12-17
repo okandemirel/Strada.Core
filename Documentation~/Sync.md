@@ -1,816 +1,611 @@
 # Reactive Sync
 
-Strada's Sync system provides reactive data binding and true Patterns-ECS integration through event-driven architecture.
+The Sync module connects game state to presentation. It has two halves:
+
+- **Reactive values** (`ReactiveProperty<T>`, `ReactiveCollection<T>`, `ComputedProperty<T>`,
+  the `Select`/`Where`/`CombineLatest` operators and `BindingScope`) for plain C# state.
+- **ECS-to-view sync** (`EntityMediator<TView>`, `MediatorRegistry`, `ECSAdapter` and the sync
+  events) for entity components shown by a `View`.
+
+Every type here lives in `Strada.Core.Sync`. The samples marked `// doc-sample: compiles` are
+compiled against the real `Strada.Core.dll` by `Tools/dotnet-tests~`.
 
 ## Table of Contents
 
 - [Quick Start](#quick-start)
-- [Patterns-ECS Integration](#patterns-ecs-integration)
-  - [Sync Events](#sync-events)
-  - [EntityMediator](#entitymediator)
 - [ReactiveProperty](#reactiveproperty)
 - [ReactiveCollection](#reactivecollection)
 - [ComputedProperty](#computedproperty)
+- [Operators](#operators)
 - [BindingScope](#bindingscope)
-- [Integration Patterns](#integration-patterns)
+- [ECS to Views](#ecs-to-views)
+  - [Sync Events](#sync-events)
+  - [EntityMediator](#entitymediator)
+  - [MediatorRegistry](#mediatorregistry)
 - [Best Practices](#best-practices)
+- [API Reference](#api-reference)
 
 ---
 
 ## Quick Start
 
 ```csharp
+// doc-sample: compiles
 using Strada.Core.Sync;
 
-// Create reactive property
 var health = new ReactiveProperty<int>(100);
 
-// Subscribe to changes
-health.Subscribe(value => healthBar.SetFillAmount(value / 100f));
+// Subscribe returns a SubscriptionToken; disposing it removes the handler.
+var token = health.Subscribe(value => Debug.Log($"Health: {value}"));
 
-// Changes automatically notify subscribers
-health.Value = 75; // UI updates automatically
+health.Value = 75;   // notifies: "Health: 75"
+health.Value = 75;   // same value: no notification
 
-// Subscribe and get current value immediately
-health.SubscribeAndInvoke(value => Debug.Log($"Health: {value}"));
-```
+// SubscribeAndInvoke also calls the handler once with the current value.
+var logger = health.SubscribeAndInvoke(value => Debug.Log($"Now: {value}"));
 
----
-
-## Patterns-ECS Integration
-
-Strada provides true Patterns-ECS integration through event-driven communication via MessageBus.
-
-### Sync Events
-
-ECS systems publish these events when entity state changes:
-
-```csharp
-using Strada.Core.Sync;
-using Strada.Core.ECS;
-
-// Published when a component value changes
-public readonly struct ComponentChanged<T> where T : unmanaged, IComponent
-{
-    public readonly Entity Entity;
-    public readonly T OldValue;
-    public readonly T NewValue;
-}
-
-// Published when a component is added
-public readonly struct ComponentAdded<T> where T : unmanaged, IComponent
-{
-    public readonly Entity Entity;
-    public readonly T Value;
-}
-
-// Published when a component is removed
-public readonly struct ComponentRemoved<T> where T : unmanaged, IComponent
-{
-    public readonly Entity Entity;
-    public readonly T Value;
-}
-
-// Entity lifecycle events
-public readonly struct EntityCreated { public readonly Entity Entity; }
-public readonly struct EntityDestroyed { public readonly Entity Entity; }
-```
-
-### Publishing from ECS Systems
-
-```csharp
-public class HealthSystem : SystemBase<Health>
-{
-    private readonly IMessageBus _bus;
-
-    public HealthSystem(IMessageBus bus) => _bus = bus;
-
-    protected override void OnUpdateEntity(int entity, ref Health health, float dt)
-    {
-        var oldHealth = health;
-        health.Current -= health.DamagePerSecond * dt;
-
-        // Publish change event for Patterns controllers to react
-        if (health.Current != oldHealth.Current)
-        {
-            _bus.Publish(new ComponentChanged<Health>(
-                new Entity(entity, 0),
-                oldHealth,
-                health
-            ));
-        }
-    }
-}
-```
-
-### EntityMediator
-
-EntityMediator binds ECS entities to UI views with automatic MessageBus integration:
-
-```csharp
-using Strada.Core.Sync;
-using Strada.Core.Patterns;
-
-public class PlayerHealthMediator : EntityMediator<PlayerHealthView>
-{
-    protected override void OnBind()
-    {
-        // Subscribe to component changes for this entity
-        OnComponentChanged<Health>(e =>
-        {
-            View.SetHealth(e.NewValue.Current, e.NewValue.Max);
-        });
-
-        // Subscribe to any event via MessageBus
-        Subscribe<PlayerDied>(e =>
-        {
-            if (e.EntityId == Entity.Index)
-                View.ShowDeathScreen();
-        });
-
-        // Initial sync from ECS component
-        if (Entities.HasComponent<Health>(Entity))
-        {
-            var health = Entities.GetComponent<Health>(Entity);
-            View.SetHealth(health.Current, health.Max);
-        }
-    }
-
-    protected override void OnUnbind()
-    {
-        // All subscriptions auto-unsubscribe
-    }
-
-    // Send commands to ECS via MessageBus
-    public void OnHealButtonClicked()
-    {
-        SendCommand(new HealPlayer { EntityId = Entity.Index, Amount = 50 });
-    }
-}
-```
-
-### EntityMediator API
-
-```csharp
-public abstract class EntityMediator<TView> : IDisposable where TView : View
-{
-    // Available in OnBind/OnUnbind
-    protected EntityManager Entities { get; }
-    protected IContainer Container { get; }
-    protected IMessageBus Bus { get; }
-    protected TView View { get; }
-    protected Entity Entity { get; }
-
-    // Lifecycle
-    protected abstract void OnBind();
-    protected abstract void OnUnbind();
-
-    // MessageBus integration (auto-unsubscribe on Unbind)
-    protected void OnComponentChanged<T>(Action<ComponentChanged<T>> handler);
-    protected void Subscribe<TEvent>(Action<TEvent> handler) where TEvent : struct;
-    protected void Publish<TEvent>(TEvent evt) where TEvent : struct;
-    protected void SendCommand<TCommand>(TCommand command) where TCommand : struct;
-
-    // Component bindings
-    protected ComponentBinding<TComponent, TProperty> Bind<TComponent, TProperty>(...);
-    protected AutoSyncBinding<TComponent> AutoSync<TComponent>(...);
-
-    // Sync all bindings
-    public void SyncBindings();
-    public void PushBindings();
-}
-```
-
-### MediatorRegistry
-
-Manages EntityMediator lifecycle with pooling:
-
-```csharp
-// Setup
-var registry = new MediatorRegistry(container);
-
-// Create mediator for entity-view pair
-var mediator = registry.Create<PlayerHealthMediator, PlayerHealthView>(entity, view);
-
-// Sync all active mediators
-registry.SyncAll();
-
-// Release specific mediator (returns to pool)
-registry.Release<PlayerHealthMediator, PlayerHealthView>(mediator);
-
-// Release all mediators
-registry.ReleaseAll();
+token.Dispose();
+logger.Dispose();
 ```
 
 ---
 
 ## ReactiveProperty
 
-Observable value that notifies subscribers on change.
-
-### Basic Usage
+An observable value. Setting `Value` notifies every subscriber when the new value differs from
+the old one (`EqualityComparer<T>.Default`).
 
 ```csharp
-// Create with initial value
+// doc-sample: compiles
+using Strada.Core.Sync;
+
 var score = new ReactiveProperty<int>(0);
 var playerName = new ReactiveProperty<string>("Player1");
-var isAlive = new ReactiveProperty<bool>(true);
 
-// Read value
-int currentScore = score.Value;
+int current = score.Value;   // read
+int same = score;            // implicit conversion to T
 
-// Write value (notifies subscribers if changed)
-score.Value = 100;
+score.Value = 100;           // notifies, because the value changed
+score.SetWithoutNotify(200); // changes the value, notifies nobody
+score.Notify();              // notifies every subscriber with the current value (200)
 
-// Write without notification
-score.SetWithoutNotify(200);
+int notified = 0;
+var token = score.Subscribe(_ => notified++);
+score.Value = 200;           // unchanged: notified stays 0
+score.Value = 201;           // notified == 1
+token.Dispose();
+
+Debug.Log($"{score.SubscriberCount} subscribers, HasSubscribers={score.HasSubscribers}");
+
+score.Clear();               // removes every subscriber
+score.Dispose();             // also removes every subscriber
 ```
 
-### Subscribing
+### Unsubscribing
+
+Keep the `SubscriptionToken` and dispose it. Disposal is idempotent, and a token removes only
+the subscription it was returned for, even when the same delegate was subscribed twice.
+`Unsubscribe(handler)` also works: it removes the same delegate instance if subscribed,
+otherwise one equal to it (same method and target), so passing a method group again finds it.
+
+### Re-entrancy
+
+Subscribers are held in a copy-on-write array. A notification walks the array that was current
+when it began, so a handler may subscribe or unsubscribe (itself or others) while it runs; the
+change applies from the next notification. In the Editor and Development builds a feedback loop
+(A writes B, B writes A) is cut off with an error after a fixed nesting depth instead of
+overflowing the stack.
+
+### Batching
 
 ```csharp
-// Simple subscription
-score.Subscribe(value => UpdateScoreUI(value));
+// doc-sample: compiles
+using Strada.Core.Sync;
 
-// Subscribe and invoke immediately with current value
-score.SubscribeAndInvoke(value =>
-{
-    // Called immediately with current value
-    // Then called on every change
-    scoreText.text = value.ToString();
-});
-
-// Store reference for unsubscription
-Action<int> handler = OnScoreChanged;
-score.Subscribe(handler);
-
-// Later...
-score.Unsubscribe(handler);
-```
-
-### Thread Safety
-
-ReactiveProperty uses snapshot iteration (`ToArray()`) when notifying handlers, making it safe to subscribe/unsubscribe from within a handler callback. ReactiveCollection also supports unsubscription via `OffAdd()`, `OffRemove()`, and `OffClear()` methods.
-
-### Change Detection
-
-ReactiveProperty only notifies when value actually changes:
-
-```csharp
 var health = new ReactiveProperty<int>(100);
-int notifyCount = 0;
-health.Subscribe(_ => notifyCount++);
+var maxHealth = new ReactiveProperty<int>(100);
 
-health.Value = 100; // No notification (same value)
-health.Value = 99;  // Notifies (changed)
-health.Value = 99;  // No notification (same value)
-
-Assert.AreEqual(1, notifyCount);
-```
-
-### Manual Notification
-
-```csharp
-// Force notification even without change
-health.SetWithoutNotify(50);
-health.Notify(); // Manually trigger notification
-```
-
-### Implicit Conversion
-
-```csharp
-var health = new ReactiveProperty<int>(100);
-
-// Implicit conversion to value type
-int current = health; // Same as health.Value
-```
-
-### Disposal
-
-```csharp
-var prop = new ReactiveProperty<int>(0);
-
-// Clear all subscribers
-prop.Clear();
-
-// Or dispose (also clears)
-prop.Dispose();
+// Change both silently, then notify once each.
+health.SetWithoutNotify(80);
+maxHealth.SetWithoutNotify(120);
+health.Notify();
+maxHealth.Notify();
 ```
 
 ---
 
 ## ReactiveCollection
 
-Observable list with add/remove/clear notifications.
-
-### Basic Usage
+An observable list with add, remove and clear notifications.
 
 ```csharp
-var inventory = new ReactiveCollection<Item>();
+// doc-sample: compiles
+using Strada.Core.Sync;
 
-// Subscribe to events
-inventory.OnAdd(item => Debug.Log($"Added: {item.Name}"));
-inventory.OnRemove(item => Debug.Log($"Removed: {item.Name}"));
+var inventory = new ReactiveCollection<string>();
+
+Action<string> onAdd = item => Debug.Log($"Added: {item}");
+inventory.OnAdd(onAdd);
+inventory.OnRemove(item => Debug.Log($"Removed: {item}"));
 inventory.OnClear(() => Debug.Log("Inventory cleared"));
 
-// Modify collection
-inventory.Add(sword);    // Triggers OnAdd
-inventory.Remove(sword); // Triggers OnRemove
-inventory.Clear();       // Triggers OnClear
+inventory.Add("Sword");          // OnAdd
+inventory.Add("Shield");         // OnAdd
+string first = inventory[0];
+int count = inventory.Count;
+inventory.Remove("Sword");       // OnRemove; returns false if the item was not there
+inventory.RemoveAt(0);           // OnRemove
+inventory.Clear();               // OnClear
+
+inventory.OffAdd(onAdd);         // unsubscribe (OffRemove, OffClear likewise)
+inventory.Dispose();             // drops every handler
 ```
 
-### Collection Operations
-
-```csharp
-var items = new ReactiveCollection<string>();
-
-// Add items
-items.Add("Sword");
-items.Add("Shield");
-
-// Access by index
-string first = items[0];
-int count = items.Count;
-
-// Remove operations
-items.Remove("Sword");    // By value
-items.RemoveAt(0);        // By index
-
-// Clear all
-items.Clear();
-```
-
-### UI Binding Example
-
-```csharp
-public class InventoryUI : MonoBehaviour
-{
-    public Transform itemContainer;
-    public GameObject itemPrefab;
-
-    private ReactiveCollection<Item> _inventory;
-    private Dictionary<Item, GameObject> _itemViews = new();
-
-    void Start()
-    {
-        _inventory = GameModel.Instance.Inventory;
-
-        _inventory.OnAdd(item =>
-        {
-            var view = Instantiate(itemPrefab, itemContainer);
-            view.GetComponent<ItemView>().Setup(item);
-            _itemViews[item] = view;
-        });
-
-        _inventory.OnRemove(item =>
-        {
-            if (_itemViews.TryGetValue(item, out var view))
-            {
-                Destroy(view);
-                _itemViews.Remove(item);
-            }
-        });
-
-        _inventory.OnClear(() =>
-        {
-            foreach (var view in _itemViews.Values)
-                Destroy(view);
-            _itemViews.Clear();
-        });
-    }
-}
-```
+`OnAdd`/`OnRemove`/`OnClear` return nothing; keep the delegate if you need to remove it later.
 
 ---
 
 ## ComputedProperty
 
-Derived value that automatically updates when dependencies change.
-
-### Basic Usage
+A value derived from other reactive properties. There is no public constructor: build one with
+`ComputedProperty<T>.From` (one to six typed dependencies), `FromMany` (any number, untyped), or
+`BindingScope.Computed` (one or two dependencies, owned by the scope).
 
 ```csharp
+// doc-sample: compiles
+using Strada.Core.Sync;
+
 var health = new ReactiveProperty<int>(100);
 var maxHealth = new ReactiveProperty<int>(100);
 
-// Computed property derived from two sources
-var healthPercent = new ComputedProperty<float>(
-    () => (float)health.Value / maxHealth.Value,
-    health, maxHealth // Dependencies
-);
+var percent = ComputedProperty<float>.From(health, maxHealth, (h, max) => (float)h / max);
+var token = percent.Subscribe(p => Debug.Log($"Health {p:P0}"));
 
-// Subscribe to computed value
-healthPercent.Subscribe(pct => healthBar.fillAmount = pct);
+health.Value = 50;       // percent.Value == 0.5
+maxHealth.Value = 200;   // percent.Value == 0.25
 
-// When either dependency changes, computed updates
-health.Value = 50;     // healthPercent becomes 0.5
-maxHealth.Value = 200; // healthPercent becomes 0.25
-```
+// Computed properties chain: a ComputedProperty is itself an IReadOnlyReactiveProperty<T>.
+var critical = ComputedProperty<bool>.From(percent, p => p < 0.3f);
 
-### Complex Computations
-
-```csharp
-var baseAttack = new ReactiveProperty<int>(10);
-var weaponBonus = new ReactiveProperty<int>(5);
-var buffMultiplier = new ReactiveProperty<float>(1.0f);
-
-var totalDamage = new ComputedProperty<int>(
-    () => (int)((baseAttack.Value + weaponBonus.Value) * buffMultiplier.Value),
-    baseAttack, weaponBonus, buffMultiplier
-);
-
-// totalDamage auto-updates when any input changes
-```
-
-### Chained Computations
-
-```csharp
+// More than six inputs: FromMany takes the computation first, then the dependencies.
 var a = new ReactiveProperty<int>(1);
 var b = new ReactiveProperty<int>(2);
+var sum = ComputedProperty<int>.FromMany(() => a.Value + b.Value, a, b);
 
-var sum = new ComputedProperty<int>(() => a.Value + b.Value, a, b);
-var doubled = new ComputedProperty<int>(() => sum.Value * 2, sum);
-
-// doubled updates when a or b changes
-a.Value = 5; // sum=7, doubled=14
+token.Dispose();
+critical.Dispose();
+percent.Dispose();       // releases its subscriptions on health and maxHealth
+sum.Dispose();
 ```
+
+`FromMany` accepts any reactive property of this module (each implements
+`IUntypedReactiveProperty`) and throws for a null or non-reactive dependency. While nobody
+subscribes, a computed property stays lazy: a dependency change only marks it stale, and the
+next read of `Value` recomputes. With subscribers it recomputes on each dependency change and
+notifies them only when the result changes.
+
+---
+
+## Operators
+
+Extension methods on `IReadOnlyReactiveProperty<T>` build derived properties:
+
+| Operator | Result |
+|---|---|
+| `Select(selector)` | `MappedProperty<TSource, TResult>` |
+| `Where(predicate)` | `FilteredProperty<T>` |
+| `CombineLatest(other, combiner)` | `CombinedProperty<T1, T2, TResult>` (also a three-source overload) |
+| `DistinctUntilChanged()` | `DistinctProperty<T>` |
+| `Throttle(intervalSeconds)` | `ThrottledProperty<T>` |
+| `BindTo(target)` / `BindTo(target, converter)` | one-way copy into a `ReactiveProperty`; returns `IDisposable` |
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.Sync;
+
+var gold = new ReactiveProperty<int>(0);
+var label = new ReactiveProperty<string>("");
+
+var text = gold.Select(g => $"Gold: {g}");
+var token = text.Subscribe(t => Debug.Log(t));
+
+var binding = gold.BindTo(label, g => g.ToString());   // label follows gold
+gold.Value = 10;                                       // label.Value == "10"
+
+binding.Dispose();
+token.Dispose();   // the chain built by Select releases itself once nobody subscribes
+```
+
+**Ownership.** An operator built by one of these extension methods belongs to its chain: when its
+last subscriber goes away it disposes itself and lets go of the operator it was built on. An
+operator handed to a `BindingScope` (through `Select`, `Where`, `CombineLatest`, `Computed`,
+`Track` or `Add`) belongs to the scope instead and lives until the scope is disposed, even if a
+consumer built on it is disposed first.
 
 ---
 
 ## BindingScope
 
-Manages subscriptions with automatic cleanup.
-
-### Basic Usage
-
-```csharp
-public class PlayerUI : MonoBehaviour
-{
-    private BindingScope _scope;
-
-    void Start()
-    {
-        _scope = new BindingScope();
-
-        var model = GameModel.Instance;
-
-        // All subscriptions tracked by scope
-        _scope.Bind(model.Health, v => healthBar.value = v);
-        _scope.Bind(model.Score, v => scoreText.text = v.ToString());
-        _scope.Bind(model.Level, v => levelText.text = $"Level {v}");
-    }
-
-    void OnDestroy()
-    {
-        // Automatically unsubscribes all
-        _scope.Dispose();
-    }
-}
-```
-
-### One-Way Binding
+Collects subscriptions and derived properties and disposes them together, in reverse order of
+registration. Anything added after the scope was disposed is disposed immediately.
 
 ```csharp
-// Property → UI
-_scope.Bind(health, value => healthText.text = value.ToString());
+// doc-sample: compiles
+using Strada.Core.Sync;
 
-// Property → Multiple targets
-_scope.Bind(score, value =>
-{
-    scoreText.text = value.ToString();
-    highScoreText.text = value > highScore ? "NEW HIGH!" : "";
-});
-```
-
-### Two-Way Binding
-
-```csharp
-// For input fields
-_scope.BindTwoWay(
-    playerName,
-    () => inputField.text,
-    value => inputField.text = value,
-    inputField.onValueChanged
-);
-```
-
----
-
-## Integration Patterns
-
-### Model-View Binding
-
-```csharp
-// Model
 public class PlayerModel
 {
     public ReactiveProperty<int> Health { get; } = new(100);
     public ReactiveProperty<int> MaxHealth { get; } = new(100);
     public ReactiveProperty<int> Gold { get; } = new(0);
-
-    public ComputedProperty<float> HealthPercent { get; }
-
-    public PlayerModel()
-    {
-        HealthPercent = new ComputedProperty<float>(
-            () => (float)Health.Value / MaxHealth.Value,
-            Health, MaxHealth
-        );
-    }
+    public ReactiveProperty<string> Name { get; } = new("Hero");
 }
 
-// View
-public class PlayerView : MonoBehaviour
+public class PlayerHud : MonoBehaviour
 {
-    public Slider healthBar;
-    public Text goldText;
-
     private BindingScope _scope;
 
     public void Bind(PlayerModel model)
     {
         _scope = new BindingScope();
-        _scope.Bind(model.HealthPercent, v => healthBar.value = v);
-        _scope.Bind(model.Gold, v => goldText.text = $"Gold: {v}");
+
+        _scope.Subscribe(model.Gold, g => Debug.Log($"Gold: {g}"));
+        _scope.SubscribeAndInvoke(model.Health, h => Debug.Log($"HP: {h}"));
+
+        var percent = _scope.Computed(model.Health, model.MaxHealth, (h, max) => (float)h / max);
+        _scope.Subscribe(percent, p => Debug.Log($"HP bar: {p:P0}"));
+
+        var shout = _scope.Select(model.Name, n => n.ToUpperInvariant());
+        _scope.Subscribe(shout, n => Debug.Log(n));
+
+        // Any IDisposable, typically a SubscriptionToken from elsewhere.
+        _scope.Add(model.MaxHealth.Subscribe(m => Debug.Log($"Max HP: {m}")));
     }
 
-    void OnDestroy() => _scope?.Dispose();
+    private void OnDestroy() => _scope?.Dispose();
 }
 ```
 
-### ECS → Patterns via ComponentChanged Events
+### Two-way binding
+
+`BindTwoWay` keeps two `ReactiveProperty` instances equal; the overload with converters keeps
+two properties of different types in step. On setup the target is set to the source's value
+(through its setter, so the target's subscribers see it).
 
 ```csharp
-// ECS system publishes component changes
-public class HealthSystem : SystemBase<Health>
+// doc-sample: compiles
+using Strada.Core.Sync;
+
+var scope = new BindingScope();
+var volume = new ReactiveProperty<float>(0.5f);
+var sliderValue = new ReactiveProperty<float>(0f);
+var volumeText = new ReactiveProperty<string>("");
+
+scope.BindTwoWay(volume, sliderValue);                 // sliderValue.Value == 0.5f
+scope.BindTwoWay(volume, volumeText,
+    v => v.ToString("0.00"),
+    s => float.TryParse(s, out var f) ? f : 0f);
+
+sliderValue.Value = 0.8f;                              // volume and volumeText follow
+scope.Dispose();
+```
+
+`ValidatedBinding<T>` is a two-way binding that only copies values a validator accepts
+(`new ValidatedBinding<T>(source, target, validator, onInvalid)`); hand it to `scope.Track`.
+
+Engine events (an input field's `onValueChanged`, a slider) are not reactive properties: forward
+them into a `ReactiveProperty` yourself and bind that.
+
+---
+
+## ECS to Views
+
+### Sync Events
+
+`SyncEvents.cs` defines the events that describe entity state changes:
+
+```csharp
+public readonly struct ComponentChanged<T> where T : unmanaged, IComponent   // Entity, OldValue, NewValue
+public readonly struct ComponentAdded<T>   where T : unmanaged, IComponent   // Entity, Value
+public readonly struct ComponentRemoved<T> where T : unmanaged, IComponent   // Entity, Value
+public readonly struct EntityCreated                                          // Entity
+public readonly struct EntityDestroyed                                        // Entity
+```
+
+Core publishes them in one place only: an `ECSAdapter` with `PublishSyncEvents = true` publishes
+them for the writes made through that adapter (`CreateEntity`, `DestroyEntity`, `AddComponent`,
+`SetComponent`, `RemoveComponent`) on the World's `EventBus`. It is off by default. A write made
+directly through the `EntityManager`, a system, a job or a command buffer publishes nothing;
+publish the event yourself there. Either way the event must carry the live entity handle
+(`EntityManager.GetEntity(index)`): `EntityMediator.OnComponentChanged` compares the whole
+handle, index and version, so `new Entity(index, 0)` never matches a live entity.
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.ECS.Systems;
+using Strada.Core.ECS.World;
+using Strada.Core.Sync;
+
+public struct Health : IComponent { public float Current; public float Max; public float DecayPerSecond; }
+
+// Writes through the adapter publish ComponentAdded/ComponentChanged/... on the World's bus.
+var world = new ECSBuilder().Build();
+var adapter = new ECSAdapter(world) { PublishSyncEvents = true };
+var token = world.EventBus.Subscribe<ComponentChanged<Health>>(e =>
+    Debug.Log($"{e.Entity.Index}: {e.OldValue.Current} -> {e.NewValue.Current}"));
+
+var entity = adapter.CreateEntity();                                   // EntityCreated
+adapter.AddComponent(entity, new Health { Current = 100, Max = 100 }); // ComponentAdded<Health>
+adapter.SetComponent(entity, new Health { Current = 50, Max = 100 });  // ComponentChanged<Health>
+
+token.Dispose();
+adapter.Dispose();
+world.Dispose();
+
+// A system writes through the EntityManager, so it publishes for itself.
+public class HealthDecaySystem : SystemBase<Health>
 {
-    private readonly IMessageBus _bus;
-
-    public HealthSystem(IMessageBus bus) => _bus = bus;
-
-    protected override void OnUpdateEntity(int entity, ref Health health, float dt)
+    protected override void OnUpdateEntity(int entityIndex, ref Health health, float deltaTime)
     {
         var old = health;
-        health.Current = Math.Max(0, health.Current - health.Decay * dt);
-
+        health.Current = Math.Max(0f, health.Current - health.DecayPerSecond * deltaTime);
         if (health.Current != old.Current)
-        {
-            _bus.Publish(new ComponentChanged<Health>(
-                new Entity(entity, 0), old, health));
-        }
+            EventBus?.Publish(new ComponentChanged<Health>(EntityManager.GetEntity(entityIndex), old, health));
     }
 }
+```
 
-// Controller subscribes to changes
-public class PlayerController
+### EntityMediator
+
+An `EntityMediator<TView>` connects one entity to one `View`. In `OnBind` it declares bindings
+(pulled from the entity on every sync) and bus subscriptions (removed again on unbind).
+
+```csharp
+// doc-sample: compiles
+using Strada.Core.ECS;
+using Strada.Core.Patterns;
+using Strada.Core.Sync;
+
+public struct Health : IComponent { public int Current; public int Max; }
+public struct PlayerDied { public int EntityIndex; }
+public struct HealPlayer { public Entity Target; public int Amount; }
+
+public class PlayerHealthView : View
 {
-    public PlayerController(IMessageBus bus, PlayerModel model)
+    public void SetHealth(int current, int max) => Debug.Log($"{current}/{max}");
+    public void ShowDeathScreen() => Debug.Log("dead");
+}
+
+public class PlayerHealthMediator : EntityMediator<PlayerHealthView>
+{
+    protected override void OnBind()
     {
-        bus.Subscribe<ComponentChanged<Health>>(e =>
+        // Pulled from the entity on every SyncBindings; onChanged runs when the value differs.
+        Bind<Health, int>(h => h.Current, current => View.SetHealth(current, GetComponent<Health>().Max));
+
+        // Or the whole component, compared bitwise.
+        AutoSync<Health>(h => View.SetHealth(h.Current, h.Max));
+
+        // Pushed: ComponentChanged<Health> events for this entity (see Sync Events).
+        OnComponentChanged<Health>(e => View.SetHealth(e.NewValue.Current, e.NewValue.Max));
+
+        // Any bus event; unsubscribed automatically on Unbind.
+        Subscribe<PlayerDied>(e =>
         {
-            if (e.Entity.Index == model.EntityId)
-                model.Health.Value = e.NewValue.Current;
+            if (e.EntityIndex == Entity.Index) View.ShowDeathScreen();
         });
-    }
-}
-```
 
-### Patterns → ECS via Commands
-
-```csharp
-// Define command struct
-public struct DealDamage
-{
-    public int TargetEntity;
-    public int Amount;
-}
-
-// ECS system handles command
-public class DamageSystem : SystemBase<Health>
-{
-    public DamageSystem(IMessageBus bus)
-    {
-        bus.RegisterCommandHandler<DealDamage>(HandleDamage);
-    }
-
-    private void HandleDamage(DealDamage cmd)
-    {
-        if (Entities.HasComponent<Health>(cmd.TargetEntity))
+        if (HasComponent<Health>())
         {
-            var health = Entities.GetComponent<Health>(cmd.TargetEntity);
-            health.Current -= cmd.Amount;
-            Entities.SetComponent(cmd.TargetEntity, health);
+            var health = GetComponent<Health>();
+            View.SetHealth(health.Current, health.Max);
         }
     }
-}
 
-// Controller sends command
-public class CombatController
-{
-    private readonly IMessageBus _bus;
+    protected override void OnUnbind() { }
 
-    public void Attack(int targetEntity, int damage)
-    {
-        _bus.Send(new DealDamage { TargetEntity = targetEntity, Amount = damage });
-    }
+    protected override void OnUpdate(float deltaTime) { }
+
+    // Ask the game to do something: a signal goes to its one registered handler.
+    public void OnHealButtonClicked() => SendSignal(new HealPlayer { Target = Entity, Amount = 50 });
 }
 ```
 
-### Reactive Properties with MessageBus
+`SendSignal` goes to the one handler registered with `IEventBus.RegisterSignalHandler<T>` and
+throws when none is registered (see [Messaging](Messaging.md)). `Publish` reaches every
+subscriber.
+
+What a mediator sees:
+
+| Member | Purpose |
+|---|---|
+| `Entities`, `Container`, `EventBus`, `View`, `Entity` | resolved by `Initialize(container)` (the `EntityManager` and `IEventBus` registered there) and set by `Bind` |
+| `OnInitialize()`, `OnBind()`, `OnUnbind()`, `OnUpdate(dt)`, `OnDispose()` | lifecycle hooks; `OnBind`/`OnUnbind` are abstract |
+| `Bind<TComponent, TProperty>(selector, onChanged)` | pull binding; overloads add a `setter` (used by `PushBindings`) and an `IEqualityComparer<TProperty>` |
+| `AutoSync<TComponent>(onChanged)` | pull binding over the whole component |
+| `OnComponentChanged<T>`, `Subscribe<TEvent>` | bus subscriptions released by `Unbind` |
+| `Publish<TEvent>`, `SendSignal<TSignal>` | outgoing messages |
+| `GetComponent<T>()`, `SetComponent<T>(value)`, `HasComponent<T>()`, `Resolve<T>()`, `AddDisposable(d)` | helpers on the bound entity and the container |
+| `SyncBindings()`, `PushBindings()`, `UpdateMediator(dt)`, `Unbind()`, `Dispose()` | public drivers; `MediatorRegistry` calls them for you |
+
+### MediatorRegistry
+
+`MediatorRegistry` rents mediators from a per-type pool, initializes and binds them, and drives
+the active ones. Nothing updates a registry unless you ask for it: create it with
+`autoUpdate: true` to have the Strada PlayerLoop run `UpdateAll` once per frame (bindings
+synced, then each mediator's `OnUpdate`) until the registry is disposed; otherwise call
+`SyncAll` or `UpdateAll` yourself.
 
 ```csharp
-// Update reactive properties from bus events
-bus.Subscribe<ComponentChanged<Health>>(e =>
-{
-    model.Health.Value = e.NewValue.Current;
-});
+// doc-sample: compiles
+using Strada.Core.Communication;
+using Strada.Core.DI;
+using Strada.Core.ECS;
+using Strada.Core.ECS.Core;
+using Strada.Core.Patterns;
+using Strada.Core.Sync;
 
-bus.Subscribe<GoldCollected>(e =>
+public struct Health : IComponent { public int Current; }
+public class HealthView : View { }
+public class HealthMediator : EntityMediator<HealthView>
 {
-    model.Gold.Value += e.Amount;
-});
+    protected override void OnBind() => AutoSync<Health>(h => Debug.Log(h.Current));
+    protected override void OnUnbind() { }
+}
+
+var entities = new EntityManager();
+var builder = new ContainerBuilder();
+builder.RegisterInstance(entities);
+builder.RegisterInstance<IEventBus>(new EventBus());
+using var container = builder.Build();
+
+var entity = entities.CreateEntity();
+entities.AddComponent(entity, new Health { Current = 10 });
+var view = new GameObject("Health").AddComponent<HealthView>();
+
+using var registry = new MediatorRegistry(container, autoUpdate: false);
+var mediator = registry.Create<HealthMediator, HealthView>(entity, view);
+
+registry.SyncAll();          // bindings only
+registry.UpdateAll(0.016f);  // bindings, then OnUpdate
+
+registry.Release<HealthMediator, HealthView>(mediator);   // unbind, back to the pool
+registry.ReleaseAll();       // dispose every active mediator
 ```
+
+A mediator whose `OnUnbind` throws is still unbound, its subscriptions are still released, and it
+is never returned to the pool; `ReleaseAll` releases the rest and rethrows the first exception.
 
 ---
 
 ## Best Practices
 
-### 1. Use BindingScope for Cleanup
-
-```csharp
-// Good - automatic cleanup
-private BindingScope _scope;
-
-void OnEnable()
-{
-    _scope = new BindingScope();
-    _scope.Bind(health, OnHealthChanged);
-}
-
-void OnDisable()
-{
-    _scope.Dispose();
-}
-
-// Avoid - manual management
-void OnEnable()
-{
-    health.Subscribe(_handler); // Easy to forget cleanup
-}
-```
-
-### 2. Keep Computed Logic Simple
-
-```csharp
-// Good - simple computation
-var total = new ComputedProperty<int>(() => a.Value + b.Value, a, b);
-
-// Avoid - complex side effects
-var bad = new ComputedProperty<int>(() =>
-{
-    SendAnalytics(); // Don't do side effects
-    return a.Value + b.Value;
-}, a, b);
-```
-
-### 3. Dispose When Done
-
-```csharp
-public class GameUI : MonoBehaviour
-{
-    private List<IDisposable> _disposables = new();
-
-    void Start()
-    {
-        var prop = new ReactiveProperty<int>(0);
-        _disposables.Add(prop);
-    }
-
-    void OnDestroy()
-    {
-        foreach (var d in _disposables)
-            d.Dispose();
-    }
-}
-```
-
-### 4. Use SetWithoutNotify for Batch Updates
-
-```csharp
-// Avoid multiple notifications
-model.Health.SetWithoutNotify(newHealth);
-model.MaxHealth.SetWithoutNotify(newMaxHealth);
-model.Shield.SetWithoutNotify(newShield);
-
-// Single notification at end
-model.Health.Notify();
-```
+1. **Dispose what you subscribe.** Keep the `SubscriptionToken`, or put it in a `BindingScope`
+   that a `MonoBehaviour` disposes in `OnDestroy`.
+2. **Keep computations pure.** A `ComputedProperty` or `Select` selector can run on any
+   dependency change; side effects belong in a subscriber.
+3. **Batch with `SetWithoutNotify` + `Notify`** when several values change together.
+4. **Publish live handles.** A sync event built from `new Entity(index, 0)` never reaches a
+   mediator; use `EntityManager.GetEntity(index)`.
+5. **Decide who drives mediators:** `autoUpdate: true`, or a call to `SyncAll`/`UpdateAll` in
+   your own loop, never both.
 
 ---
 
 ## API Reference
 
-### ReactiveProperty<T>
+### ReactiveProperty&lt;T&gt;
 
 ```csharp
 ReactiveProperty()
 ReactiveProperty(T initialValue)
 
 T Value { get; set; }
+int SubscriberCount { get; }
+bool HasSubscribers { get; }
 void SetWithoutNotify(T value)
-void Subscribe(Action<T> handler)
-void SubscribeAndInvoke(Action<T> handler)
+SubscriptionToken Subscribe(Action<T> handler)
+SubscriptionToken SubscribeAndInvoke(Action<T> handler)
 void Unsubscribe(Action<T> handler)
 void Notify()
+IDisposable SubscribeUntyped(Action onChanged)
 void Clear()
 void Dispose()
-
 static implicit operator T(ReactiveProperty<T> property)
 ```
 
-### ReactiveCollection<T>
+`IReadOnlyReactiveProperty<T>` is `Value` plus `Subscribe`. `ReactiveProperty<T>`,
+`ComputedProperty<T>` and the operator results implement it.
+
+### ReactiveCollection&lt;T&gt;
 
 ```csharp
 int Count { get; }
 T this[int index] { get; }
-
 void Add(T item)
 bool Remove(T item)
 void RemoveAt(int index)
 void Clear()
-
-void OnAdd(Action<T> handler)
-void OnRemove(Action<T> handler)
-void OnClear(Action handler)
-
-// Unsubscribe methods
-void OffAdd(Action<T> handler)
-void OffRemove(Action<T> handler)
-void OffClear(Action handler)
-
+void OnAdd(Action<T> handler)      void OffAdd(Action<T> handler)
+void OnRemove(Action<T> handler)   void OffRemove(Action<T> handler)
+void OnClear(Action handler)       void OffClear(Action handler)
 void Dispose()
 ```
 
-### ComputedProperty<T>
+### ComputedProperty&lt;T&gt;
 
 ```csharp
-ComputedProperty(Func<T> compute, params IReadOnlyReactiveProperty<object>[] dependencies)
-
+static ComputedProperty<T> From<T1>(IReadOnlyReactiveProperty<T1> dep1, Func<T1, T> computation)
+// ... up to From<T1, ..., T6>(dep1, ..., dep6, computation)
+static ComputedProperty<T> FromMany(Func<T> computation, params object[] dependencies)
 T Value { get; }
-void Subscribe(Action<T> handler)
-void Unsubscribe(Action<T> handler)
+SubscriptionToken Subscribe(Action<T> handler)
+IDisposable SubscribeUntyped(Action onChanged)
 void Dispose()
 ```
 
 ### BindingScope
 
 ```csharp
-void Bind<T>(IReadOnlyReactiveProperty<T> source, Action<T> target)
-void BindTwoWay<T>(ReactiveProperty<T> property, Func<T> getter, Action<T> setter, UnityEvent<T> changeEvent)
+T Track<T>(T disposable) where T : IDisposable
+IDisposable Add(IDisposable disposable)
+void Subscribe<T>(IReadOnlyReactiveProperty<T> property, Action<T> handler)
+void SubscribeAndInvoke<T>(ReactiveProperty<T> property, Action<T> handler)
+MappedProperty<TSource, TResult> Select<TSource, TResult>(IReadOnlyReactiveProperty<TSource> source, Func<TSource, TResult> selector)
+FilteredProperty<T> Where<T>(IReadOnlyReactiveProperty<T> source, Func<T, bool> predicate)
+CombinedProperty<T1, T2, TResult> CombineLatest<T1, T2, TResult>(source1, source2, Func<T1, T2, TResult> combiner)
+ComputedProperty<T> Computed<T1, T>(dep1, Func<T1, T> computation)
+ComputedProperty<T> Computed<T1, T2, T>(dep1, dep2, Func<T1, T2, T> computation)
+TwoWayBinding<T> BindTwoWay<T>(ReactiveProperty<T> source, ReactiveProperty<T> target)
+TwoWayBinding<TSource, TTarget> BindTwoWay<TSource, TTarget>(source, target, Func<TSource, TTarget> toTarget, Func<TTarget, TSource> toSource)
+void Dispose()
+```
+
+### MediatorRegistry
+
+```csharp
+MediatorRegistry(IContainer container)
+MediatorRegistry(IContainer container, bool autoUpdate)
+int ActiveCount { get; }
+TMediator Create<TMediator, TView>(Entity entity, TView view)
+void Release<TMediator, TView>(TMediator mediator)
+void SyncAll()
+void UpdateAll(float deltaTime)
+void ReleaseAll()
 void Dispose()
 ```
 
 ---
 
-## Migration: legacy Unsubscribe → SubscriptionToken
+## Migration: Unsubscribe → SubscriptionToken
 
-`ReactiveProperty<T>.Subscribe` and `SubscribeAndInvoke` now return a
-`Strada.Core.SubscriptionToken`. Disposing the token removes the
-handler — disposal is idempotent. `IReadOnlyReactiveProperty<T>.Unsubscribe`
-is marked `[Obsolete]` and scheduled for removal in the next major
-release.
+`ReactiveProperty<T>.Subscribe` and `SubscribeAndInvoke` return a `Strada.Core.SubscriptionToken`
+(they used to return `void`). Disposing the token removes the handler, and disposal is
+idempotent. `ReactiveProperty<T>.Unsubscribe(handler)` still works.
 
-| Before (legacy) | After (token) |
-|-----------------|---------------|
+| Before | After |
+|---|---|
 | `property.Subscribe(h); ... property.Unsubscribe(h);` | `var t = property.Subscribe(h); ... t.Dispose();` |
 | `property.SubscribeAndInvoke(h); ... property.Unsubscribe(h);` | `var t = property.SubscribeAndInvoke(h); ... t.Dispose();` |
 
-If you have a property typed as the read-only interface
-(`IReadOnlyReactiveProperty<T>`), use the `SubscribeToken` extension to
-get a token regardless of the underlying object's concrete type:
+`Subscribe` on `IReadOnlyReactiveProperty<T>` returns a token as well, so no extension method is
+needed for a property typed as the interface:
 
 ```csharp
-IReadOnlyReactiveProperty<int> health = enemy.Health;
-var token = health.SubscribeToken(OnHealthChanged);
-// ...
-token.Dispose();
-```
+// doc-sample: compiles
+using Strada.Core.Sync;
 
-Or aggregate with a `BindingScope`:
-
-```csharp
+IReadOnlyReactiveProperty<int> health = new ReactiveProperty<int>(10);
 var scope = new BindingScope();
-scope.Subscribe(player.Position, OnMove);
-scope.Add(enemy.Health.SubscribeToken(OnHealth));
-// ...
-scope.Dispose();   // releases all subscriptions in LIFO order
+scope.Add(health.Subscribe(h => Debug.Log(h)));
+scope.Subscribe(health, h => Debug.Log($"again {h}"));
+scope.Dispose();   // releases both subscriptions in LIFO order
 ```
 
-Derived reactive types (`MappedProperty`, `FilteredProperty`,
-`CombinedProperty`, `ThrottledProperty`, `DistinctProperty`,
-`PropertyBinding`, `ConvertedBinding`, `TwoWayBinding`,
-`ValidatedBinding`, `ComputedProperty`) already capture tokens
-internally and dispose them when their own `Dispose` runs.
+Derived types (`MappedProperty`, `FilteredProperty`, `CombinedProperty`, `ThrottledProperty`,
+`DistinctProperty`, `PropertyBinding`, `ConvertedBinding`, `TwoWayBinding`, `ValidatedBinding`,
+`ComputedProperty`) hold their own tokens and dispose them in their own `Dispose`.
 
 ---
 
@@ -818,4 +613,4 @@ internally and dispose them when their own `Dispose` runs.
 
 - [DI Container](DI.md) - Dependency injection
 - [ECS System](ECS.md) - Entity Component System
-- [Messaging](Messaging.md) - Event system
+- [Messaging](Messaging.md) - Events, signals and queries

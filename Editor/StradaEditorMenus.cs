@@ -127,7 +127,7 @@ namespace Strada.Core.Editor
             BusDebuggerWindow.ShowWindow();
         }
 
-        [MenuItem(MenuRoot + "Debugger/Time Machine %#t", priority = 122)]
+        [MenuItem(MenuRoot + "Debugger/Time Machine (Experimental) %#t", priority = 122)]
         private static void OpenTimeMachine()
         {
             TimeMachineWindow.ShowWindow();
@@ -173,37 +173,37 @@ namespace Strada.Core.Editor
             }
         }
 
-        [MenuItem(MenuRoot + "Settings/Hot Reload/Enable Hot Reload", priority = 310)]
+        [MenuItem(MenuRoot + "Settings/Hot Reload (Experimental)/Enable Hot Reload", priority = 310)]
         private static void ToggleHotReload()
         {
             HotReloadManager.IsEnabled = !HotReloadManager.IsEnabled;
             Debug.Log($"[Strada] Hot Reload {(HotReloadManager.IsEnabled ? "enabled" : "disabled")}");
         }
 
-        [MenuItem(MenuRoot + "Settings/Hot Reload/Enable Hot Reload", true)]
+        [MenuItem(MenuRoot + "Settings/Hot Reload (Experimental)/Enable Hot Reload", true)]
         private static bool ToggleHotReloadValidate()
         {
-            Menu.SetChecked(MenuRoot + "Settings/Hot Reload/Enable Hot Reload", HotReloadManager.IsEnabled);
+            Menu.SetChecked(MenuRoot + "Settings/Hot Reload (Experimental)/Enable Hot Reload", HotReloadManager.IsEnabled);
             return true;
         }
 
-        [MenuItem(MenuRoot + "Settings/Hot Reload/Show Notifications", priority = 311)]
+        [MenuItem(MenuRoot + "Settings/Hot Reload (Experimental)/Show Notifications", priority = 311)]
         private static void ToggleHotReloadNotifications()
         {
             HotReloadManager.NotificationsEnabled = !HotReloadManager.NotificationsEnabled;
         }
 
-        [MenuItem(MenuRoot + "Settings/Hot Reload/Show Notifications", true)]
+        [MenuItem(MenuRoot + "Settings/Hot Reload (Experimental)/Show Notifications", true)]
         private static bool ToggleHotReloadNotificationsValidate()
         {
-            Menu.SetChecked(MenuRoot + "Settings/Hot Reload/Show Notifications", HotReloadManager.NotificationsEnabled);
+            Menu.SetChecked(MenuRoot + "Settings/Hot Reload (Experimental)/Show Notifications", HotReloadManager.NotificationsEnabled);
             return true;
         }
 
-        [MenuItem(MenuRoot + "Settings/Hot Reload/Open Settings...", priority = 320)]
+        [MenuItem(MenuRoot + "Settings/Hot Reload (Experimental)/Open Settings...", priority = 320)]
         private static void OpenHotReloadSettings()
         {
-            SettingsService.OpenProjectSettings("Project/Strada/Hot Reload");
+            SettingsService.OpenProjectSettings(HotReloadSettingsProvider.SettingsPath);
         }
 
         [MenuItem(MenuRoot + "Documentation/Open Local Docs", priority = 200)]

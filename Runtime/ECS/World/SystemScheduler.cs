@@ -4,7 +4,7 @@ using System.Runtime.CompilerServices;
 
 namespace Strada.Core.ECS.World
 {
-    public sealed class SystemScheduler : IDisposable
+    public sealed class SystemScheduler : IDisposable, ISystemTimingSource
     {
         private readonly List<ISystem>[] _systemsByPhase;
         private readonly List<ISystem> _allSystems;
@@ -37,7 +37,9 @@ namespace Strada.Core.ECS.World
             // Initialize() short-circuits once it has run, so a system registered afterwards
             // would otherwise never receive Initialize at all: a SystemBase subclass then
             // returns immediately from every Update, and a hand-written ISystem runs
-            // uninitialized. Both failures are silent.
+            // uninitialized. Both failures are silent. A system registered DURING
+            // Initialize (from another system's OnInitialize) into a phase the loop has
+            // already passed is picked up by the sweep at the end of Initialize (ECS-08).
             if (_initialized)
                 InitializeSystem(system);
         }
@@ -55,6 +57,20 @@ namespace Strada.Core.ECS.World
                     for (int i = 0; i < systems.Count; i++)
                         InitializeSystem(systems[i]);
                 }
+
+                // Anything added while the loop above ran, whatever phase it went into.
+                // Each pass can add more; stop when a pass finds nothing new.
+                bool found;
+                do
+                {
+                    found = false;
+                    for (int i = 0; i < _allSystems.Count; i++)
+                    {
+                        if (_initializedSystems.Contains(_allSystems[i])) continue;
+                        InitializeSystem(_allSystems[i]);
+                        found = true;
+                    }
+                } while (found);
             }
             finally
             {
@@ -62,6 +78,10 @@ namespace Strada.Core.ECS.World
                 _initialized = true;
             }
         }
+
+        // Which systems have had Initialize called, so the post-loop sweep in Initialize and
+        // AddSystem never call it twice on the same instance.
+        private readonly HashSet<ISystem> _initializedSystems = new HashSet<ISystem>();
 
         /// <summary>
         /// Initializes one system, isolating a throwing OnInitialize the same way RunPhase
@@ -72,8 +92,9 @@ namespace Strada.Core.ECS.World
         /// it stays uninitialized — which for SystemBase means Update returns immediately,
         /// forever, with no further sign that anything is wrong.
         /// </remarks>
-        private static void InitializeSystem(ISystem system)
+        private void InitializeSystem(ISystem system)
         {
+            if (!_initializedSystems.Add(system)) return;
             try
             {
                 system.Initialize();
@@ -122,7 +143,20 @@ namespace Strada.Core.ECS.World
                 long elapsed = System.Diagnostics.Stopwatch.GetTimestamp() - start;
                 _lastExecutionTimes[systems[i].GetType()] =
                     elapsed * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                _lastExecutionFrame = UnityEngine.Time.frameCount;
+                _lastExecutionFrames[systems[i].GetType()] = _lastExecutionFrame;
 #endif
+            }
+        }
+
+        /// <inheritdoc/>
+        public void CollectSystems(List<(Type type, UpdatePhase phase)> output)
+        {
+            for (int phase = 0; phase < _systemsByPhase.Length; phase++)
+            {
+                var systems = _systemsByPhase[phase];
+                for (int i = 0; i < systems.Count; i++)
+                    output.Add((systems[i].GetType(), (UpdatePhase)phase));
             }
         }
 
@@ -154,9 +188,17 @@ namespace Strada.Core.ECS.World
 #endif
         }
 
-#if UNITY_EDITOR
+        // Kept in every build so ISystemTimingSource is one contract: outside the editor the
+        // dictionary simply never fills.
         private readonly Dictionary<Type, double> _lastExecutionTimes = new Dictionary<Type, double>();
+        private readonly Dictionary<Type, int> _lastExecutionFrames = new Dictionary<Type, int>();
+        private int _lastExecutionFrame = -1;
+        public IReadOnlyDictionary<Type, int> LastExecutionFrames => _lastExecutionFrames;
+
+        /// <inheritdoc/>
         public IReadOnlyDictionary<Type, double> LastExecutionTimes => _lastExecutionTimes;
-#endif
+
+        /// <inheritdoc/>
+        public int LastExecutionFrame => _lastExecutionFrame;
     }
 }

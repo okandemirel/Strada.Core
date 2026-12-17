@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
@@ -16,6 +17,31 @@ namespace Strada.Core.Sync
     public sealed class ComponentBinding<TComponent, TProperty> : IComponentBinding
         where TComponent : unmanaged, IComponent
     {
+        // "Changed" is decided as it always was, by object.Equals(object, object) — which boxed
+        // both values on every Sync for a value-type TProperty (M03-11). The typed default
+        // comparer avoids the boxing, but it calls IEquatable<TProperty>.Equals, which a type
+        // may define differently from Equals(object) (identity only, say) and so miss changes.
+        // It is therefore used only where it provably agrees with object.Equals: primitives,
+        // enums, string, and types that implement IEquatable<TProperty> AND override
+        // Equals(object) themselves (float, Vector3, decimal...). Every other value type keeps
+        // object.Equals and still boxes, as before; pass an IEqualityComparer through the
+        // constructor (or EntityMediator.Bind) overload to make such a binding allocation-free.
+        private static readonly bool TypedEqualityAgrees = TypedEqualityAgreesWithObjectEquals();
+        private static readonly EqualityComparer<TProperty> TypedComparer = EqualityComparer<TProperty>.Default;
+
+        private static bool TypedEqualityAgreesWithObjectEquals()
+        {
+            var type = typeof(TProperty);
+            if (!type.IsValueType) return false;        // object.Equals does not box a reference
+            if (type.IsPrimitive || type.IsEnum) return true;
+            if (!typeof(IEquatable<TProperty>).IsAssignableFrom(type)) return false;
+            var equalsObject = type.GetMethod(nameof(Equals), new[] { typeof(object) });
+            return equalsObject != null && equalsObject.DeclaringType == type;
+        }
+
+        // Null: the rule above. Set only by the overload that takes a comparer.
+        private readonly IEqualityComparer<TProperty> _comparer;
+
         private readonly EntityManager _entities;
         private readonly Func<TComponent, TProperty> _selector;
         private readonly Func<TComponent, TProperty, TComponent> _setter;
@@ -74,6 +100,23 @@ namespace Strada.Core.Sync
             }
         }
 
+        /// <summary>
+        /// A binding that decides "changed" with <paramref name="comparer"/> (null: the default
+        /// rule, object.Equals). For a struct property whose default comparison boxes on every
+        /// Sync (see the note on the fields). <paramref name="setter"/> may be null.
+        /// </summary>
+        public ComponentBinding(
+            EntityManager entities,
+            Entity entity,
+            Func<TComponent, TProperty> selector,
+            Func<TComponent, TProperty, TComponent> setter,
+            Action<TProperty> onChanged,
+            IEqualityComparer<TProperty> comparer)
+            : this(entities, entity, selector, setter, onChanged)
+        {
+            _comparer = comparer;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Sync()
         {
@@ -98,7 +141,10 @@ namespace Strada.Core.Sync
                 var component = _entities.GetComponent<TComponent>(_entity);
                 var newValue = _selector(component);
 
-                if (!Equals(_lastValue, newValue))
+                bool same = _comparer != null ? _comparer.Equals(_lastValue, newValue)
+                    : TypedEqualityAgrees ? TypedComparer.Equals(_lastValue, newValue)
+                    : Equals(_lastValue, newValue);
+                if (!same)
                 {
                     _lastValue = newValue;
                     _dirty = true;
@@ -202,7 +248,11 @@ namespace Strada.Core.Sync
                 }
 
                 var current = _entities.GetComponent<TComponent>(_entity);
-                if (!_lastValue.Equals(current))
+                // Bitwise, as ComponentBinding<T> compares: _lastValue.Equals(current) was
+                // ValueType.Equals(object) and boxed on every Sync (M03-11). Padding bytes or
+                // -0 against +0 can differ while the fields are equal; that reports one extra
+                // change, never a missed one.
+                if (!ComponentBinding<TComponent>.BitwiseEquals(_lastValue, current))
                 {
                     _lastValue = current;
                     _dirty = true;

@@ -3,8 +3,8 @@
   "version": "2.0.0-alpha.1",
   "displayName": "Strada Framework Core",
   "description": "The world's first truly unified MVCS+ECS framework for Unity. Combines enterprise-grade dependency injection with performance-critical ECS simulation, wrapped in a ScriptableObject-driven modular architecture.",
-  "unity": "6000.0",
-  "unityRelease": "0f1",
+  "unity": "6000.3",
+  "unityRelease": "22f1",
   "keywords": [
     "framework",
     "architecture",
@@ -22,26 +22,11 @@
   },
   "type": "library",
   "dependencies": {
-    "com.unity.entities": "1.0.16",
-    "com.unity.burst": "1.8.12",
-    "com.unity.collections": "2.4.0",
-    "com.unity.mathematics": "1.3.1"
-  },
-  "samples": [
-    {
-      "displayName": "Getting Started",
-      "description": "Simple example showing basic MVCS setup with DI container",
-      "path": "Samples~/GettingStarted"
-    },
-    {
-      "displayName": "ECS Integration",
-      "description": "Example demonstrating ECS system integration with MVCS",
-      "path": "Samples~/ECSIntegration"
-    },
-    {
-      "displayName": "Hybrid Architecture",
-      "description": "Complete example with MVCS+ECS unified architecture",
-      "path": "Samples~/HybridArchitecture"
-    }
-  ]
+    "com.unity.burst": "1.8.24",
+    "com.unity.collections": "2.5.1",
+    "com.unity.modules.audio": "1.0.0",
+    "com.unity.modules.particlesystem": "1.0.0",
+    "com.unity.modules.screencapture": "1.0.0",
+    "com.unity.modules.ui": "1.0.0"
+  }
 }

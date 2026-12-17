@@ -1,17 +1,20 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text;
 using System.Text.RegularExpressions;
 using Strada.Core.Editor.ModuleGenerator.Config;
 using Strada.Core.Editor.ModuleGenerator.Models;
+using Strada.Core.Editor.ModuleGenerator.Templates;
 using UnityEditor;
 using UnityEngine;
 
 namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
 {
     /// <summary>
-    /// Generates all code files for the module.
+    /// Writes the module's code files. The source text itself comes from
+    /// <see cref="ModuleSourceTemplates"/>, which has no Unity dependency and is compiled
+    /// against the real framework for every supported selection in the Unity-free tests;
+    /// this step only decides where the files go and writes them.
     /// </summary>
     public class FileGenerationStep : IGenerationStep
     {
@@ -34,100 +37,60 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             var basePath = context.Definition.FullPath;
             var name = context.Definition.ModuleName;
             var ns = context.Definition.FullNamespace;
-            var components = context.Definition.Components;
 
             if (!ValidNamespaceRegex.IsMatch(ns))
                 return StepResult.Error($"Invalid namespace '{ns}': must contain only valid C# identifier characters");
 
-            var fileEntries = BuildFileEntries(basePath, name, ns, components, context.Definition.ModuleType);
+            var options = ToOptions(context.Definition.Components, context.Definition.ModuleType, _settings);
+            var files = ModuleSourceTemplates.Files(name, ns, options);
 
-            int filesCreated = 0;
-            foreach (var entry in fileEntries)
-            {
-                if (entry.Enabled)
-                {
-                    CreateFile(entry.Path, entry.ContentGenerator(), context);
-                    filesCreated++;
-                }
-            }
+            // The project's config decides the folder of each component; the template only
+            // knows the default. The same config drove the folder step, so a file always
+            // lands in a folder that step created.
+            var config = DirectoryStructureConfig.GetOrCreateConfig();
+            if (config.PendingMigration != null)
+                return StepResult.Error("The directory layout config needs a migration decision before modules can be generated (Strada ▸ Module Generator ▸ Migrate Directory Config).");
+            foreach (var file in files)
+                CreateFile($"{basePath}/{config.FolderFor(file.Component)}/{file.FileName}", file.Source, context);
 
             AssetDatabase.Refresh();
 
-            return StepResult.Ok($"Created {filesCreated} files");
+            return StepResult.Ok($"Created {files.Count} files");
         }
 
-        private List<FileEntry> BuildFileEntries(string basePath, string name, string ns,
-            ComponentSelection components, ModuleType moduleType)
+        /// <summary>
+        /// Maps the generator's selection onto the template options. This is the one place
+        /// where "what the user ticked" becomes "what the files may refer to": the module
+        /// config is only generated for a Main module, and every other flag passes through.
+        /// </summary>
+        internal static ModuleTemplateOptions ToOptions(ComponentSelection c, ModuleType moduleType, StradaGeneratorSettings settings)
         {
-            return new List<FileEntry>
-            {
-                new FileEntry(
-                    components.ModuleConfig && moduleType == ModuleType.Main,
-                    $"{basePath}/Scripts/{name}ModuleConfig.cs",
-                    () => GenerateModuleConfig(name, ns)),
-                new FileEntry(
-                    components.ServiceInterface,
-                    $"{basePath}/Scripts/Interfaces/I{name}Service.cs",
-                    () => GenerateServiceInterface(name, ns)),
-                new FileEntry(
-                    components.Service,
-                    $"{basePath}/Scripts/Services/{name}Service.cs",
-                    () => GenerateService(name, ns, components.ServiceInterface)),
-                new FileEntry(
-                    components.Controller,
-                    $"{basePath}/Scripts/Controllers/{name}Controller.cs",
-                    () => GenerateController(name, ns, components.ServiceInterface)),
-                new FileEntry(
-                    components.Model,
-                    $"{basePath}/Scripts/Models/{name}Model.cs",
-                    () => GenerateModel(name, ns)),
-                new FileEntry(
-                    components.View,
-                    $"{basePath}/Scripts/Views/{name}View.cs",
-                    () => GenerateView(name, ns)),
-                new FileEntry(
-                    components.EcsSystem,
-                    $"{basePath}/Scripts/Systems/{name}System.cs",
-                    () => GenerateSystem(name, ns)),
-                new FileEntry(
-                    components.EcsComponent,
-                    $"{basePath}/Scripts/Components/{name}Component.cs",
-                    () => GenerateComponent(name, ns)),
-                new FileEntry(
-                    components.EntityMediator,
-                    $"{basePath}/Scripts/Views/{name}Mediator.cs",
-                    () => GenerateMediator(name, ns)),
-                new FileEntry(
-                    components.ConfigData,
-                    $"{basePath}/Scripts/Data/UnityObjects/CD_{name}.cs",
-                    () => GenerateConfigData(name, ns)),
-                new FileEntry(
-                    components.ValueObject,
-                    $"{basePath}/Scripts/Data/ValueObjects/{name}Config.cs",
-                    () => GenerateValueObject(name, ns)),
-                new FileEntry(
-                    components.Events,
-                    $"{basePath}/Scripts/Events/{name}Events.cs",
-                    () => GenerateEvents(name, ns)),
-                new FileEntry(
-                    components.Signals,
-                    $"{basePath}/Scripts/Events/{name}Signals.cs",
-                    () => GenerateSignals(name, ns)),
-                new FileEntry(
-                    components.RuntimeTests,
-                    $"{basePath}/Tests/Runtime/{name}Tests.cs",
-                    () => GenerateRuntimeTests(name, ns)),
-                new FileEntry(
-                    components.EditorTests,
-                    $"{basePath}/Tests/Editor/{name}EditorTests.cs",
-                    () => GenerateEditorTests(name, ns)),
-            };
+            return new ModuleTemplateOptions(
+                moduleConfig: c.ModuleConfig && moduleType == ModuleType.Main,
+                serviceInterface: c.ServiceInterface,
+                service: c.Service,
+                controller: c.Controller,
+                model: c.Model,
+                view: c.View,
+                ecsSystem: c.EcsSystem,
+                ecsComponent: c.EcsComponent,
+                entityMediator: c.EntityMediator,
+                configData: c.ConfigData,
+                valueObject: c.ValueObject,
+                events: c.Events,
+                signals: c.Signals,
+                runtimeTests: c.RuntimeTests,
+                editorTests: c.EditorTests,
+                summaries: settings == null || settings.GenerateSummaries);
         }
 
         private void CreateFile(string path, string content, GenerationContext context)
         {
+            // The generator's own containment check: a raw StartsWith(Application.dataPath)
+            // compared backslashes with forward slashes on Windows and refused every file,
+            // and let a sibling such as "AssetsEvil" through everywhere else (M06-01).
             var fullPath = Path.GetFullPath(path);
-            if (!fullPath.StartsWith(Application.dataPath))
+            if (!StradaModuleGenerator.IsInsideAssetsFolder(fullPath))
                 throw new InvalidOperationException($"Path outside project: {fullPath}");
 
             var dir = Path.GetDirectoryName(fullPath);
@@ -157,10 +120,9 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
         /// Renders the file that generation would actually write, for the preview panel.
         /// </summary>
         /// <remarks>
-        /// The preview used to keep its own copy of these twelve templates, which had already
-        /// drifted from what generation emits (the service base clause and the controller's
-        /// injected service were unconditional in the preview but conditional here). Routing the
-        /// preview through the same methods is the only way the two cannot disagree.
+        /// The preview used to keep its own copy of these templates, which had already drifted
+        /// from what generation emits. Routing the preview through the same templates, with
+        /// the same selection, is the only way the two cannot disagree.
         ///
         /// Dispatch is on exact file names built from <paramref name="moduleName"/> rather than
         /// on suffix tests, because suffix tests are ambiguous: a module called "Inventory"
@@ -170,342 +132,28 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
         internal static string GeneratePreview(string fileName, string moduleName, string ns,
             StradaGeneratorSettings settings, ComponentSelection components)
         {
-            var step = new FileGenerationStep
-            {
-                _settings = settings ?? StradaGeneratorSettings.GetOrCreateSettings()
-            };
-
+            settings ??= StradaGeneratorSettings.GetOrCreateSettings();
             // A caller that does not know the selection gets the generator's common case.
-            var hasServiceInterface = components?.ServiceInterface ?? true;
+            var selection = components ?? new ComponentSelection();
+            var o = ToOptions(selection, ModuleType.Main, settings);
 
-            if (fileName == $"{moduleName}ModuleConfig.cs") return step.GenerateModuleConfig(moduleName, ns);
-            if (fileName == $"I{moduleName}Service.cs") return step.GenerateServiceInterface(moduleName, ns);
-            if (fileName == $"{moduleName}Service.cs") return step.GenerateService(moduleName, ns, hasServiceInterface);
-            if (fileName == $"{moduleName}Controller.cs") return step.GenerateController(moduleName, ns, hasServiceInterface);
-            if (fileName == $"{moduleName}Model.cs") return step.GenerateModel(moduleName, ns);
-            if (fileName == $"{moduleName}View.cs") return step.GenerateView(moduleName, ns);
-            if (fileName == $"{moduleName}System.cs") return step.GenerateSystem(moduleName, ns);
-            if (fileName == $"{moduleName}Component.cs") return step.GenerateComponent(moduleName, ns);
-            if (fileName == $"{moduleName}Mediator.cs") return step.GenerateMediator(moduleName, ns);
-            if (fileName == $"CD_{moduleName}.cs") return step.GenerateConfigData(moduleName, ns);
-            if (fileName == $"{moduleName}Config.cs") return step.GenerateValueObject(moduleName, ns);
-            if (fileName == $"{moduleName}Events.cs") return step.GenerateEvents(moduleName, ns);
-            if (fileName == $"{moduleName}Signals.cs") return step.GenerateSignals(moduleName, ns);
-            if (fileName == $"{moduleName}EditorTests.cs") return step.GenerateEditorTests(moduleName, ns);
-            if (fileName == $"{moduleName}Tests.cs") return step.GenerateRuntimeTests(moduleName, ns);
+            if (fileName == $"{moduleName}ModuleConfig.cs") return ModuleSourceTemplates.ModuleConfig(moduleName, ns, o);
+            if (fileName == $"I{moduleName}Service.cs") return ModuleSourceTemplates.ServiceInterface(moduleName, ns, o);
+            if (fileName == $"{moduleName}Service.cs") return ModuleSourceTemplates.Service(moduleName, ns, o);
+            if (fileName == $"{moduleName}Controller.cs") return ModuleSourceTemplates.Controller(moduleName, ns, o);
+            if (fileName == $"{moduleName}Model.cs") return ModuleSourceTemplates.Model(moduleName, ns, o);
+            if (fileName == $"{moduleName}View.cs") return ModuleSourceTemplates.View(moduleName, ns, o);
+            if (fileName == $"{moduleName}System.cs") return ModuleSourceTemplates.System(moduleName, ns, o);
+            if (fileName == $"{moduleName}Component.cs") return ModuleSourceTemplates.Component(moduleName, ns, o);
+            if (fileName == $"{moduleName}Mediator.cs") return ModuleSourceTemplates.Mediator(moduleName, ns, o);
+            if (fileName == $"CD_{moduleName}.cs") return ModuleSourceTemplates.ConfigData(moduleName, ns, o);
+            if (fileName == $"{moduleName}Config.cs") return ModuleSourceTemplates.ValueObject(moduleName, ns, o);
+            if (fileName == $"{moduleName}Events.cs") return ModuleSourceTemplates.Events(moduleName, ns, o);
+            if (fileName == $"{moduleName}Signals.cs") return ModuleSourceTemplates.Signals(moduleName, ns, o);
+            if (fileName == $"{moduleName}EditorTests.cs") return ModuleSourceTemplates.EditorTests(moduleName, ns);
+            if (fileName == $"{moduleName}Tests.cs") return ModuleSourceTemplates.RuntimeTests(moduleName, ns);
 
             return $"// Preview not available for {fileName}";
-        }
-
-        private string WrapInNamespace(string ns, string[] usings, Action<StringBuilder> writeBody)
-        {
-            var sb = new StringBuilder();
-            foreach (var u in usings)
-                sb.AppendLine(u);
-            if (usings.Length > 0)
-                sb.AppendLine();
-            sb.AppendLine($"namespace {ns}");
-            sb.AppendLine("{");
-            writeBody(sb);
-            sb.AppendLine("}");
-            return sb.ToString();
-        }
-
-        private string GenerateModuleConfig(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using UnityEngine;", "using Strada.Core.DI;", "using Strada.Core.Modules;" }, sb =>
-            {
-                AddSummary(sb, $"Module configuration for {name}.", 1);
-                sb.AppendLine($"    [CreateAssetMenu(fileName = \"{name}ModuleConfig\", menuName = \"{name}/Module Config\")]");
-                sb.AppendLine($"    public class {name}ModuleConfig : ModuleConfig");
-                sb.AppendLine("    {");
-                sb.AppendLine("        protected override void Configure(IModuleBuilder builder)");
-                sb.AppendLine("        {");
-                sb.AppendLine($"            builder.RegisterService<I{name}Service, {name}Service>();");
-                sb.AppendLine($"            builder.RegisterController<{name}Controller>();");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        public override void Initialize(IServiceLocator services)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            var container = services.Get<IContainer>();");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        public override void Shutdown()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateServiceInterface(string name, string ns)
-        {
-            return WrapInNamespace(ns, Array.Empty<string>(), sb =>
-            {
-                AddSummary(sb, $"Service interface for {name} functionality.", 1);
-                sb.AppendLine($"    public interface I{name}Service");
-                sb.AppendLine("    {");
-                sb.AppendLine("        void Initialize();");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateService(string name, string ns, bool hasInterface)
-        {
-            var iface = hasInterface ? $" : I{name}Service" : "";
-            return WrapInNamespace(ns, new[] { "using Strada.Core.DI.Attributes;", "using Strada.Core.Communication;" }, sb =>
-            {
-                AddSummary(sb, $"Service implementation for {name}.", 1);
-                sb.AppendLine($"    public class {name}Service{iface}");
-                sb.AppendLine("    {");
-                sb.AppendLine("        [Inject] private readonly EventBus _eventBus;");
-                sb.AppendLine();
-                sb.AppendLine("        public void Initialize()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateController(string name, string ns, bool hasServiceInterface)
-        {
-            return WrapInNamespace(ns, new[] { "using Strada.Core.DI.Attributes;", "using Strada.Core.Communication;" }, sb =>
-            {
-                AddSummary(sb, $"Controller for {name} functionality.", 1);
-                sb.AppendLine($"    public class {name}Controller");
-                sb.AppendLine("    {");
-                if (hasServiceInterface)
-                {
-                    sb.AppendLine($"        [Inject] private readonly I{name}Service _service;");
-                }
-                sb.AppendLine("        [Inject] private readonly EventBus _eventBus;");
-                sb.AppendLine();
-                sb.AppendLine("        public void Initialize()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        public void Tick(float deltaTime)");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateModel(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using Strada.Core.Sync;" }, sb =>
-            {
-                AddSummary(sb, $"Model for {name} state management.", 1);
-                sb.AppendLine($"    public class {name}Model");
-                sb.AppendLine("    {");
-                sb.AppendLine($"        public ReactiveProperty<int> Value {{ get; }} = new(0);");
-                sb.AppendLine();
-                sb.AppendLine("        public void Reset()");
-                sb.AppendLine("        {");
-                sb.AppendLine("            Value.Value = 0;");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateView(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using UnityEngine;", "using Strada.Core.Patterns;" }, sb =>
-            {
-                AddSummary(sb, $"View for {name} visual representation.", 1);
-                sb.AppendLine($"    public class {name}View : View");
-                sb.AppendLine("    {");
-                sb.AppendLine("        public override void Initialize()");
-                sb.AppendLine("        {");
-                sb.AppendLine("            base.Initialize();");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        protected override void OnShow()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        protected override void OnHide()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateSystem(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using Strada.Core.ECS;", "using Strada.Core.ECS.Systems;" }, sb =>
-            {
-                AddSummary(sb, $"ECS System for {name} processing.", 1);
-                sb.AppendLine("    [SystemOrder(0)]");
-                sb.AppendLine($"    public class {name}System : SystemBase");
-                sb.AppendLine("    {");
-                sb.AppendLine("        protected override void OnInitialize()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        protected override void OnUpdate(float deltaTime)");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        protected override void OnDispose()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateComponent(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using System.Runtime.InteropServices;", "using Strada.Core.ECS;" }, sb =>
-            {
-                AddSummary(sb, $"ECS Component for {name} data.", 1);
-                sb.AppendLine("    [StructLayout(LayoutKind.Sequential)]");
-                sb.AppendLine($"    public struct {name}Component : IComponent");
-                sb.AppendLine("    {");
-                sb.AppendLine("        public float Value;");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateMediator(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using Strada.Core.Sync;" }, sb =>
-            {
-                AddSummary(sb, $"Entity mediator for {name} view binding.", 1);
-                sb.AppendLine($"    public class {name}Mediator : EntityMediator<{name}View>");
-                sb.AppendLine("    {");
-                sb.AppendLine("        protected override void OnBind()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        protected override void OnUnbind()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateConfigData(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using UnityEngine;", "using Strada.Core.Data;" }, sb =>
-            {
-                AddSummary(sb, $"Configuration data for {name}.", 1);
-                sb.AppendLine($"    [CreateAssetMenu(fileName = \"CD_{name}\", menuName = \"{name}/Config/{name}\")]");
-                sb.AppendLine($"    public class CD_{name} : ConfigData<{name}Config>");
-                sb.AppendLine("    {");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateValueObject(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using System;", "using UnityEngine;" }, sb =>
-            {
-                AddSummary(sb, $"Value object for {name} configuration.", 1);
-                sb.AppendLine("    [Serializable]");
-                sb.AppendLine($"    public class {name}Config");
-                sb.AppendLine("    {");
-                sb.AppendLine("        [SerializeField] private string _id;");
-                sb.AppendLine("        [SerializeField] private int _value;");
-                sb.AppendLine();
-                sb.AppendLine("        public string Id => _id;");
-                sb.AppendLine("        public int Value => _value;");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateEvents(string name, string ns)
-        {
-            return WrapInNamespace(ns, Array.Empty<string>(), sb =>
-            {
-                AddSummary(sb, $"Events for {name} state changes.", 1);
-                sb.AppendLine($"    public readonly struct {name}ChangedEvent");
-                sb.AppendLine("    {");
-                sb.AppendLine("        public readonly int Value;");
-                sb.AppendLine();
-                sb.AppendLine($"        public {name}ChangedEvent(int value)");
-                sb.AppendLine("        {");
-                sb.AppendLine("            Value = value;");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateSignals(string name, string ns)
-        {
-            return WrapInNamespace(ns, new[] { "using Strada.Core.ECS;" }, sb =>
-            {
-                AddSummary(sb, $"Signals for {name} actions.", 1);
-                sb.AppendLine($"    public struct {name}Signal");
-                sb.AppendLine("    {");
-                sb.AppendLine("        public Entity Entity;");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateRuntimeTests(string name, string ns)
-        {
-            return WrapInNamespace($"{ns}.Tests", new[] { "using NUnit.Framework;" }, sb =>
-            {
-                sb.AppendLine("    [TestFixture]");
-                sb.AppendLine($"    public class {name}Tests");
-                sb.AppendLine("    {");
-                sb.AppendLine("        [SetUp]");
-                sb.AppendLine("        public void SetUp()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        [TearDown]");
-                sb.AppendLine("        public void TearDown()");
-                sb.AppendLine("        {");
-                sb.AppendLine("        }");
-                sb.AppendLine();
-                sb.AppendLine("        [Test]");
-                sb.AppendLine("        public void Example_Test()");
-                sb.AppendLine("        {");
-                sb.AppendLine("            Assert.Pass();");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private string GenerateEditorTests(string name, string ns)
-        {
-            return WrapInNamespace($"{ns}.Tests", new[] { "using NUnit.Framework;", "using UnityEditor;" }, sb =>
-            {
-                sb.AppendLine("    [TestFixture]");
-                sb.AppendLine($"    public class {name}EditorTests");
-                sb.AppendLine("    {");
-                sb.AppendLine("        [Test]");
-                sb.AppendLine("        public void Editor_Test()");
-                sb.AppendLine("        {");
-                sb.AppendLine("            Assert.Pass();");
-                sb.AppendLine("        }");
-                sb.AppendLine("    }");
-            });
-        }
-
-        private void AddSummary(StringBuilder sb, string summary, int indent)
-        {
-            if (_settings == null || !_settings.GenerateSummaries) return;
-
-            var padding = new string(' ', indent * 4);
-            sb.AppendLine($"{padding}/// <summary>");
-            sb.AppendLine($"{padding}/// {summary}");
-            sb.AppendLine($"{padding}/// </summary>");
-        }
-
-        private readonly struct FileEntry
-        {
-            public readonly bool Enabled;
-            public readonly string Path;
-            public readonly Func<string> ContentGenerator;
-
-            public FileEntry(bool enabled, string path, Func<string> contentGenerator)
-            {
-                Enabled = enabled;
-                Path = path;
-                ContentGenerator = contentGenerator;
-            }
         }
     }
 }

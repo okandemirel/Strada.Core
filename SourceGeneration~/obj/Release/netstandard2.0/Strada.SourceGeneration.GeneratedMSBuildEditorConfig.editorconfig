@@ -1,0 +1,5 @@
+is_global = true
+build_property.RootNamespace = Strada.SourceGeneration
+build_property.ProjectDir = /Users/okan/Documents/Strada/Strada.Core/SourceGeneration~/
+build_property.EnableComHosting = 
+build_property.EnableGeneratedComInterfaceComImportInterop = 

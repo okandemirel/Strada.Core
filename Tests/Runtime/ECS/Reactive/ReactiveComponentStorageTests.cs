@@ -150,6 +150,42 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Reactive
         }
 
         [Test]
+        public void DisposingTheFirstOfTwoIdenticalSubscriptions_RemovesThatOne_KeepsOrder()
+        {
+            var storage = new ReactiveComponentStorage<HealthComponent>();
+            var order = new System.Collections.Generic.List<string>();
+            void A(int e, HealthComponent c) => order.Add("A");
+            void B(int e, HealthComponent c) => order.Add("B");
+
+            var first = storage.SubscribeOnAdd(A);
+            storage.SubscribeOnAdd(B);
+            storage.SubscribeOnAdd(A);
+
+            first.Dispose();
+            storage.Add(1, new HealthComponent { Value = 1 });
+
+            Assert.That(order, Is.EqualTo(new[] { "B", "A" }), "the token removes its own subscription; the later A stays in place");
+            storage.Dispose();
+        }
+
+        [Test]
+        public void ManualUnsubscribe_ThenResubscribe_ThenOldTokenDispose_KeepsTheNewSubscription()
+        {
+            var storage = new ReactiveComponentStorage<HealthComponent>();
+            int calls = 0;
+            void A(int e, HealthComponent c) => calls++;
+
+            var old = storage.SubscribeOnAdd(A);
+            storage.UnsubscribeOnAdd(A);
+            storage.SubscribeOnAdd(A);
+            old.Dispose();
+            storage.Add(1, new HealthComponent { Value = 1 });
+
+            Assert.That(calls, Is.EqualTo(1), "the stale token must not remove the fresh subscription");
+            storage.Dispose();
+        }
+
+        [Test]
         public void MultipleSubscribers_AllReceiveCallbacks()
         {
             var storage = new ReactiveComponentStorage<HealthComponent>();

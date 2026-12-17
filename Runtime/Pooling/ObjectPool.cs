@@ -76,6 +76,14 @@ namespace Strada.Core.Pooling
             if (instance == null) return;
             if (_disposed) return;
 
+            // An instance that knows its pool is only handled by that pool. Another pool's
+            // instance is left to its owner (despawning it here detached it from the pool that
+            // counts it, and made its later ReturnToPool a no-op); an instance whose pool is
+            // null has already been discarded, so a second return — a copied PooledHandle
+            // disposed twice — must not run its cleanup again.
+            if (instance is IPoolable<T> owned && !ReferenceEquals(owned.Pool, this))
+                return;
+
             // The membership test has to come before the reset callbacks, not after the push.
             // Disposing two copies of a PooledHandle, or calling Despawn twice by hand, would
             // otherwise re-run OnDespawn and _onDespawn against an instance the pool already
@@ -111,6 +119,25 @@ namespace Strada.Core.Pooling
             if (_totalCreated > _available.Count)
                 _totalCreated--;
 
+            Discard(instance);
+        }
+
+        /// <summary>
+        /// Lets an instance go for good: it leaves the pool's ownership, then gets its final
+        /// cleanup. The order matters. A PooledObject's Dispose is "return me to my pool", so
+        /// disposing one while it still pointed here re-entered Despawn, which found it not in
+        /// the pool, ran OnDespawn again, found the pool still full, disposed it again — a
+        /// stack overflow the moment a full pool received a PooledObject. Detaching first turns
+        /// that Dispose into a no-op and leaves the IDisposable cleanup of every other class
+        /// exactly as it was. OnDespawn is not called here: an active instance had it in
+        /// Despawn, an idle one had it when it went idle, and a reset callback must run once
+        /// per spawn, not once per exit path.
+        /// </summary>
+        private void Discard(T instance)
+        {
+            if (instance is IPoolable<T> poolable)
+                poolable.SetPool(null);
+
             if (instance is IDisposable disposable)
                 disposable.Dispose();
         }
@@ -141,11 +168,7 @@ namespace Strada.Core.Pooling
         {
             int cleared = _available.Count;
             while (_available.Count > 0)
-            {
-                var instance = _available.Pop();
-                if (instance is IDisposable d)
-                    d.Dispose();
-            }
+                Discard(_available.Pop());
             _inPool.Clear();
             _totalCreated -= cleared;
         }

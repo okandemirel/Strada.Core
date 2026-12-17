@@ -21,6 +21,30 @@ namespace Strada.Core.Patterns
         private bool _disposed;
         private bool _registeredWithLoop;
 
+        // Initializing is distinct from Initialized: a component registered while Initialize
+        // runs joins the walk (services before controllers), one registered after it has
+        // finished is initialized by its Register call (M04-06).
+        private enum State { NotInitialized, Initializing, Initialized }
+        private State _state;
+
+        // Of _services, the entries Initialize has already initialized are [0, _servicesDone);
+        // the walk initializes the rest in IOrderedService order before every controller.
+        private int _servicesDone;
+
+        /// <summary>True once <see cref="Initialize"/> has run.</summary>
+        public bool IsInitialized => _state == State.Initialized;
+
+        /// <summary>
+        /// Takes a component's disposal over from whatever else would dispose it (the DI
+        /// container that constructed it). <see cref="Dispose"/> calls it for each component it
+        /// disposes, so the component is disposed once, here, while that container and the
+        /// dependencies it serves are still alive.
+        /// </summary>
+        internal Func<object, bool> ReleaseOwnership;
+
+        /// <summary>Told of every component registered, as it is registered.</summary>
+        internal Action<object> Registered;
+
         /// <summary>
         /// Gets the number of registered controllers.
         /// </summary>
@@ -34,15 +58,35 @@ namespace Strada.Core.Patterns
         /// <summary>
         /// Registers a controller and adds it to relevant update loops.
         /// </summary>
+        /// <remarks>
+        /// Registered after <see cref="Initialize"/> has finished, it is initialized here and
+        /// joins the update loops only once that succeeded; if it throws, it is not registered.
+        /// </remarks>
         public void RegisterController(IController controller)
         {
             if (controller == null) throw new ArgumentNullException(nameof(controller));
-            if (_controllers.Contains(controller))
+            if (_disposed) throw new ObjectDisposedException(nameof(PatternManager));
+            // By reference: two distinct instances that compare equal (a record) are two components.
+            if (IndexOfReference(_controllers, controller) >= 0)
                 throw new InvalidOperationException(
                     $"Controller '{controller.GetType().Name}' is already registered.");
 
             _controllers.Add(controller);
+            Registered?.Invoke(controller);
+            if (_state == State.Initialized)
+            {
+                try { controller.Initialize(); }
+                catch
+                {
+                    _controllers.RemoveAt(IndexOfReference(_controllers, controller));
+                    throw;
+                }
+            }
+            PublishController(controller);
+        }
 
+        private void PublishController(IController controller)
+        {
             var alreadyFixedTicked = false;
             if (controller is IFixedTickController fixedController)
             {
@@ -59,15 +103,71 @@ namespace Strada.Core.Patterns
         /// <summary>
         /// Registers a service and adds it to relevant update loops.
         /// </summary>
+        /// <remarks>As <see cref="RegisterController"/> for a registration after initialization.</remarks>
         public void RegisterService(IService service)
         {
             if (service == null) throw new ArgumentNullException(nameof(service));
-            if (_services.Contains(service))
+            if (_disposed) throw new ObjectDisposedException(nameof(PatternManager));
+            if (IndexOfReference(_services, service) >= 0)
                 throw new InvalidOperationException(
                     $"Service '{service.GetType().Name}' is already registered.");
 
             _services.Add(service);
+            Registered?.Invoke(service);
+            if (_state == State.Initialized)
+            {
+                try { service.Initialize(); }
+                catch
+                {
+                    _services.RemoveAt(IndexOfReference(_services, service));
+                    _servicesDone = _services.Count;
+                    throw;
+                }
+                _servicesDone = _services.Count;
+            }
             RegisterTickables(service);
+        }
+
+        /// <summary>True when <paramref name="component"/> itself (by reference) is registered.</summary>
+        internal bool Contains(object component) =>
+            (component is IController controller && IndexOfReference(_controllers, controller) >= 0) ||
+            (component is IService service && IndexOfReference(_services, service) >= 0);
+
+        /// <summary>
+        /// Before <see cref="Initialize"/>: moves the given components, in the given order, ahead
+        /// of every other one, so initialization follows module order however each component was
+        /// handed over (a generated module hands its own over during its Initialize, earlier than
+        /// the bootstrapper enrols a preceding hand-written module's registrations).
+        /// </summary>
+        internal void OrderFirst(IReadOnlyList<object> order)
+        {
+            if (_state != State.NotInitialized) return;
+            Reorder(_services, order);
+            Reorder(_controllers, order);
+        }
+
+        private static void Reorder<T>(List<T> list, IReadOnlyList<object> order) where T : class
+        {
+            var reordered = new List<T>(list.Count);
+            for (int i = 0; i < order.Count; i++)
+            {
+                if (order[i] is T item && IndexOfReference(list, item) >= 0 && IndexOfReference(reordered, item) < 0)
+                    reordered.Add(item);
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (IndexOfReference(reordered, list[i]) < 0)
+                    reordered.Add(list[i]);
+            }
+            list.Clear();
+            list.AddRange(reordered);
+        }
+
+        private static int IndexOfReference<T>(List<T> list, T item) where T : class
+        {
+            for (int i = 0; i < list.Count; i++)
+                if (ReferenceEquals(list[i], item)) return i;
+            return -1;
         }
 
         private void RegisterTickables(object component, bool skipFixedTickable = false)
@@ -86,18 +186,48 @@ namespace Strada.Core.Patterns
         /// Initializes all registered services and controllers.
         /// Services are initialized first, ordered by priority.
         /// </summary>
+        /// <remarks>
+        /// Every service is initialized before every controller, including components registered
+        /// while this runs: a service registered from a controller's Initialize goes before the
+        /// next controller, a controller registered from a service's waits for the controllers.
+        /// Each component is initialized once. Enumerating the live lists threw "Collection was
+        /// modified" for a controller and silently skipped a service (M04-06).
+        /// </remarks>
         public void Initialize()
         {
-            var orderedServices = _services
-                .OrderBy(s => s is IOrderedService ordered ? ordered.InitializationOrder : int.MaxValue);
+            if (_disposed) throw new ObjectDisposedException(nameof(PatternManager));
+            // Once. The bootstrapper owns one manager for the whole run, and every module's
+            // Initialize registers into it; a second Initialize would re-run every component's
+            // Initialize (Base guards its own, a plain IController does not).
+            if (_state != State.NotInitialized) return;
+            _state = State.Initializing;
 
-            foreach (var service in orderedServices)
-                service.Initialize();
+            InitializePendingServices();
+            for (int i = 0; i < _controllers.Count; i++)
+            {
+                _controllers[i].Initialize();
+                InitializePendingServices();
+            }
 
-            foreach (var controller in _controllers)
-                controller.Initialize();
-
+            _state = State.Initialized;
             RegisterWithPlayerLoop();
+        }
+
+        // Initializes the services registered since the last call, each batch in
+        // IOrderedService order (stable on registration order), until none is pending.
+        private void InitializePendingServices()
+        {
+            while (_servicesDone < _services.Count)
+            {
+                int from = _servicesDone;
+                int to = _services.Count;
+                var batch = _services.GetRange(from, to - from)
+                    .OrderBy(s => s is IOrderedService ordered ? ordered.InitializationOrder : int.MaxValue)
+                    .ToArray();
+                _servicesDone = to;
+                foreach (var service in batch)
+                    service.Initialize();
+            }
         }
 
         /// <summary>
@@ -224,6 +354,7 @@ namespace Strada.Core.Patterns
 
                 for (int i = _services.Count - 1; i >= 0; i--)
                     DisposeComponent(_services[i]);
+                ReleaseOwnership = null;
             }
             finally
             {
@@ -236,11 +367,18 @@ namespace Strada.Core.Patterns
             }
         }
 
-        private static void DisposeComponent(object component)
+        private void DisposeComponent(object component)
         {
             if (!(component is IDisposable disposable)) return;
+            // One disposal owner: the container that constructed it no longer disposes it, so
+            // its [DeConstruct] methods are run here, before Dispose, as the container would.
+            bool released = ReleaseOwnership?.Invoke(component) == true;
 
-            try { disposable.Dispose(); }
+            try
+            {
+                if (released) Strada.Core.DI.LifecycleProcessor.InvokeDeConstruct(component);
+                disposable.Dispose();
+            }
             catch (Exception ex) { LogComponentException(component, "Dispose", ex); }
         }
     }

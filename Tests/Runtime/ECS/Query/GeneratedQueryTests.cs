@@ -84,5 +84,28 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Query
 
             Assert.AreEqual(1, visited);
         }
+
+        /// <summary>
+        /// SG-01: the generated 9-16 component loops carried no structural-change guard, so a
+        /// DestroyEntity inside one silently walked reordered storage. They now check the same
+        /// way the hand-written 1-8 arities do (see ECSIterationSafetyTests).
+        /// </summary>
+        [Test]
+        public void NineComponentQuery_DestroyDuringIteration_ThrowsStructuralChangeGuard()
+        {
+            CreateFullEntity(1);
+            CreateFullEntity(2);
+            CreateFullEntity(3);
+
+            var ex = Assert.Throws<System.InvalidOperationException>(() =>
+                _manager.ForEach((int entity, ref C1 c1, ref C2 c2, ref C3 c3, ref C4 c4, ref C5 c5,
+                                  ref C6 c6, ref C7 c7, ref C8 c8, ref C9 c9) =>
+                {
+                    if (c1.V == 1)
+                        _manager.DestroyEntity(_manager.GetEntity(entity));
+                }));
+
+            Assert.That(ex.Message, Does.Contain("EntityCommandBuffer"));
+        }
     }
 }

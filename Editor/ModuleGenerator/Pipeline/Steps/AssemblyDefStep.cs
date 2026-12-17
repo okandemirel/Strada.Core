@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using Strada.Core.Editor.ModuleGenerator.Config;
 using Strada.Core.Editor.ModuleGenerator.Models;
 using UnityEditor;
 using UnityEngine;
@@ -23,14 +24,24 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
         private static readonly Regex ValidNamespaceRegex =
             new Regex(@"^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$", RegexOptions.Compiled);
 
+        /// <summary>
+        /// A module's own assembly (and its editor assembly) exist only for a Main module. Test
+        /// assemblies are needed by ANY module that generates test files: without one, a Sub
+        /// or Screen module's Tests/Runtime folder compiled into the enclosing runtime
+        /// assembly, which has no NUnit reference, and the generated module broke the build.
+        /// </summary>
         public bool CanExecute(GenerationContext context)
         {
-            return context.Definition.Components.AssemblyDefinition &&
-                   context.Definition.ModuleType == ModuleType.Main;
+            var c = context.Definition.Components;
+            return (c.AssemblyDefinition && context.Definition.ModuleType == ModuleType.Main)
+                   || c.RuntimeTests || c.EditorTests;
         }
 
         public StepResult Execute(GenerationContext context)
         {
+            // Assembly definitions go where the layout puts the code they cover (the editor
+            // and test folders), not to fixed paths the config may have renamed.
+            var layout = DirectoryStructureConfig.GetOrCreateConfig();
             var basePath = context.Definition.FullPath;
             var name = context.Definition.ModuleName;
             var ns = context.Definition.FullNamespace;
@@ -38,28 +49,52 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             if (string.IsNullOrEmpty(ns) || !ValidNamespaceRegex.IsMatch(ns))
                 return StepResult.Error($"Invalid namespace '{ns}': must contain only valid C# identifier characters");
 
-            var references = new List<string> { "Strada.Core" };
-
-            foreach (var dep in context.Definition.Dependencies)
+            // The assembly the module's runtime code compiles into, which its tests reference:
+            // its own for a Main module, the parent's for a module nested inside one.
+            string ownAssembly = null;
+            var isMainWithAssembly = context.Definition.Components.AssemblyDefinition &&
+                                     context.Definition.ModuleType == ModuleType.Main;
+            if (isMainWithAssembly)
             {
-                var depAssembly = ModuleDiscovery.FindAssemblyForModule(dep);
-                if (!string.IsNullOrEmpty(depAssembly) && !references.Contains(depAssembly))
+                var references = new List<string> { "Strada.Core" };
+
+                foreach (var dep in context.Definition.Dependencies)
                 {
-                    references.Add(depAssembly);
+                    var depAssembly = ModuleDiscovery.FindAssemblyForModule(dep);
+                    if (!string.IsNullOrEmpty(depAssembly) && !references.Contains(depAssembly))
+                    {
+                        references.Add(depAssembly);
+                    }
+                }
+
+                WriteAsmdef($"{basePath}/{name}.asmdef", ns, ns, references, context,
+                    autoReferenced: true, overrideReferences: false);
+                context.AssemblyDefPath = $"{basePath}/{name}.asmdef";
+                ownAssembly = ns;
+
+                if (context.Definition.Components.EditorScripts)
+                {
+                    WriteAsmdef($"{basePath}/{layout.FolderFor(ComponentType.EditorScripts)}/{name}.Editor.asmdef",
+                        $"{ns}.Editor", $"{ns}.Editor",
+                        new List<string> { ns, "Strada.Core", "Strada.Core.Editor" }, context,
+                        includePlatforms: new[] { "Editor" }, autoReferenced: true, overrideReferences: false);
                 }
             }
-
-            WriteAsmdef($"{basePath}/{name}.asmdef", ns, ns, references, context,
-                autoReferenced: true, overrideReferences: false);
-            context.AssemblyDefPath = $"{basePath}/{name}.asmdef";
-
-            if (context.Definition.Components.EditorScripts)
+            else
             {
-                WriteAsmdef($"{basePath}/Scripts/Editor/{name}.Editor.asmdef",
-                    $"{ns}.Editor", $"{ns}.Editor",
-                    new List<string> { ns, "Strada.Core", "Strada.Core.Editor" }, context,
-                    includePlatforms: new[] { "Editor" }, autoReferenced: true, overrideReferences: false);
+                // A nested module's runtime code compiles into whichever .asmdef encloses its
+                // folder — which is what its tests must reference. Looked up from the folder,
+                // not from a ModuleConfig type: a Sub or Screen parent has no config, and the
+                // module-name lookup came back empty for it.
+                ownAssembly = FindEnclosingAssemblyName(basePath)
+                              ?? (string.IsNullOrEmpty(context.Definition.ParentModuleName)
+                                  ? null
+                                  : ModuleDiscovery.FindAssemblyForModule(context.Definition.ParentModuleName));
             }
+
+            var testReferences = new List<string>();
+            if (ownAssembly != null) testReferences.Add(ownAssembly);
+            testReferences.AddRange(new[] { "Strada.Core", "UnityEngine.TestRunner", "UnityEditor.TestRunner" });
 
             // One assembly per test mode, matching the folders DirectoryStructureConfig
             // declares (Tests/Runtime -> RuntimeTests, Tests/Editor -> EditorTests).
@@ -72,9 +107,9 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             // assembly alone.
             if (context.Definition.Components.RuntimeTests)
             {
-                WriteAsmdef($"{basePath}/Tests/Runtime/{name}.Tests.asmdef",
+                WriteAsmdef($"{basePath}/{layout.FolderFor(ComponentType.RuntimeTests)}/{name}.Tests.asmdef",
                     $"{ns}.Tests", $"{ns}.Tests",
-                    new List<string> { ns, "Strada.Core", "UnityEngine.TestRunner", "UnityEditor.TestRunner" }, context,
+                    new List<string>(testReferences), context,
                     autoReferenced: false, overrideReferences: true,
                     precompiledReferences: new[] { "nunit.framework.dll" },
                     defineConstraints: new[] { "UNITY_INCLUDE_TESTS" });
@@ -85,9 +120,9 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
                 // Unique assembly name, but the rootNamespace stays {ns}.Tests because
                 // that is the namespace GenerateEditorTests actually emits; a rootNamespace
                 // that disagrees with the code only misleads whoever adds the next file.
-                WriteAsmdef($"{basePath}/Tests/Editor/{name}.Editor.Tests.asmdef",
+                WriteAsmdef($"{basePath}/{layout.FolderFor(ComponentType.EditorTests)}/{name}.Editor.Tests.asmdef",
                     $"{ns}.Editor.Tests", $"{ns}.Tests",
-                    new List<string> { ns, "Strada.Core", "UnityEngine.TestRunner", "UnityEditor.TestRunner" }, context,
+                    new List<string>(testReferences), context,
                     includePlatforms: new[] { "Editor" }, autoReferenced: false, overrideReferences: true,
                     precompiledReferences: new[] { "nunit.framework.dll" },
                     defineConstraints: new[] { "UNITY_INCLUDE_TESTS" });
@@ -109,6 +144,49 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             }
 
             AssetDatabase.Refresh();
+        }
+
+        /// <summary>The one field of an .asmdef this step reads back.</summary>
+        [Serializable]
+        private sealed class AsmdefName
+        {
+            public string name;
+        }
+
+        /// <summary>
+        /// The name of the nearest .asmdef above <paramref name="modulePath"/> (exclusive), or
+        /// null when none exists before the Assets folder — in which case the code compiles
+        /// into Assembly-CSharp, which a test assembly cannot reference by name.
+        /// </summary>
+        internal static string FindEnclosingAssemblyName(string modulePath)
+        {
+            string assetsRoot;
+            string dir;
+            try
+            {
+                assetsRoot = Path.GetFullPath(Application.dataPath);
+                dir = Path.GetDirectoryName(Path.GetFullPath(modulePath));
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            while (!string.IsNullOrEmpty(dir) && dir.StartsWith(assetsRoot, StringComparison.Ordinal))
+            {
+                foreach (var asmdef in Directory.GetFiles(dir, "*.asmdef"))
+                {
+                    // The root "name" field, parsed as JSON: a regex took the first "name"
+                    // anywhere in the file, which a versionDefines entry can supply first.
+                    AsmdefName parsed;
+                    try { parsed = JsonUtility.FromJson<AsmdefName>(File.ReadAllText(asmdef)); }
+                    catch (Exception) { continue; }
+                    if (!string.IsNullOrEmpty(parsed?.name)) return parsed.name;
+                }
+                if (string.Equals(dir, assetsRoot, StringComparison.Ordinal)) break;
+                dir = Path.GetDirectoryName(dir);
+            }
+            return null;
         }
 
         // FRAMEWORK DESIGN: The generated .asmdef sets "allowUnsafeCode": true.
@@ -164,25 +242,8 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             context.AddCreatedFile(fullPath);
         }
 
-        private static bool IsInsideAssetsFolder(string fullPath)
-        {
-            string assetsRoot;
-            try
-            {
-                assetsRoot = Path.GetFullPath(Application.dataPath);
-            }
-            catch (Exception)
-            {
-                return false;
-            }
-
-            assetsRoot = assetsRoot.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                         + Path.DirectorySeparatorChar;
-
-            // Ordinal plus a trailing separator: without the separator "AssetsEvil/" would
-            // prefix-match the Assets root, and containment must not be culture sensitive.
-            return fullPath.StartsWith(assetsRoot, StringComparison.Ordinal);
-        }
+        // One containment check for the whole generator (M06-01).
+        private static bool IsInsideAssetsFolder(string fullPath) => StradaModuleGenerator.IsInsideAssetsFolder(fullPath);
 
         /// <summary>
         /// Escapes a value for embedding in a JSON string literal, so a name containing a quote

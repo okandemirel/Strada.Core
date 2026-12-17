@@ -77,6 +77,7 @@ namespace Strada.Core.Editor.DataProviders
 
             try
             {
+                BoxedReadCount++;
                 return World.Current.EntityManager.Store.GetComponentBoxed(entityId, componentType);
             }
             catch
@@ -127,15 +128,25 @@ namespace Strada.Core.Editor.DataProviders
         /// </summary>
         public IEnumerable<ComponentInfo> GetEntityComponents(int entityId)
         {
-            if (!IsAvailable) yield break;
+            if (!IsAvailable) return Enumerable.Empty<ComponentInfo>();
+            return ReadEntityComponents(World.Current, entityId);
+        }
 
-            var componentTypes = GetComponentTypes();
-            var store = World.Current.EntityManager.Store;
+        /// <summary>
+        /// How many component values this provider has boxed. A test seam: the periodic
+        /// snapshot must not box any (M07-05).
+        /// </summary>
+        internal static int BoxedReadCount;
 
-            foreach (var componentType in componentTypes)
+        internal IEnumerable<ComponentInfo> ReadEntityComponents(World world, int entityId)
+        {
+            var store = world.EntityManager.Store;
+
+            foreach (var componentType in store.GetComponentTypes())
             {
                 if (store.HasComponent(entityId, componentType))
                 {
+                    BoxedReadCount++;
                     var value = store.GetComponentBoxed(entityId, componentType);
                     yield return new ComponentInfo
                     {
@@ -147,79 +158,35 @@ namespace Strada.Core.Editor.DataProviders
             }
         }
 
-        protected override WorldSnapshot FetchData()
+        protected override WorldSnapshot FetchData() => BuildSnapshot(World.Current);
+
+        /// <summary>The periodic snapshot of <paramref name="world"/> the dashboard reads.</summary>
+        /// <remarks>
+        /// Counters and the system list only. This refresh runs every 0.5 s while the
+        /// Dashboard or Entity Inspector is open, and it used to box every component of
+        /// every entity, with a reflected version read per entity, for readers that use
+        /// only the counts (M07-05, M05-16). <see cref="WorldSnapshot.Entities"/> stays
+        /// empty; a window that shows an entity reads it with
+        /// <see cref="GetEntityComponents"/>.
+        /// </remarks>
+        internal WorldSnapshot BuildSnapshot(World world)
         {
-            var world = World.Current;
             if (world == null) return null;
+
+            var componentTypeCount = 0;
+            foreach (var _ in world.EntityManager.Store.GetComponentTypes()) componentTypeCount++;
 
             var snapshot = new WorldSnapshot
             {
                 Timestamp = DateTime.Now,
                 EntityCount = world.EntityManager.EntityCount,
-                ComponentTypeCount = world.EntityManager.Store.GetComponentTypes().Count(),
+                ComponentTypeCount = componentTypeCount,
                 Entities = new List<EntityInfo>(),
-                Systems = new List<Models.SystemInfo>()
+                Systems = ExtractSystemInfo(world)
             };
-
-            foreach (var entityId in world.EntityManager.GetAllEntities())
-            {
-                var entityInfo = new EntityInfo
-                {
-                    Id = entityId,
-                    Version = GetEntityVersion(entityId),
-                    Components = GetEntityComponents(entityId).ToList()
-                };
-                snapshot.Entities.Add(entityInfo);
-            }
-
-            snapshot.Systems = ExtractSystemInfo(world);
             snapshot.SystemCount = snapshot.Systems.Count;
 
             return snapshot;
-        }
-
-        // EntityManager stores versions in a NativeArray<int> named _versions. The field this
-        // used to reflect, "_entityVersions", has never existed, so the lookup always returned
-        // null and every displayed Version was silently 0.
-        private static readonly FieldInfo EntityVersionsField =
-            typeof(EntityManager).GetField("_versions", BindingFlags.NonPublic | BindingFlags.Instance);
-
-        private static bool _versionFieldWarningLogged;
-
-        private int GetEntityVersion(int entityId)
-        {
-            if (EntityVersionsField == null)
-            {
-                // Logged once: a rename in EntityManager must surface here rather than degrade
-                // every entity's version to zero forever.
-                if (!_versionFieldWarningLogged)
-                {
-                    _versionFieldWarningLogged = true;
-                    Debug.LogWarning("[WorldDataProvider] EntityManager._versions not found; entity versions will read 0.");
-                }
-                return 0;
-            }
-
-            try
-            {
-                var entityManager = World.Current.EntityManager;
-
-                if (EntityVersionsField.GetValue(entityManager) is Unity.Collections.NativeArray<int> versions)
-                {
-                    if (versions.IsCreated && entityId >= 0 && entityId < versions.Length)
-                        return versions[entityId];
-                }
-            }
-            catch (Exception ex)
-            {
-                if (!_versionFieldWarningLogged)
-                {
-                    _versionFieldWarningLogged = true;
-                    Debug.LogWarning($"[WorldDataProvider] Failed to read entity versions: {ex.Message}");
-                }
-            }
-
-            return 0;
         }
 
         private List<FieldValue> ExtractFieldValues(Type componentType, object value)
@@ -252,43 +219,26 @@ namespace Strada.Core.Editor.DataProviders
 
             try
             {
-                var scheduler = world.SystemScheduler;
-                if (scheduler == null)
-                    return systems;
+                // The World's scheduler and, when a bootstrapper is running, its SystemRunner:
+                // the systems a module config declares run there and never appeared in this
+                // list, so the dashboard showed an empty world for a bootstrapped game (EDX-03).
+                var collected = new List<(Type type, RuntimeUpdatePhase phase)>();
+                var sources = new List<Strada.Core.ECS.World.ISystemTimingSource>();
+                if (world.SystemScheduler != null) sources.Add(world.SystemScheduler);
+                var runner = Strada.Core.Bootstrap.GameBootstrapper.Systems;
+                if (runner != null && Strada.Core.Bootstrap.GameBootstrapper.World == world) sources.Add(runner);
 
-                // SystemScheduler groups systems in a List<ISystem>[] indexed by UpdatePhase.
-                // The field previously reflected here, "_systems", does not exist, so the list
-                // and SystemCount were always empty. Reading the per-phase array also gives us
-                // the real phase instead of hardcoding Update.
-                var systemsByPhaseField = scheduler.GetType().GetField("_systemsByPhase",
-                    BindingFlags.NonPublic | BindingFlags.Instance);
-
-                if (!(systemsByPhaseField?.GetValue(scheduler) is System.Collections.IList[] systemsByPhase))
+                foreach (var source in sources)
                 {
-                    if (!_systemsFieldWarningLogged)
+                    collected.Clear();
+                    source.CollectSystems(collected);
+                    foreach (var (type, phase) in collected)
                     {
-                        _systemsFieldWarningLogged = true;
-                        Debug.LogWarning("[WorldDataProvider] SystemScheduler._systemsByPhase not found; the system list will be empty.");
-                    }
-                    return systems;
-                }
-
-                for (int phaseIndex = 0; phaseIndex < systemsByPhase.Length; phaseIndex++)
-                {
-                    var phaseSystems = systemsByPhase[phaseIndex];
-                    if (phaseSystems == null) continue;
-
-                    var phase = ToEditorPhase((RuntimeUpdatePhase)phaseIndex);
-
-                    foreach (var system in phaseSystems)
-                    {
-                        if (system == null) continue;
-
                         systems.Add(new Models.SystemInfo
                         {
-                            SystemType = system.GetType(),
-                            Name = system.GetType().Name,
-                            Phase = phase,
+                            SystemType = type,
+                            Name = type.Name,
+                            Phase = ToEditorPhase(phase),
                             IsEnabled = true
                         });
                     }

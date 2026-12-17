@@ -16,6 +16,9 @@ namespace Strada.SourceGeneration
         private const string AutoRegisterSingletonAttribute = "Strada.Core.DI.Attributes.AutoRegisterSingletonAttribute";
         private const string AutoRegisterTransientAttribute = "Strada.Core.DI.Attributes.AutoRegisterTransientAttribute";
         private const string AutoRegisterScopedAttribute = "Strada.Core.DI.Attributes.AutoRegisterScopedAttribute";
+        private const string ServiceAttribute = "Strada.Core.DI.Attributes.ServiceAttribute";
+        private const string PreserveAttribute = "UnityEngine.Scripting.PreserveAttribute";
+        private const string RuntimeInitializeOnLoadMethodAttribute = "UnityEngine.RuntimeInitializeOnLoadMethodAttribute";
 
         // StradaServiceAttribute used to be listed here too, but no such type exists in the
         // package (in this or any other namespace), so it could never match.
@@ -57,6 +60,25 @@ namespace Strada.SourceGeneration
             DiagnosticSeverity.Warning,
             isEnabledByDefault: true);
 
+        // The two cases below used to pass extraction and produce a factory that did not
+        // compile (CS1620 for a ref/in/out parameter, CS0122 for a private nested type), with
+        // no diagnostic pointing at the reason (SG-02).
+        private static readonly DiagnosticDescriptor ByRefParameterRule = new(
+            "STRADA005",
+            "Auto-registered type takes a constructor parameter by reference",
+            "'{0}' has no public constructor whose parameters are all passed by value ('{1}' is ref/in/out, which a container cannot supply), so no factory is generated for it",
+            DiagnosticCategory,
+            DiagnosticSeverity.Warning,
+            isEnabledByDefault: true);
+
+        private static readonly DiagnosticDescriptor NotAccessibleRule = new(
+            "STRADA006",
+            "Auto-registered type is not accessible to the generated factory",
+            "'{0}' or one of its containing types is private or protected; the generated factory lives in namespace Strada.Generated and cannot reach it, so no factory is generated for it",
+            DiagnosticCategory,
+            DiagnosticSeverity.Warning,
+            isEnabledByDefault: true);
+
         public void Initialize(IncrementalGeneratorInitializationContext context)
         {
             // ForAttributeWithMetadataName lets Roslyn filter by attribute name itself instead of
@@ -72,11 +94,64 @@ namespace Strada.SourceGeneration
 
             var all = auto.Combine(singleton).Combine(transient).Combine(scoped);
 
-            context.RegisterSourceOutput(all, static (spc, source) =>
+            // Every class and record class that carries one of the five registration attributes,
+            // for the registry's AttributedTypes. The runtime builds the registrations from this
+            // list with the reflection scanner's own attribute rules, so an assembly served by its
+            // registry registers exactly what a scan of it would, without the GetTypes() walk.
+            // Factories stay limited to the four AutoRegister attributes on classes.
+            var listed = CreateListingProvider(context, AutoRegisterAttribute).Collect()
+                .Combine(CreateListingProvider(context, AutoRegisterSingletonAttribute).Collect())
+                .Combine(CreateListingProvider(context, AutoRegisterTransientAttribute).Collect())
+                .Combine(CreateListingProvider(context, AutoRegisterScopedAttribute).Collect())
+                .Combine(CreateListingProvider(context, ServiceAttribute).Collect());
+
+            // Which Unity attributes this compilation can name. An asmdef with noEngineReferences
+            // has neither, and output that names them fails with CS0246/CS0103; Select reduces the
+            // compilation to two bools, which compare by value, so the cache still holds.
+            var engine = context.CompilationProvider.Select(static (compilation, _) => (
+                Preserve: compilation.GetTypeByMetadataName(PreserveAttribute) != null,
+                RuntimeInitialize: compilation.GetTypeByMetadataName(RuntimeInitializeOnLoadMethodAttribute) != null));
+
+            context.RegisterSourceOutput(all.Combine(listed).Combine(engine), static (spc, source) =>
             {
-                var (((fromAuto, fromSingleton), fromTransient), fromScoped) = source;
-                Execute(spc, fromAuto, fromSingleton, fromTransient, fromScoped);
+                var (((((fromAuto, fromSingleton), fromTransient), fromScoped), ((((l1, l2), l3), l4), l5)), (preserve, runtimeInitialize)) = source;
+                Execute(spc, fromAuto, fromSingleton, fromTransient, fromScoped,
+                    new[] { l1, l2, l3, l4, l5 }, preserve, runtimeInitialize);
             });
+        }
+
+        private static IncrementalValuesProvider<ListedType?> CreateListingProvider(
+            IncrementalGeneratorInitializationContext context,
+            string attributeMetadataName)
+        {
+            return context.SyntaxProvider
+                .ForAttributeWithMetadataName(
+                    attributeMetadataName,
+                    predicate: static (node, _) => node is ClassDeclarationSyntax || node is RecordDeclarationSyntax,
+                    transform: static (ctx, _) => ListType(ctx))
+                .Where(static r => r is not null);
+        }
+
+        /// <summary>
+        /// The scanner's rule for which attributed types it considers: a concrete, non-generic
+        /// class. Such a type that generated code cannot name (private or protected anywhere up
+        /// its containing chain) is reported as unnameable, and the registry then says it does
+        /// not cover its assembly, which the runtime scans instead.
+        /// </summary>
+        private static ListedType? ListType(GeneratorAttributeSyntaxContext context)
+        {
+            if (context.TargetSymbol is not INamedTypeSymbol symbol || symbol.TypeKind != TypeKind.Class)
+                return null;
+            if (symbol.IsAbstract || symbol.IsStatic || IsGenericOrNestedInGeneric(symbol))
+                return null;
+
+            for (INamedTypeSymbol? t = symbol; t != null; t = t.ContainingType)
+            {
+                if (t.DeclaredAccessibility != Accessibility.Public && t.DeclaredAccessibility != Accessibility.Internal && t.DeclaredAccessibility != Accessibility.ProtectedOrInternal)
+                    return new ListedType(null);
+            }
+
+            return new ListedType(symbol.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
         }
 
         private static IncrementalValuesProvider<ExtractionResult?> CreateProvider(
@@ -96,7 +171,10 @@ namespace Strada.SourceGeneration
             ImmutableArray<ExtractionResult?> fromAuto,
             ImmutableArray<ExtractionResult?> fromSingleton,
             ImmutableArray<ExtractionResult?> fromTransient,
-            ImmutableArray<ExtractionResult?> fromScoped)
+            ImmutableArray<ExtractionResult?> fromScoped,
+            ImmutableArray<ListedType?>[] listings,
+            bool preserve,
+            bool runtimeInitialize)
         {
             var services = new List<ServiceInfo>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -106,10 +184,24 @@ namespace Strada.SourceGeneration
             Drain(context, fromTransient, services, seen);
             Drain(context, fromScoped, services, seen);
 
-            if (services.Count == 0)
+            // Sorted so the emitted file is byte-identical whatever order the providers ran in;
+            // a set because a partial class or a type with two attributes is reported twice.
+            var listed = new SortedSet<string>(StringComparer.Ordinal);
+            bool coversAll = true;
+            foreach (var listing in listings)
+            {
+                foreach (var item in listing)
+                {
+                    if (item == null) continue;
+                    if (item.TypeName == null) coversAll = false;
+                    else listed.Add(item.TypeName);
+                }
+            }
+
+            if (services.Count == 0 && listed.Count == 0)
                 return;
 
-            var source = GenerateSource(services);
+            var source = GenerateSource(services, listed, coversAll, preserve, runtimeInitialize);
             context.AddSource("Strada.Generated.Factories.g.cs", SourceText.From(source, Encoding.UTF8));
         }
 
@@ -155,6 +247,14 @@ namespace Strada.SourceGeneration
             if (IsGenericOrNestedInGeneric(symbol))
                 return ExtractionResult.Failure(OpenGenericRule, location, displayName);
 
+            // Internal is fine: the factory is emitted into the same compilation. Private or
+            // protected anywhere up the containing chain is not.
+            for (INamedTypeSymbol? t = symbol; t != null; t = t.ContainingType)
+            {
+                if (t.DeclaredAccessibility != Accessibility.Public && t.DeclaredAccessibility != Accessibility.Internal && t.DeclaredAccessibility != Accessibility.ProtectedOrInternal)
+                    return ExtractionResult.Failure(NotAccessibleRule, location, displayName);
+            }
+
             var attrName = attributeData.AttributeClass.ToDisplayString();
             var lifetime = ServiceLifetime.Transient;
             string? interfaceType = null;
@@ -193,40 +293,20 @@ namespace Strada.SourceGeneration
                 }
             }
 
-            var publicConstructors = symbol.Constructors
-                .Where(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsStatic)
-                .OrderByDescending(c => c.Parameters.Length)
-                .ToList();
-
-            if (publicConstructors.Count == 0)
+            if (!symbol.Constructors.Any(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsStatic))
                 return ExtractionResult.Failure(NoPublicConstructorRule, location, displayName);
 
-            // Every parameter becomes c.Resolve<T>(), and IContainer.Resolve<T> is constrained to
-            // `where T : class`. A struct, primitive or enum parameter would emit code that does
-            // not compile (CS0452), so take the largest constructor that the container can
-            // actually satisfy rather than blindly taking the largest one.
-            IMethodSymbol? constructor = null;
-            IParameterSymbol? unresolvable = null;
-
-            foreach (var candidate in publicConstructors)
-            {
-                var valueTypeParameter = candidate.Parameters.FirstOrDefault(p => !p.Type.IsReferenceType);
-                if (valueTypeParameter == null)
-                {
-                    constructor = candidate;
-                    break;
-                }
-
-                unresolvable ??= valueTypeParameter;
-            }
+            var constructor = SelectConstructor(symbol, out var unresolvable, out var byRef);
 
             if (constructor == null)
             {
+                if (byRef != null && unresolvable == null)
+                    return ExtractionResult.Failure(ByRefParameterRule, location, displayName, byRef.Name);
                 return ExtractionResult.Failure(
                     ValueTypeDependencyRule,
                     location,
                     displayName,
-                    unresolvable!.Type.ToDisplayString());
+                    (unresolvable ?? byRef)!.Type.ToDisplayString());
             }
 
             var dependencies = constructor.Parameters
@@ -242,6 +322,50 @@ namespace Strada.SourceGeneration
                 registerSelf));
         }
 
+        /// <summary>
+        /// The container's constructor rule (Container.FindBestConstructor), so the generated code
+        /// and the container's own factory build a type through the same constructor (M08-04):
+        /// the greediest public constructor whose every parameter the container can supply, a
+        /// reference type passed by value; among equally greedy ones the first declared
+        /// (OrderByDescending is stable, and symbol.Constructors is in declaration order, as
+        /// reflection's GetConstructors is). Null when none qualifies, with the first
+        /// value-type and the first by-ref parameter met on the way, for the diagnostic. Every
+        /// parameter becomes a reference resolved from the container, so a struct, primitive or
+        /// enum parameter could not be supplied, and a ref/in/out one cannot be passed. A copy
+        /// constructor chosen this way is a cycle, which the container reports. The container
+        /// does not look at [Inject] on a constructor, and neither does this.
+        /// </summary>
+        internal static IMethodSymbol? SelectConstructor(INamedTypeSymbol symbol, out IParameterSymbol? unresolvable, out IParameterSymbol? byRef)
+        {
+            unresolvable = null;
+            byRef = null;
+            var publicConstructors = symbol.Constructors
+                .Where(c => c.DeclaredAccessibility == Accessibility.Public && !c.IsStatic)
+                .OrderByDescending(c => c.Parameters.Length)
+                .ToList();
+
+            foreach (var candidate in publicConstructors)
+            {
+                var valueTypeParameter = candidate.Parameters.FirstOrDefault(p => !p.Type.IsReferenceType);
+                if (valueTypeParameter != null)
+                {
+                    unresolvable ??= valueTypeParameter;
+                    continue;
+                }
+
+                var byRefParameter = candidate.Parameters.FirstOrDefault(p => p.RefKind != RefKind.None);
+                if (byRefParameter != null)
+                {
+                    byRef ??= byRefParameter;
+                    continue;
+                }
+
+                return candidate;
+            }
+
+            return null;
+        }
+
         private static bool IsGenericOrNestedInGeneric(INamedTypeSymbol symbol)
         {
             for (INamedTypeSymbol? t = symbol; t != null; t = t.ContainingType)
@@ -253,7 +377,7 @@ namespace Strada.SourceGeneration
             return false;
         }
 
-        private static string GenerateSource(List<ServiceInfo> services)
+        private static string GenerateSource(List<ServiceInfo> services, SortedSet<string> listed, bool coversAll, bool preserve, bool runtimeInitialize)
         {
             var sb = new StringBuilder();
 
@@ -282,8 +406,11 @@ namespace Strada.SourceGeneration
                 GenerateFactory(sb, service);
             }
 
-            GenerateRegistry(sb, sortedServices);
-            GenerateInitializer(sb, sortedServices);
+            GenerateRegistry(sb, sortedServices, listed, coversAll, preserve);
+            // Only where there is a factory to register: a [Service]-only assembly gets no
+            // initializer, which would register nothing.
+            if (sortedServices.Count > 0)
+                GenerateInitializer(sb, sortedServices, runtimeInitialize);
 
             sb.AppendLine("}");
 
@@ -312,16 +439,41 @@ namespace Strada.SourceGeneration
             sb.AppendLine();
         }
 
-        private static void GenerateRegistry(StringBuilder sb, List<ServiceInfo> services)
+        private static void GenerateRegistry(StringBuilder sb, List<ServiceInfo> services, SortedSet<string> listed, bool coversAll, bool preserve)
         {
+            // Strada.Core reaches this class only by reflection (Assembly.GetType), so IL2CPP's
+            // managed code stripping removes it unless it is preserved, and the build silently
+            // falls back to the reflection scanner, or finds nothing.
+            if (preserve) sb.AppendLine("    [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("    public static class StradaGeneratedRegistry");
             sb.AppendLine("    {");
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static int ServiceCount => " + services.Count + ";");
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static bool IsSourceGenerated => true;");
             sb.AppendLine();
 
+            // What the runtime registers from: every attributed type in this assembly, and whether
+            // that list is complete (false when some attributed type cannot be named from here).
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
+            sb.AppendLine("        public static bool CoversAllAttributedTypes => " + (coversAll ? "true" : "false") + ";");
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
+            sb.Append("        public static Type[] AttributedTypes => new Type[] {");
+            bool first = true;
+            foreach (var typeName in listed)
+            {
+                sb.Append(first ? " " : ", ");
+                sb.Append("typeof(").Append(typeName).Append(')');
+                first = false;
+            }
+            sb.AppendLine(" };");
+            sb.AppendLine();
+
+            if (preserve) sb.AppendLine("        [UnityEngine.Scripting.Preserve]");
             sb.AppendLine("        public static void RegisterAll(IContainerBuilder builder)");
             sb.AppendLine("        {");
+            if (services.Any(s => s.RegisterSelf && !string.IsNullOrEmpty(s.InterfaceType)))
+                sb.AppendLine($"            var {AliasBuilder} = builder as ContainerBuilder;");
 
             foreach (var service in services)
             {
@@ -332,14 +484,25 @@ namespace Strada.SourceGeneration
                     _ => "Lifetime.Transient"
                 };
 
-                if (!string.IsNullOrEmpty(service.InterfaceType))
+                if (!string.IsNullOrEmpty(service.InterfaceType) && service.RegisterSelf)
+                {
+                    // One registration under the type and the `As` key as another name for it.
+                    // Registering the type under both keys made two singletons (M01-08). Any
+                    // other IContainerBuilder has no alias, and keeps the two registrations.
+                    sb.AppendLine($"            if ({AliasBuilder} != null)");
+                    sb.AppendLine("            {");
+                    sb.AppendLine($"                {AliasBuilder}.Register<{service.TypeName}>({lifetime});");
+                    sb.AppendLine($"                {AliasBuilder}.RegisterAlias<{service.InterfaceType}, {service.TypeName}>();");
+                    sb.AppendLine("            }");
+                    sb.AppendLine("            else");
+                    sb.AppendLine("            {");
+                    sb.AppendLine($"                builder.Register<{service.InterfaceType}, {service.TypeName}>({lifetime});");
+                    sb.AppendLine($"                builder.Register<{service.TypeName}>({lifetime});");
+                    sb.AppendLine("            }");
+                }
+                else if (!string.IsNullOrEmpty(service.InterfaceType))
                 {
                     sb.AppendLine($"            builder.Register<{service.InterfaceType}, {service.TypeName}>({lifetime});");
-
-                    if (service.RegisterSelf)
-                    {
-                        sb.AppendLine($"            builder.Register<{service.TypeName}>({lifetime});");
-                    }
                 }
                 else
                 {
@@ -352,13 +515,19 @@ namespace Strada.SourceGeneration
             sb.AppendLine();
         }
 
-        private static void GenerateInitializer(StringBuilder sb, List<ServiceInfo> services)
+        // RegisterAll's builder as a ContainerBuilder, for the RegisterSelf branch; null for any other.
+        private const string AliasBuilder = "containerBuilder";
+
+        private static void GenerateInitializer(StringBuilder sb, List<ServiceInfo> services, bool runtimeInitialize)
         {
             sb.AppendLine("    internal static class StradaGeneratedInitializer");
             sb.AppendLine("    {");
             sb.AppendLine("        private static bool _initialized;");
             sb.AppendLine();
-            sb.AppendLine("        [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]");
+            // Without the engine nothing runs it on load; the factories are then unused, and the
+            // container constructs these types by reflection as it does any other.
+            if (runtimeInitialize)
+                sb.AppendLine("        [UnityEngine.RuntimeInitializeOnLoadMethod(UnityEngine.RuntimeInitializeLoadType.SubsystemRegistration)]");
             sb.AppendLine("        internal static void Initialize()");
             sb.AppendLine("        {");
             sb.AppendLine("            if (_initialized) return;");
@@ -368,12 +537,11 @@ namespace Strada.SourceGeneration
             foreach (var service in services)
             {
                 var factoryName = GetFactoryName(service);
+                // Under the implementation type only: the container selects a generated factory
+                // by the implementation it was asked to build. One under the `As` type was dead
+                // for an interface, and for a concrete base class it made every Register of that
+                // base construct the derived class instead (M08-05).
                 sb.AppendLine($"            DirectFactory<{service.TypeName}>.Register({factoryName}.Create);");
-
-                if (!string.IsNullOrEmpty(service.InterfaceType))
-                {
-                    sb.AppendLine($"            DirectFactory<{service.InterfaceType}>.Register({factoryName}.Create);");
-                }
             }
 
             sb.AppendLine("        }");
@@ -385,10 +553,6 @@ namespace Strada.SourceGeneration
             foreach (var service in services)
             {
                 sb.AppendLine($"            DirectFactory<{service.TypeName}>.Clear();");
-                if (!string.IsNullOrEmpty(service.InterfaceType))
-                {
-                    sb.AppendLine($"            DirectFactory<{service.InterfaceType}>.Clear();");
-                }
             }
 
             sb.AppendLine("        }");
@@ -421,7 +585,7 @@ namespace Strada.SourceGeneration
 
         // string.GetHashCode is randomised per process on .NET Core, which would make the generated
         // file differ between compilations of identical input. FNV-1a is stable.
-        private static uint StableHash(string value)
+        internal static uint StableHash(string value)
         {
             unchecked
             {
@@ -481,6 +645,16 @@ namespace Strada.SourceGeneration
                     return ((Service?.GetHashCode() ?? 0) * 397) ^ (Diagnostic?.GetHashCode() ?? 0);
                 }
             }
+        }
+
+        /// <summary>An attributed type for the registry's list; a null name means it cannot be named.</summary>
+        private sealed class ListedType : IEquatable<ListedType>
+        {
+            public ListedType(string? typeName) => TypeName = typeName;
+            public string? TypeName { get; }
+            public bool Equals(ListedType? other) => other is not null && TypeName == other.TypeName;
+            public override bool Equals(object? obj) => Equals(obj as ListedType);
+            public override int GetHashCode() => TypeName?.GetHashCode() ?? 0;
         }
 
         private sealed class ServiceInfo : IEquatable<ServiceInfo>
