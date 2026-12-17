@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using Strada.Core.Bootstrap;
 using Strada.Core.DI;
+using Strada.Core.DI.Attributes;
 using Strada.Core.Editor.DataProviders.Models;
 using UnityEngine;
 
@@ -94,7 +96,7 @@ namespace Strada.Core.Editor.DataProviders
             return snapshot;
         }
 
-        private List<ServiceRegistrationInfo> ExtractRegistrations(IContainer container)
+        internal List<ServiceRegistrationInfo> ExtractRegistrations(IContainer container)
         {
             var registrations = new List<ServiceRegistrationInfo>();
 
@@ -149,7 +151,13 @@ namespace Strada.Core.Editor.DataProviders
                     // service type gave an empty list for every interface binding, so the
                     // graph showed those services as having no dependencies at all (A-08);
                     // for an interface without a live instance they are genuinely unknown.
-                    registration.Dependencies = GetConstructorDependencies(registration.ImplementationType);
+                    // The container records no implementation type for an instance or factory
+                    // registration: it never constructs those, so they resolve nothing (M07-42).
+                    bool builtByContainer = implementationTypes == null ||
+                                            (i < implementationTypes.Length && implementationTypes[i] != null);
+                    registration.Dependencies = builtByContainer
+                        ? GetConstructorDependencies(registration.ImplementationType)
+                        : Array.Empty<Type>();
 
                     registrations.Add(registration);
                 }
@@ -167,48 +175,98 @@ namespace Strada.Core.Editor.DataProviders
             if (_constructorDependencyCache.TryGetValue(type, out var cached))
                 return cached;
 
+            var result = DependenciesOf(type);
+            _constructorDependencyCache[type] = result;
+            return result;
+        }
+
+        /// <summary>
+        /// The service types the container resolves to build <paramref name="type"/>: the
+        /// parameters of the constructor it picks, then its [Inject] fields, properties and
+        /// method parameters. Only the greediest constructor was read before, and [Inject]
+        /// members not at all (M07-42, M10-80). A generated factory calls the same constructor.
+        /// </summary>
+        internal static Type[] DependenciesOf(Type type)
+        {
             try
             {
-                if (type.IsInterface || type.IsAbstract)
-                {
-                    _constructorDependencyCache[type] = Array.Empty<Type>();
+                if (type == null || type.IsInterface || type.IsAbstract)
                     return Array.Empty<Type>();
+
+                var result = new List<Type>();
+                var constructor = PickConstructor(type);
+                if (constructor != null)
+                {
+                    foreach (var parameter in constructor.GetParameters())
+                        result.Add(parameter.ParameterType);
                 }
 
-                var constructors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
-                if (constructors.Length == 0)
+                // Walked like InjectionProcessor: every declared level, any visibility, because
+                // reflection does not return a base class's private members for a derived type.
+                const BindingFlags declared = BindingFlags.Instance | BindingFlags.Public |
+                                              BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+                for (var level = type; level != null && level != typeof(object); level = level.BaseType)
                 {
-                    _constructorDependencyCache[type] = Array.Empty<Type>();
-                    return Array.Empty<Type>();
-                }
-
-                ConstructorInfo bestCtor = constructors[0];
-                int maxParams = bestCtor.GetParameters().Length;
-                for (int i = 1; i < constructors.Length; i++)
-                {
-                    int paramCount = constructors[i].GetParameters().Length;
-                    if (paramCount > maxParams)
+                    foreach (var field in level.GetFields(declared))
+                        if (field.IsDefined(typeof(InjectAttribute), true)) result.Add(field.FieldType);
+                    foreach (var property in level.GetProperties(declared))
+                        if (property.CanWrite && property.IsDefined(typeof(InjectAttribute), true)) result.Add(property.PropertyType);
+                    foreach (var method in level.GetMethods(declared))
                     {
-                        maxParams = paramCount;
-                        bestCtor = constructors[i];
+                        if (!method.IsDefined(typeof(InjectAttribute), true)) continue;
+                        foreach (var parameter in method.GetParameters())
+                            result.Add(parameter.ParameterType);
                     }
                 }
 
-                var parameters = bestCtor.GetParameters();
-                var result = new Type[parameters.Length];
-                for (int i = 0; i < parameters.Length; i++)
-                {
-                    result[i] = parameters[i].ParameterType;
-                }
-
-                _constructorDependencyCache[type] = result;
-                return result;
+                return result.Distinct().ToArray();
             }
             catch
             {
-                _constructorDependencyCache[type] = Array.Empty<Type>();
                 return Array.Empty<Type>();
             }
+        }
+
+        /// <summary>
+        /// The constructor Container.FindBestConstructor picks: the one with the most
+        /// parameters among those whose every parameter the container can supply (no by-ref,
+        /// pointer or value type), else the greediest.
+        /// </summary>
+        private static ConstructorInfo PickConstructor(Type type)
+        {
+            var constructors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+            if (constructors.Length == 0) return null;
+            if (constructors.Length == 1) return constructors[0];
+
+            ConstructorInfo best = null, greediest = null;
+            int bestCount = -1, greediestCount = -1;
+            foreach (var constructor in constructors)
+            {
+                var parameters = constructor.GetParameters();
+                if (parameters.Length > greediestCount)
+                {
+                    greediest = constructor;
+                    greediestCount = parameters.Length;
+                }
+
+                if (parameters.Length <= bestCount) continue;
+                bool suppliable = true;
+                foreach (var parameter in parameters)
+                {
+                    var parameterType = parameter.ParameterType;
+                    if (parameterType.IsByRef || parameterType.IsPointer || parameterType.IsValueType)
+                    {
+                        suppliable = false;
+                        break;
+                    }
+                }
+                if (suppliable)
+                {
+                    best = constructor;
+                    bestCount = parameters.Length;
+                }
+            }
+            return best ?? greediest;
         }
 
         private DependencyGraph BuildDependencyGraphFromRegistrations(IReadOnlyList<ServiceRegistrationInfo> registrations)

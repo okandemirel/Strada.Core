@@ -22,6 +22,7 @@ namespace Strada.Core.Editor.Windows
 
         private Vector2 _scrollPosition;
         private Vector2 _historyScrollPosition;
+        private Vector2 _settingsScrollPosition;
         private Dictionary<string, bool> _categoryFoldouts = new Dictionary<string, bool>();
         private Dictionary<string, bool> _benchmarkSelection = new Dictionary<string, bool>();
         private int _selectedTab;
@@ -132,7 +133,10 @@ namespace Strada.Core.Editor.Windows
                     DrawHistoryTab();
                     break;
                 case 3:
+                    // Scrolls like the other tabs; a long benchmark list was cut off (M05-91).
+                    _settingsScrollPosition = EditorGUILayout.BeginScrollView(_settingsScrollPosition);
                     DrawSettingsTab();
+                    EditorGUILayout.EndScrollView();
                     break;
             }
         }

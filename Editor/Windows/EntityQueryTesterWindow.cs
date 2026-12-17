@@ -85,13 +85,11 @@ namespace Strada.Core.Editor.Windows
             if (state == PlayModeStateChange.EnteredPlayMode)
             {
                 CacheComponentTypes();
-                _queryResults.Clear();
-                _expandedResults.Clear();
+                ClearResults();
             }
             else if (state == PlayModeStateChange.ExitingPlayMode)
             {
-                _queryResults.Clear();
-                _expandedResults.Clear();
+                ClearResults();
                 _liveMode = false;
             }
 
@@ -191,17 +189,13 @@ namespace Strada.Core.Editor.Windows
 
             if (GUILayout.Button("Clear Results", EditorStyles.toolbarButton, GUILayout.Width(80)))
             {
-                _queryResults.Clear();
-                _expandedResults.Clear();
-                _lastQueryMatchCount = 0;
-                _lastQueryTimeMs = 0;
+                ClearResults();
             }
 
             if (GUILayout.Button("Clear Selection", EditorStyles.toolbarButton, GUILayout.Width(90)))
             {
                 _selectedComponentTypes.Clear();
-                _queryResults.Clear();
-                _expandedResults.Clear();
+                ClearResults();
             }
 
             GUILayout.FlexibleSpace();
@@ -295,6 +289,7 @@ namespace Strada.Core.Editor.Windows
                     if (GUILayout.Button($"{type.Name} x", _componentBadgeStyle, GUILayout.MinWidth(60)))
                     {
                         _selectedComponentTypes.RemoveAt(i);
+                        ClearResults();
                     }
 
                     GUI.backgroundColor = prevBg;
@@ -361,6 +356,7 @@ namespace Strada.Core.Editor.Windows
                 if (GUILayout.Button(FormatComponentTypeName(type), EditorStyles.miniButton))
                 {
                     _selectedComponentTypes.Add(type);
+                    ClearResults();
                     if (_selectedComponentTypes.Count >= MaxSelectedComponents)
                     {
                         _showComponentPicker = false;
@@ -749,8 +745,20 @@ namespace Strada.Core.Editor.Windows
                 }
             }
 
+            ClearResults();
+        }
+
+        /// <summary>
+        /// Drops the last query's results and its "N matched | T ms" line. Changing the query
+        /// kept the old rows, and the play-mode handler and Clear Selection kept the old
+        /// count and time on screen (M05-48).
+        /// </summary>
+        private void ClearResults()
+        {
             _queryResults.Clear();
             _expandedResults.Clear();
+            _lastQueryMatchCount = 0;
+            _lastQueryTimeMs = 0;
         }
 
         /// <summary>
@@ -769,7 +777,7 @@ namespace Strada.Core.Editor.Windows
                 {
                     foreach (var type in assembly.GetTypes())
                     {
-                        if (IsValidComponentType(type))
+                        if (EntityInspectorOps.IsPickableComponentType(type))
                         {
                             _availableComponentTypes.Add(type);
                         }
@@ -784,44 +792,6 @@ namespace Strada.Core.Editor.Windows
             _availableComponentTypes = _availableComponentTypes.OrderBy(t => t.Name).ToList();
             _filteredComponentTypes = new List<Type>(_availableComponentTypes);
             _componentTypesCached = true;
-        }
-
-        /// <summary>
-        /// Determines whether a type is a valid ECS component: must be an unmanaged value type
-        /// implementing IComponent.
-        /// </summary>
-        private static bool IsValidComponentType(Type type)
-        {
-            if (type == null || type.IsAbstract || type.IsInterface)
-                return false;
-
-            if (!typeof(IComponent).IsAssignableFrom(type))
-                return false;
-
-            if (!type.IsValueType)
-                return false;
-
-            return IsUnmanagedType(type);
-        }
-
-        /// <summary>
-        /// Recursively checks whether a type qualifies as unmanaged.
-        /// </summary>
-        private static bool IsUnmanagedType(Type type)
-        {
-            if (type.IsPrimitive || type.IsEnum || type.IsPointer)
-                return true;
-
-            if (!type.IsValueType)
-                return false;
-
-            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                if (!IsUnmanagedType(field.FieldType))
-                    return false;
-            }
-
-            return true;
         }
 
         /// <summary>

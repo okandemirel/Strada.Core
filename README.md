@@ -526,8 +526,8 @@ SubscriptionToken RegisterQueryHandler<TQuery, TResult>(Func<TQuery, TResult> ha
 TResult Query<TQuery, TResult>(TQuery query) where TQuery : struct, IQuery<TResult>;
 
 // Async
-ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken ct = default) where TSignal : struct;
-ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken ct = default) where TQuery : struct, IAsyncQuery<TResult>;
+ValueTask SendAsync<TSignal>(TSignal signal, CancellationToken cancellationToken = default) where TSignal : struct;
+ValueTask<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken cancellationToken = default) where TQuery : struct, IAsyncQuery<TResult>;
 SubscriptionToken RegisterAsyncSignalHandler<TSignal>(Func<TSignal, CancellationToken, ValueTask> handler) where TSignal : struct;
 SubscriptionToken RegisterAsyncQueryHandler<TQuery, TResult>(Func<TQuery, CancellationToken, ValueTask<TResult>> handler) where TQuery : struct, IAsyncQuery<TResult>;
 
@@ -639,8 +639,12 @@ Unity executables and needs no Unity at all.
 holds the `editmode` tests.
 
 Set `UNITY` to pin an exact editor executable, or `STRADA_UNITY_VERSION` to pick a different
-installed version. Both are read by every script, and the version also steers the host
-project's `ProjectVersion.txt`, so export them once:
+installed version. `UNITY` pins the editor wherever a script drives it in batchmode:
+`compile.sh` always, and `run-tests.sh` when the `unity` CLI is absent (or `STRADA_UNITY_CLI=`
+is set, which forces that path). With the CLI installed, `run-tests.sh` runs `unity test`,
+which picks the editor from the host project's `ProjectVersion.txt` and ignores `UNITY`.
+`STRADA_UNITY_VERSION` steers that file, so it chooses the editor on both paths. Export them
+once:
 
 ```bash
 export STRADA_UNITY_VERSION=6000.3.22f1

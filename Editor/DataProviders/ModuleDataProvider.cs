@@ -5,6 +5,7 @@ using System.Reflection;
 using Strada.Core.Bootstrap;
 using Strada.Core.Editor.DataProviders.Models;
 using Strada.Core.Modules;
+using Strada.Core.Utilities;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -100,7 +101,7 @@ namespace Strada.Core.Editor.DataProviders
             var config = FindGameBootstrapperConfig();
             if (config == null) return null;
 
-            var enabledModules = config.GetEnabledModules().ToList();
+            var enabledModules = InitializationOrder(config.GetEnabledModules());
 
             var snapshot = new ModuleSnapshot
             {
@@ -136,12 +137,8 @@ namespace Strada.Core.Editor.DataProviders
 
             if (!config.Validate(out var errors))
             {
-                var errorMessage = string.Join("\n", errors);
-                snapshot.HasCircularDependency = errorMessage.Contains("Circular");
-                if (snapshot.HasCircularDependency)
-                {
-                    snapshot.CircularDependencyPath = ParseCyclePath(errorMessage);
-                }
+                snapshot.CircularDependencyPath = ParseCyclePath(errors);
+                snapshot.HasCircularDependency = snapshot.CircularDependencyPath != null;
             }
 
             return snapshot;
@@ -170,9 +167,36 @@ namespace Strada.Core.Editor.DataProviders
             return null;
         }
 
-        private List<string> ParseCyclePath(string errorMessage)
+        /// <summary>
+        /// The modules in the order the bootstrapper installs and initializes them: each
+        /// once, by priority, then dependencies first (GameBootstrapper.TopologicalSortModules).
+        /// A cycle, which the bootstrapper refuses, falls back to priority order so the
+        /// snapshot can still show the modules and the cycle (M07-44, M05-49).
+        /// </summary>
+        internal static List<ModuleConfig> InitializationOrder(IEnumerable<ModuleConfig> enabledModules)
         {
-            if (string.IsNullOrEmpty(errorMessage)) return null;
+            var byPriority = enabledModules.Where(m => m != null).Distinct().OrderBy(m => m.Priority).ToList();
+            try
+            {
+                return TopologicalSorter<ModuleConfig>.Sort(byPriority, m => m.Dependencies, m => m.ModuleName);
+            }
+            catch (InvalidOperationException)
+            {
+                return byPriority;
+            }
+        }
+
+        /// <summary>
+        /// The cycle named by GameBootstrapperConfig.Validate's "Circular dependency detected: A -> B -> A"
+        /// error, or null when <paramref name="errors"/> names none.
+        /// </summary>
+        internal static List<string> ParseCyclePath(IEnumerable<string> errors)
+        {
+            if (errors == null) return null;
+            // Only the cycle's own error: the others (a missing dependency, a duplicate) used
+            // to be joined in and the last one glued onto the path's final module (M07-43).
+            var errorMessage = errors.FirstOrDefault(e => e != null && e.StartsWith("Circular", StringComparison.Ordinal));
+            if (errorMessage == null) return null;
 
             var colonIndex = errorMessage.IndexOf(':');
             if (colonIndex < 0) return null;

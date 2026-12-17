@@ -1,6 +1,8 @@
 using System.Linq;
 using NUnit.Framework;
 using Strada.Core.Communication;
+using Strada.Core.ECS;
+using Strada.Core.ECS.World;
 using Strada.Core.Editor.DataProviders;
 using Strada.Core.Editor.DataProviders.Models;
 
@@ -60,6 +62,35 @@ namespace Strada.Core.Editor.Tests.DataProviders
             Assert.That(entries[2].HasHandler, Is.True);
         }
 
+        // M09-82: every other test hands the bus over through AttachTo, so the attach that
+        // StartLogging does on its own, to the current World's bus, was never exercised.
+        [Test]
+        public void StartLogging_AttachesToTheCurrentWorldsBus()
+        {
+            var world = new ECSBuilder().AsCurrent().Build();
+            try
+            {
+                Assert.That(World.Current, Is.SameAs(world));
+
+                _provider.StartLogging();
+
+                Assert.That(world.EventBus.Observer, Is.Not.Null, "StartLogging must attach to World.Current's bus by itself");
+                world.EventBus.Subscribe<Ping>(_ => { });
+                world.EventBus.Publish(new Ping { Value = 4 });
+                var entries = _provider.GetLogEntries();
+                Assert.That(entries, Has.Count.EqualTo(1));
+                Assert.That(((Ping)entries[0].Payload).Value, Is.EqualTo(4));
+
+                _provider.StopLogging();
+                Assert.That(world.EventBus.Observer, Is.Null);
+            }
+            finally
+            {
+                _provider.StopLogging();
+                world.Dispose();
+            }
+        }
+
         [Test]
         public void StopLogging_DetachesAndStopsRecording()
         {
@@ -83,6 +114,59 @@ namespace Strada.Core.Editor.Tests.DataProviders
             _provider.StopLogging();
 
             Assert.That(_bus.Observer, Is.SameAs(other));
+        }
+
+        // M10-74: StartLogging attached once to the bus World.Current had at that moment. A
+        // World created (or replaced) afterwards was never watched.
+        [Test]
+        public void WhileLogging_TheProviderFollowsANewAmbientBus()
+        {
+            _provider.StartLogging();
+            _provider.FollowAmbientBus(_bus);
+
+            Assert.That(_bus.Observer, Is.Not.Null, "the bus that became ambient after StartLogging must be observed");
+            _bus.Publish(new Ping { Value = 3 });
+            Assert.That(_provider.GetLogEntries().Count, Is.EqualTo(1));
+
+            var next = new EventBus();
+            try
+            {
+                _provider.FollowAmbientBus(next);
+                Assert.That(next.Observer, Is.Not.Null, "a replaced world's bus is followed");
+                Assert.That(_bus.Observer, Is.Null, "and the old one is let go");
+            }
+            finally
+            {
+                _provider.StopLogging();
+                next.Dispose();
+            }
+        }
+
+        [Test]
+        public void AnExplicitAttach_IsNotOverriddenByTheAmbientBus()
+        {
+            var ambient = new EventBus();
+            try
+            {
+                _provider.StartLogging();
+                _provider.AttachTo(_bus);
+                _provider.FollowAmbientBus(ambient);
+
+                Assert.That(_bus.Observer, Is.Not.Null);
+                Assert.That(ambient.Observer, Is.Null);
+            }
+            finally
+            {
+                _provider.StopLogging();
+                ambient.Dispose();
+            }
+        }
+
+        [Test]
+        public void NotLogging_TheAmbientBusIsLeftAlone()
+        {
+            _provider.FollowAmbientBus(_bus);
+            Assert.That(_bus.Observer, Is.Null);
         }
 
         sealed class NullObserver : IMessageObserver

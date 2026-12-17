@@ -65,11 +65,14 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             controller.Construct(_container);
             controller.Initialize();
 
-            var oldHealth = new HealthComponent { Current = 100, Max = 100 };
-            var newHealth = new HealthComponent { Current = 50, Max = 100 };
-            var evt = new ComponentChanged<HealthComponent>(entity, oldHealth, newHealth);
-            _bus.Publish(evt);
+            // M09-71: the ECS side produces the event; the test used to publish it itself, which
+            // tested only the bus. The adapter is the framework's producer of ComponentChanged.
+            // It is neither initialised (that would join the player loop) nor disposed (that
+            // would dispose the World TearDown disposes).
+            var adapter = new ECSAdapter(_world) { PublishSyncEvents = true };
+            adapter.SetComponent(entity, new HealthComponent { Current = 50, Max = 100 });
 
+            Assert.AreEqual(50f, _entities.GetComponent<HealthComponent>(entity).Current, "the component itself changed");
             Assert.AreEqual(1, controller.ReceivedEventCount);
             Assert.AreEqual(entity, controller.LastReceivedEntity);
             Assert.AreEqual(50f, controller.LastReceivedHealth);
@@ -154,11 +157,9 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             controller.Construct(_container);
             controller.Initialize();
 
-            var evt = new ComponentChanged<HealthComponent>(
-                entity,
-                new HealthComponent { Current = 100, Max = 100 },
-                new HealthComponent { Current = 25, Max = 100 });
-            _bus.Publish(evt);
+            // The change is made on the ECS side; the adapter publishes it (see above).
+            var adapter = new ECSAdapter(_world) { PublishSyncEvents = true };
+            adapter.SetComponent(entity, new HealthComponent { Current = 25, Max = 100 });
 
             Assert.AreEqual(25f, view.DisplayedHealth);
 
@@ -292,13 +293,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             controller.Construct(_container);
             controller.Initialize();
 
-            controller.SendDamage(entity, 30f);
-            controller.SendHeal(entity, 15f);
-            controller.SendDamage(entity, 50f);
-            controller.SendHeal(entity, 100f);
+            // M09-71: the old sequence (-30, +15, -50, +100) ended clamped at 100, the starting
+            // value, so a handler that did nothing passed. Each step is checked now, and both
+            // clamps are reached.
+            float Current() => _entities.GetComponent<HealthComponent>(entity).Current;
 
-            var finalHealth = _entities.GetComponent<HealthComponent>(entity);
-            Assert.AreEqual(100f, finalHealth.Current);
+            controller.SendDamage(entity, 30f);
+            Assert.AreEqual(70f, Current());
+            controller.SendHeal(entity, 50f);
+            Assert.AreEqual(100f, Current(), "healing stops at Max");
+            controller.SendDamage(entity, 150f);
+            Assert.AreEqual(0f, Current(), "damage stops at zero");
+            controller.SendHeal(entity, 45f);
+            Assert.AreEqual(45f, Current());
 
             controller.Dispose();
         }

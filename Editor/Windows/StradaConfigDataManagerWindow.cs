@@ -101,6 +101,8 @@ namespace Strada.Core.Editor.Windows
             public bool IsValid;
             public string ErrorMessage;
             public DateTime ValidatedAt;
+            /// <summary>True when the asset has no public Validate() method, so nothing was checked.</summary>
+            public bool NoValidator;
         }
 
         public static void ShowWindow()
@@ -115,6 +117,13 @@ namespace Strada.Core.Editor.Windows
             _needsRefresh = true;
             InitializeCategoryFoldouts();
             CacheConfigTypes();
+        }
+
+        // Assets created, deleted or moved outside this window are picked up (M05-78).
+        private void OnProjectChange()
+        {
+            _needsRefresh = true;
+            Repaint();
         }
 
         private void InitializeCategoryFoldouts()
@@ -563,14 +572,14 @@ namespace Strada.Core.Editor.Windows
 
             if (hasError)
             {
-                var errorIcon = EditorGUIUtility.IconContent("console.erroricon.sml");
-                errorIcon.tooltip = result.ErrorMessage;
+                // IconContent hands out Unity's shared, cached GUIContent: setting its tooltip
+                // changed it for every other user of the icon (M05-92). Copy first.
+                var errorIcon = new GUIContent(EditorGUIUtility.IconContent("console.erroricon.sml")) { tooltip = result.ErrorMessage };
                 GUILayout.Label(errorIcon, GUILayout.Width(20), GUILayout.Height(20));
             }
-            else if (_validationResults.ContainsKey(config))
+            else if (result != null && !result.NoValidator)
             {
-                var validIcon = EditorGUIUtility.IconContent("d_greenLight");
-                validIcon.tooltip = "Validation passed";
+                var validIcon = new GUIContent(EditorGUIUtility.IconContent("d_greenLight")) { tooltip = "Validation passed" };
                 GUILayout.Label(validIcon, GUILayout.Width(20), GUILayout.Height(20));
             }
             else
@@ -879,6 +888,11 @@ namespace Strada.Core.Editor.Windows
                     result.ErrorMessage = ex.InnerException?.Message ?? ex.Message;
                 }
             }
+            else
+            {
+                // Nothing to run: not a failure, but not a pass either (M05-47).
+                result.NoValidator = true;
+            }
 
             _validationResults[config] = result;
             return result;
@@ -912,6 +926,7 @@ namespace Strada.Core.Editor.Windows
             var total = configs.Count;
             var current = 0;
             var errors = 0;
+            var notChecked = 0;
 
             try
             {
@@ -928,6 +943,10 @@ namespace Strada.Core.Editor.Windows
                     {
                         errors++;
                     }
+                    else if (result.NoValidator)
+                    {
+                        notChecked++;
+                    }
                 }
             }
             finally
@@ -935,14 +954,15 @@ namespace Strada.Core.Editor.Windows
                 EditorUtility.ClearProgressBar();
             }
 
+            var notCheckedNote = notChecked > 0 ? $" ({notChecked} have no Validate() method and were not checked)" : "";
             if (errors > 0)
             {
-                Debug.LogWarning($"Validation complete: {errors} error(s) found in {total} configs");
+                Debug.LogWarning($"Validation complete: {errors} error(s) found in {total} configs{notCheckedNote}");
                 _showValidationErrors = true;
             }
             else
             {
-                Debug.Log($"Validation complete: All {total} configs passed");
+                Debug.Log($"Validation complete: {total - notChecked} of {total} configs passed{notCheckedNote}");
             }
 
             Repaint();

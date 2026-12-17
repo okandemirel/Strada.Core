@@ -1,5 +1,5 @@
 using System.Threading;
-using System.Threading.Tasks;
+using System.Collections.Generic;
 using NUnit.Framework;
 using Strada.Core.DI;
 
@@ -19,22 +19,15 @@ namespace Strada.Core.Tests.DI
             const int threadCount = 4;
             const int iterationsPerThread = 25;
             var instances = new ITestService[threadCount * iterationsPerThread];
-            var tasks = new Task[threadCount];
 
-            for (int t = 0; t < threadCount; t++)
+            ConcurrentRun.Run(threadCount, threadIndex =>
             {
-                int threadIndex = t;
-                tasks[t] = Task.Run(() =>
+                for (int i = 0; i < iterationsPerThread; i++)
                 {
-                    for (int i = 0; i < iterationsPerThread; i++)
-                    {
-                        int index = threadIndex * iterationsPerThread + i;
-                        instances[index] = container.Resolve<ITestService>();
-                    }
-                });
-            }
-
-            Task.WaitAll(tasks);
+                    int index = threadIndex * iterationsPerThread + i;
+                    instances[index] = container.Resolve<ITestService>();
+                }
+            });
 
             // All instances should be the same singleton
             var firstInstance = instances[0];
@@ -56,22 +49,15 @@ namespace Strada.Core.Tests.DI
             const int threadCount = 4;
             const int iterationsPerThread = 10;
             var instances = new ITestService[threadCount * iterationsPerThread];
-            var tasks = new Task[threadCount];
 
-            for (int t = 0; t < threadCount; t++)
+            ConcurrentRun.Run(threadCount, threadIndex =>
             {
-                int threadIndex = t;
-                tasks[t] = Task.Run(() =>
+                for (int i = 0; i < iterationsPerThread; i++)
                 {
-                    for (int i = 0; i < iterationsPerThread; i++)
-                    {
-                        int index = threadIndex * iterationsPerThread + i;
-                        instances[index] = container.Resolve<ITestService>();
-                    }
-                });
-            }
-
-            Task.WaitAll(tasks);
+                    int index = threadIndex * iterationsPerThread + i;
+                    instances[index] = container.Resolve<ITestService>();
+                }
+            });
 
             // Verify all instances are not null
             foreach (var instance in instances)
@@ -79,8 +65,10 @@ namespace Strada.Core.Tests.DI
                 Assert.IsNotNull(instance);
             }
 
-            // Spot check: first and last should be different
-            Assert.AreNotSame(instances[0], instances[instances.Length - 1]);
+            // Every resolve, on every thread, made its own instance (M09-67: a spot check of the
+            // first against the last passed with most of the others shared).
+            var distinct = new HashSet<ITestService>(instances);
+            Assert.AreEqual(instances.Length, distinct.Count, "a transient resolve returned an instance another resolve also got");
         }
 
         [Test]
@@ -92,24 +80,18 @@ namespace Strada.Core.Tests.DI
 
             const int threadCount = 4;
             const int iterationsPerThread = 25;
-            var tasks = new Task[threadCount];
             var successCount = 0;
 
-            for (int t = 0; t < threadCount; t++)
+            ConcurrentRun.Run(threadCount, worker =>
             {
-                tasks[t] = Task.Run(() =>
+                for (int i = 0; i < iterationsPerThread; i++)
                 {
-                    for (int i = 0; i < iterationsPerThread; i++)
+                    if (container.TryResolve<ITestService>(out _))
                     {
-                        if (container.TryResolve<ITestService>(out _))
-                        {
-                            Interlocked.Increment(ref successCount);
-                        }
+                        Interlocked.Increment(ref successCount);
                     }
-                });
-            }
-
-            Task.WaitAll(tasks);
+                }
+            });
 
             Assert.AreEqual(threadCount * iterationsPerThread, successCount);
         }
@@ -123,24 +105,18 @@ namespace Strada.Core.Tests.DI
 
             const int threadCount = 4;
             const int iterationsPerThread = 25;
-            var tasks = new Task[threadCount];
             var trueCount = 0;
 
-            for (int t = 0; t < threadCount; t++)
+            ConcurrentRun.Run(threadCount, worker =>
             {
-                tasks[t] = Task.Run(() =>
+                for (int i = 0; i < iterationsPerThread; i++)
                 {
-                    for (int i = 0; i < iterationsPerThread; i++)
+                    if (container.IsRegistered<ITestService>())
                     {
-                        if (container.IsRegistered<ITestService>())
-                        {
-                            Interlocked.Increment(ref trueCount);
-                        }
+                        Interlocked.Increment(ref trueCount);
                     }
-                });
-            }
-
-            Task.WaitAll(tasks);
+                }
+            });
             Assert.AreEqual(threadCount * iterationsPerThread, trueCount);
         }
 

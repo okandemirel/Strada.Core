@@ -132,20 +132,62 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Jobs
             Assert.That(min, Is.EqualTo(2));
         }
 
+        /// <summary>
+        /// Holds every worker that runs it until the main thread opens the gate (or a bound runs
+        /// out, so a scheduler that waits for it cannot hang the editor). Not Burst-compiled: it
+        /// reads a static field and the clock, which only managed code may.
+        /// </summary>
+        private struct GateJob : IJob
+        {
+            public void Execute()
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                while (System.Threading.Volatile.Read(ref s_gateOpen) == 0)
+                {
+                    if (clock.ElapsedMilliseconds > GateTimeoutMs)
+                    {
+                        System.Threading.Volatile.Write(ref s_gateTimedOut, 1);
+                        return;
+                    }
+                    System.Threading.Thread.Yield();
+                }
+            }
+        }
+
+        private const int GateTimeoutMs = 10000;
+        private static int s_gateOpen;
+        private static int s_gateTimedOut;
+
         [Test]
         public void SchedulingDoesNotWaitForThePendingJob()
         {
             // The scheduler takes the pending handle as a dependency; it must not Complete it.
-            // The first job is sized to run for well over a second (4096 entities x 2M rounds),
-            // so a scheduler that waited synchronously would leave it completed here.
-            var first = EntityJobs.Schedule(new SlowIncrementJob { Rounds = 2000000 }, _storage);
-            var second = EntityJobs.Schedule(new DoubleJob(), _storage);
+            // M09-87: this used to rely on a 2M-round job outlasting the second Schedule call.
+            // The first job now cannot finish until the gate opens, which happens only after the
+            // second Schedule has returned; a scheduler that waited would sit out the gate's
+            // timeout, and the first job would then be complete.
+            s_gateOpen = 0;
+            s_gateTimedOut = 0;
+            var gate = new GateJob().Schedule();
+            JobHandle.ScheduleBatchedJobs();
+            JobHandle first = default, second = default;
+            try
+            {
+                first = EntityJobs.Schedule(new SlowIncrementJob { Rounds = 10 }, _storage, dependency: gate);
+                second = EntityJobs.Schedule(new DoubleJob(), _storage);
 
-            Assert.That(first.IsCompleted, Is.False,
-                "scheduling the second job must not have synchronously completed the first");
-            Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(first, second), Is.True);
-            second.Complete();
-            _storage.CompletePendingJobs();
+                Assert.That(first.IsCompleted, Is.False,
+                    "scheduling the second job must not have synchronously completed the first");
+                Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(first, second), Is.True);
+            }
+            finally
+            {
+                System.Threading.Volatile.Write(ref s_gateOpen, 1);
+                gate.Complete();
+                second.Complete();
+                _storage.CompletePendingJobs();
+            }
+            Assert.That(s_gateTimedOut, Is.EqualTo(0), "the gate was held open until its timeout");
             AssertAll(4);
         }
 
@@ -158,23 +200,49 @@ namespace Strada.Core.Tests.Tests.Runtime.ECS.Jobs
             public void Execute(int entity, ref Counter c, ref Tag t) { c.Value += 1; t.Value += 1; }
         }
 
+        [BurstCompile]
+        public struct TagIncrementJob : IJobComponent<Tag>
+        {
+            [BurstCompile]
+            public void Execute(int entity, ref Tag t) => t.Value += 1;
+        }
+
+        [BurstCompile]
+        public struct TagDoubleJob : IJobComponent<Tag>
+        {
+            [BurstCompile]
+            public void Execute(int entity, ref Tag t) => t.Value *= 2;
+        }
+
         [Test]
         public void JobOverTwoStorages_DependsOnJobsPendingOnEitherStorage()
         {
             var tags = _manager.Store.GetOrCreateStorage<Tag>();
             for (var i = 1; i <= Entities; i++) tags.Add(i, new Tag());
             var onCounter = EntityJobs.Schedule(new SlowIncrementJob { Rounds = 20000 }, _storage);
+            // M09-81: only the counter storage had a job before and after; the tag storage's
+            // handle bookkeeping was never exercised.
+            var onTags = EntityJobs.Schedule(new TagIncrementJob(), tags);
 
             var both = EntityJobs.Schedule(new TwoStorageJob(), _storage, tags);
             var later = EntityJobs.Schedule(new DoubleJob(), _storage);
+            var laterOnTags = EntityJobs.Schedule(new TagDoubleJob(), tags);
 
             Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(onCounter, both), Is.True, "the two-storage job waits for the counter job");
-            Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(both, later), Is.True, "and a later counter job waits for the two-storage job");
+            Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(onTags, both), Is.True, "and for the tag job");
+            Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(both, later), Is.True, "a later counter job waits for the two-storage job");
+            Assert.That(JobHandle.CheckFenceIsDependencyOrDidSyncFence(both, laterOnTags), Is.True, "and so does a later tag job");
             later.Complete();
+            laterOnTags.Complete();
             _storage.CompletePendingJobs();
             tags.CompletePendingJobs();
             AssertAll((1 + 1 + 1) * 2);
-            Assert.That(tags.Get(1).Value, Is.EqualTo(1));
+            for (var i = 1; i <= Entities; i++)
+            {
+                var value = tags.Get(i).Value;
+                if (value != (0 + 1 + 1) * 2)
+                    Assert.Fail($"tag {i}: expected {(0 + 1 + 1) * 2}, got {value}");
+            }
         }
 
         private void AssertAll(int expected)

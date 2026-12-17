@@ -221,11 +221,25 @@ namespace Strada.Core.Editor.Utilities
         }
 
         /// <summary>
+        /// The fraction of a timing bar that <paramref name="ms"/> fills when the bar spans
+        /// [0, <paramref name="maxMs"/>], clamped to [0, 1]. A zero or negative span (a
+        /// threshold typed as 0 or below) gives 0, not NaN or infinity (M05-79).
+        /// </summary>
+        internal static float TimingBarFraction(double ms, float maxMs)
+        {
+            if (!(maxMs > 0f) || float.IsInfinity(maxMs)) return 0f;
+            var fraction = ms / maxMs;
+            return double.IsNaN(fraction) ? 0f : Mathf.Clamp01((float)fraction);
+        }
+
+        /// <summary>
         /// Creates a 1x1 texture with the specified color.
         /// </summary>
         public static Texture2D CreateColorTexture(Color color)
         {
-            var tex = new Texture2D(1, 1);
+            // HideAndDontSave: a cached style keeps this texture, and an unload of unused assets
+            // (a scene load, Resources.UnloadUnusedAssets) destroyed it and blanked the style (M10-103).
+            var tex = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
             tex.SetPixel(0, 0, color);
             tex.Apply();
             return tex;

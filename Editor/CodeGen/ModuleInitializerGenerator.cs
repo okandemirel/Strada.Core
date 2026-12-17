@@ -121,7 +121,7 @@ namespace Strada.Core.Editor.CodeGen
             sb.AppendLine("            var modules = new List<ModuleConfig>(DiscoveredModules.Length);");
             sb.AppendLine("            foreach (var info in DiscoveredModules)");
             sb.AppendLine("            {");
-            sb.AppendLine("                var module = AssetDatabase.LoadAssetAtPath<ModuleConfig>(info.AssetPath);");
+            sb.AppendLine("                var module = Load(info);");
             sb.AppendLine("                if (module != null)");
             sb.AppendLine("                {");
             sb.AppendLine("                    modules.Add(module);");
@@ -135,7 +135,7 @@ namespace Strada.Core.Editor.CodeGen
             sb.AppendLine("            var issues = new List<string>();");
             sb.AppendLine("            foreach (var info in DiscoveredModules)");
             sb.AppendLine("            {");
-            sb.AppendLine("                var module = AssetDatabase.LoadAssetAtPath<ModuleConfig>(info.AssetPath);");
+            sb.AppendLine("                var module = Load(info);");
             sb.AppendLine("                if (module == null)");
             sb.AppendLine("                {");
             sb.AppendLine("                    issues.Add($\"Missing module asset: {info.ModuleName} ({info.AssetPath})\");");
@@ -149,6 +149,15 @@ namespace Strada.Core.Editor.CodeGen
             sb.AppendLine("                }");
             sb.AppendLine("            }");
             sb.AppendLine("            return issues;");
+            sb.AppendLine("        }");
+            sb.AppendLine();
+            // By GUID first: a moved or renamed asset keeps its GUID, and loading by the path
+            // recorded at generation time reported it "Missing" (M06-53).
+            sb.AppendLine("        private static ModuleConfig Load(ModuleInfo info)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            var path = AssetDatabase.GUIDToAssetPath(info.GUID);");
+            sb.AppendLine("            if (string.IsNullOrEmpty(path)) path = info.AssetPath;");
+            sb.AppendLine("            return AssetDatabase.LoadAssetAtPath<ModuleConfig>(path);");
             sb.AppendLine("        }");
             sb.AppendLine("#endif");
             sb.AppendLine("    }");

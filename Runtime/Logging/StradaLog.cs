@@ -382,12 +382,20 @@ namespace Strada.Core.Logging
                 var maxEntries = StradaLogSettings.Instance.MaxLogEntries;
                 if (maxEntries < 1) maxEntries = 1;
 
-                // The setting can also be lowered while the buffer already holds more than that.
-                if (_logBuffer.Count > maxEntries)
+                // The setting can change while the buffer holds entries. A wrapped buffer is put
+                // back in chronological order first (only then do physical slots match it), and
+                // a shrink drops the OLDEST entries. Shrinking used to keep the first physical
+                // slots, a mix of the newest and the oldest, and growing appended behind a head
+                // that still pointed mid-buffer (M10-57).
+                if (_logBuffer.Count != maxEntries && _bufferHead != 0)
                 {
-                    _logBuffer.RemoveRange(maxEntries, _logBuffer.Count - maxEntries);
+                    var wrapped = _logBuffer.GetRange(0, _bufferHead);
+                    _logBuffer.RemoveRange(0, _bufferHead);
+                    _logBuffer.AddRange(wrapped);
                     _bufferHead = 0;
                 }
+                if (_logBuffer.Count > maxEntries)
+                    _logBuffer.RemoveRange(0, _logBuffer.Count - maxEntries);
 
                 if (_logBuffer.Count < maxEntries)
                 {

@@ -226,6 +226,21 @@ namespace Strada.Core.Tests.Tests.Runtime.DI
 
             Assert.That(container.Resolve<PlainShape>().GetType(), Is.EqualTo(typeof(PlainShape)));
         }
+
+        // M10-56: a value type has no type id below int.MaxValue, so a registration under one
+        // reached Build() and sized its index table from int.MaxValue. It is refused at the
+        // call, as RegisterInstance(Type, object) already refuses one.
+        [Test]
+        public void RegisterByType_UnderAValueType_IsRefusedAtTheCall_AndTheBuilderStillBuilds()
+        {
+            var builder = new ContainerBuilder();
+            builder.Register<Dependency>();
+
+            Assert.Throws<ArgumentException>(() => builder.Register(typeof(int), typeof(int)));
+
+            using var container = builder.Build();
+            Assert.That(container.Resolve<Dependency>(), Is.Not.Null);
+        }
     }
 
     public interface IScoreBoard { }

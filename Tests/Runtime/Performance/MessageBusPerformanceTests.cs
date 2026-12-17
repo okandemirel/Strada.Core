@@ -509,24 +509,27 @@ namespace Strada.Core.Tests.Tests.Runtime.Performance
             const int Iterations = 100000;
             int counter = 0;
 
-            Action<int> handler = v => counter += v;
-
+            // M09-75: the "direct method call" baseline invoked an Action delegate, which is
+            // what the bus itself does. A static call the JIT may not inline is the baseline.
             var r = Bench.Measure("MessageBusPerformanceTests.Benchmark_DirectMethodCall_Baseline", () =>
             {
                 for (int i = 0; i < Iterations; i++)
                 {
-                    handler(1);
+                    DirectAdd(ref counter, 1);
                 }
             }, reset: () => { counter = 0; });
 
             double avgNanoseconds = r.MedianMs * 1000000 / Iterations;
 
-            UnityEngine.Debug.Log($"[Baseline] Direct Delegate Call ({Iterations} calls):");
+            UnityEngine.Debug.Log($"[Baseline] Direct Method Call ({Iterations} calls):");
             UnityEngine.Debug.Log($"  Total Time: {r.MedianMs:F3}ms");
             UnityEngine.Debug.Log($"  Avg: {avgNanoseconds:F0}ns per call");
 
             Assert.AreEqual(Iterations, counter);
         }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static void DirectAdd(ref int counter, int value) => counter += value;
 
         private struct BenchmarkSignal
         {

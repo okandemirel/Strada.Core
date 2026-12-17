@@ -113,6 +113,19 @@ namespace Strada.Core.Bootstrap
                 errors.Add($"Module '{dup}' is added multiple times");
             }
 
+            // Install registers each module under its concrete type and refuses a second asset
+            // of one type, so such a config passed here and then failed at install (M10-60).
+            var sameType = enabledModules
+                .Distinct()
+                .GroupBy(m => m.GetType())
+                .Where(g => g.Count() > 1);
+
+            foreach (var group in sameType)
+            {
+                errors.Add($"Modules {string.Join(", ", group.Select(m => $"'{m.ModuleName}'"))} are all of type " +
+                           $"'{group.Key.Name}'; only one asset of a ModuleConfig type can be installed");
+            }
+
             // Check for circular dependencies
             if (HasCircularDependencies(out var cyclePath))
             {
@@ -175,6 +188,8 @@ namespace Strada.Core.Bootstrap
 
             foreach (var dep in module.Dependencies)
             {
+                // An empty slot (the inspector's "+" adds one) is no dependency (M04-72).
+                if (dep == null) continue;
                 if (DetectCycle(dep, visited, visiting, path))
                 {
                     return true;

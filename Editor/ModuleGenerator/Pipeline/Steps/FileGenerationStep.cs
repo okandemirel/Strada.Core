@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Text.RegularExpressions;
 using Strada.Core.Editor.ModuleGenerator.Config;
 using Strada.Core.Editor.ModuleGenerator.Models;
 using Strada.Core.Editor.ModuleGenerator.Templates;
@@ -28,8 +27,6 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             return true;
         }
 
-        private static readonly Regex ValidNamespaceRegex = new Regex(@"^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$", RegexOptions.Compiled);
-
         public StepResult Execute(GenerationContext context)
         {
             _settings = StradaGeneratorSettings.GetOrCreateSettings();
@@ -38,8 +35,8 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             var name = context.Definition.ModuleName;
             var ns = context.Definition.FullNamespace;
 
-            if (!ValidNamespaceRegex.IsMatch(ns))
-                return StepResult.Error($"Invalid namespace '{ns}': must contain only valid C# identifier characters");
+            if (!CodeGen.CSharpIdentifier.IsValidNamespace(ns, out var badSegment))
+                return StepResult.Error($"Invalid namespace '{ns}': '{badSegment}' is not a C# identifier");
 
             var options = ToOptions(context.Definition.Components, context.Definition.ModuleType, _settings);
             var files = ModuleSourceTemplates.Files(name, ns, options);

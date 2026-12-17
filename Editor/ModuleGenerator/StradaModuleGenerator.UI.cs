@@ -42,7 +42,8 @@ namespace Strada.Core.Editor.ModuleGenerator
 
                 PreviewCodeStyle = new GUIStyle(EditorStyles.textArea)
                 {
-                    font = Font.CreateDynamicFontFromOSFont("Consolas", 11),
+                    // Consolas is a Windows font; the list lets each platform find a monospace one.
+                    font = Font.CreateDynamicFontFromOSFont(new[] { "Consolas", "Menlo", "Monaco", "DejaVu Sans Mono", "Courier New" }, 11),
                     wordWrap = false,
                     richText = true
                 };
@@ -113,7 +114,7 @@ namespace Strada.Core.Editor.ModuleGenerator
 
             if (GUILayout.Button(EditorGUIUtility.IconContent("_Help"), GUILayout.Width(30), GUILayout.Height(20)))
             {
-                Application.OpenURL("https://github.com/strada-framework/strada-core");
+                Application.OpenURL("https://github.com/okandemirel/Strada.Core");
             }
 
             if (GUILayout.Button(EditorGUIUtility.IconContent("d_Settings"), GUILayout.Width(30), GUILayout.Height(20)))
@@ -430,7 +431,7 @@ namespace Strada.Core.Editor.ModuleGenerator
 
             if (_existingModules == null || _existingModules.Count == 0)
             {
-                EditorGUILayout.HelpBox("No modules found in Assets/Modules", MessageType.Info);
+                EditorGUILayout.HelpBox("No modules found in " + string.Join(", ", ModuleDiscovery.ModuleRoots()), MessageType.Info);
             }
 
             EditorGUILayout.EndScrollView();

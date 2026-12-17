@@ -1,5 +1,7 @@
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using NUnit.Framework;
 using Strada.Core.Editor.ModuleGenerator.Config;
 using UnityEditor;
@@ -81,6 +83,16 @@ namespace Strada.Core.Editor.Tests.ModuleGenerator
             Assert.That(reloaded.SchemaVersion, Is.EqualTo(ModuleLayout.SchemaVersion));
             Assert.That(reloaded.Folders.Single(e => e.Path == "Scripts/Models").RequiredComponent, Is.EqualTo(ComponentType.Model));
             Assert.That(DirectoryLayoutMigration.Classify(reloaded.Folders, reloaded.SchemaVersion).Kind, Is.EqualTo(MigrationKind.UpToDate));
+
+            // M09-83: LoadAssetAtPath hands back the object still in memory, so the lines above
+            // pass whether or not anything was written. The file itself must hold the result.
+            var onDisk = File.ReadAllText(TestPath);
+            Assert.That(onDisk, Does.StartWith("%YAML"), "the host project serialises assets as text");
+            Assert.That(onDisk, Does.Contain($"_schemaVersion: {ModuleLayout.SchemaVersion}"), "the stamp was not saved");
+            Assert.That(onDisk, Does.Not.Contain("Path: Scripts/Signals"), "the dropped folder is still on disk");
+            var models = Regex.Match(onDisk, @"Path: Scripts/Models\r?\n(?:[ \t]+\w+: [^\r\n]*\r?\n)*?[ \t]+RequiredComponent: (\d+)");
+            Assert.That(models.Success, Is.True, "no Scripts/Models entry on disk");
+            Assert.That(int.Parse(models.Groups[1].Value), Is.EqualTo((int)ComponentType.Model), "the renumbered value was not saved");
         }
 
         [Test]

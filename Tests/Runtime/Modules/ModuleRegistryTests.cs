@@ -62,6 +62,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
             public void Install(IContainerBuilder builder) { }
         }
 
+        // Declared before the module it depends on, so discovery (which registers in
+        // declaration order) meets it first and only the sort can put it after.
+        [ModuleDependsOn(typeof(LateDeclaredDependency))]
+        public class EarlyDeclaredDependent : IModuleInstaller
+        {
+            public void Install(IContainerBuilder builder) { }
+        }
+
+        public class LateDeclaredDependency : IModuleInstaller
+        {
+            public void Install(IContainerBuilder builder) { }
+        }
+
         [ModuleDependsOn(typeof(CircularModuleB))]
         public class CircularModuleA : IModuleInstaller
         {
@@ -181,7 +194,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
         }
 
         [Test]
-        public void DiscoverModules_SortsModulesByDependencies()
+        public void Sort_OrdersRegisteredModulesByDependencies()
         {
             _registry.RegisterModule(new DependentModule());
             _registry.RegisterModule(new TestModuleA());
@@ -196,7 +209,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
         }
 
         [Test]
-        public void DiscoverModules_SortsChainedDependencies()
+        public void Sort_OrdersChainedDependencies()
         {
             _registry.RegisterModule(new ChainedDependentModule());
             _registry.RegisterModule(new DependentModule());
@@ -211,6 +224,28 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
 
             Assert.Less(indexA, indexDependent);
             Assert.Less(indexDependent, indexChained);
+        }
+
+        // M09-75: the two tests above were named for DiscoverModules and called RegisterModule
+        // and Sort. This one goes through discovery, which sorts on its own.
+        [Test]
+        public void DiscoverModules_SortsWhatItFindsByDependencies()
+        {
+            _registry.DiscoverModules(assembly => assembly == GetType().Assembly);
+
+            var moduleOrder = _registry.Modules.Select(m => m.Type).ToList();
+            var indexA = moduleOrder.IndexOf(typeof(TestModuleA));
+            var indexDependent = moduleOrder.IndexOf(typeof(DependentModule));
+            var indexChained = moduleOrder.IndexOf(typeof(ChainedDependentModule));
+
+            Assert.That(indexA, Is.Not.Negative, "TestModuleA was not discovered");
+            Assert.Less(indexA, indexDependent);
+            Assert.Less(indexDependent, indexChained);
+
+            var indexDependency = moduleOrder.IndexOf(typeof(LateDeclaredDependency));
+            var indexEarly = moduleOrder.IndexOf(typeof(EarlyDeclaredDependent));
+            Assert.That(indexDependency, Is.Not.Negative);
+            Assert.Less(indexDependency, indexEarly, "a module found before its dependency must still be sorted after it");
         }
 
         [Test]

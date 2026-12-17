@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using Strada.Core.ECS;
+using Strada.Core.Modules;
 using UnityEditor;
 using UnityEngine;
 
@@ -59,9 +60,7 @@ namespace Strada.Core.Editor.CodeGen
                         if (!IsEmittable(type))
                             continue;
 
-                        var attr = type.GetCustomAttribute<SystemOrderAttribute>();
-                        int order = attr?.Order ?? 0;
-                        result.Add(new SystemInfo(type, order));
+                        result.Add(new SystemInfo(type, ResolveOrder(type)));
                     }
                 }
                 catch (ReflectionTypeLoadException ex)
@@ -80,9 +79,7 @@ namespace Strada.Core.Editor.CodeGen
                         if (!IsEmittable(type))
                             continue;
 
-                        var attr = type.GetCustomAttribute<SystemOrderAttribute>();
-                        int order = attr?.Order ?? 0;
-                        result.Add(new SystemInfo(type, order));
+                        result.Add(new SystemInfo(type, ResolveOrder(type)));
                     }
 
                     if (StradaCodeGenSettings.VerboseLogging)
@@ -105,7 +102,13 @@ namespace Strada.Core.Editor.CodeGen
                 }
             }
 
-            result.Sort((a, b) => a.Order.CompareTo(b.Order));
+            // List.Sort is unstable and assembly/type enumeration order is not guaranteed, so
+            // equal orders were emitted in whatever order the scan produced (M06-54).
+            result.Sort((a, b) =>
+            {
+                var byOrder = a.Order.CompareTo(b.Order);
+                return byOrder != 0 ? byOrder : string.CompareOrdinal(a.Type.FullName, b.Type.FullName);
+            });
             return result;
         }
 
@@ -149,10 +152,10 @@ namespace Strada.Core.Editor.CodeGen
             var typeNames = new List<string>(systems.Count);
             foreach (var s in systems)
             {
-                var typeName = StradaCodeGenerator.GetFullTypeName(s.Type);
-                if (!IsValidTypeName(typeName))
+                var typeName = EmittableTypeName(s.Type);
+                if (typeName == null)
                 {
-                    Debug.LogWarning($"[Strada] Skipping system with unrepresentable type name '{typeName}'.");
+                    Debug.LogWarning($"[Strada] Skipping system with unrepresentable type name '{StradaCodeGenerator.GetFullTypeName(s.Type)}'.");
                     continue;
                 }
 
@@ -208,6 +211,27 @@ namespace Strada.Core.Editor.CodeGen
             sb.AppendLine("}");
 
             return sb.ToString();
+        }
+
+        /// <summary>
+        /// A system's order as RuntimeSystemDiscovery reads it — [StradaSystem(Order)], then
+        /// [ExecutionOrder] — with [SystemOrder], which the templates emit, as the last
+        /// fallback. The registry read only [SystemOrder] (M06-54).
+        /// </summary>
+        internal static int ResolveOrder(Type type) =>
+            type.GetCustomAttribute<StradaSystemAttribute>()?.Order
+            ?? type.GetCustomAttribute<ExecutionOrderAttribute>()?.Order
+            ?? type.GetCustomAttribute<SystemOrderAttribute>()?.Order
+            ?? 0;
+
+        /// <summary>
+        /// The name to write into the registry, with keyword segments escaped (Game.@event,
+        /// M06-55), or null when the name cannot be written as C# at all.
+        /// </summary>
+        internal static string EmittableTypeName(Type type)
+        {
+            var typeName = StradaCodeGenerator.GetFullTypeName(type);
+            return IsValidTypeName(typeName) ? CSharpIdentifier.EscapeKeywords(typeName) : null;
         }
 
         private static readonly Regex ValidTypeNameRegex = new Regex(@"^[\w.<>,\s]+$", RegexOptions.Compiled);

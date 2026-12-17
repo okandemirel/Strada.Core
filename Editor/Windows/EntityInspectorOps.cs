@@ -1,6 +1,7 @@
 using System;
 using Strada.Core.ECS;
 using Strada.Core.ECS.Core;
+using Strada.Core.Editor.Validation;
 using UnityEngine;
 
 namespace Strada.Core.Editor.Windows
@@ -37,6 +38,23 @@ namespace Strada.Core.Editor.Windows
             if (entityManager == null) return 0;
             var entity = entityManager.GetEntity(index);
             return entity == Entity.Null ? 0 : entity.Version;
+        }
+
+        /// <summary>
+        /// Whether the Entity Inspector and the Query Tester offer <paramref name="type"/> as a
+        /// component: a concrete, unmanaged struct implementing IComponent. Shared by both
+        /// windows, which each kept their own copy of this check.
+        /// </summary>
+        internal static bool IsPickableComponentType(Type type)
+        {
+            // An open generic struct has no layout and cannot be stored or queried.
+            if (type == null || type.IsAbstract || type.IsInterface || type.ContainsGenericParameters)
+                return false;
+
+            if (!typeof(IComponent).IsAssignableFrom(type) || !type.IsValueType)
+                return false;
+
+            return ComponentTypeValidator.IsUnmanagedType(type);
         }
 
         /// <summary>

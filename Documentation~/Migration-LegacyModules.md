@@ -104,6 +104,7 @@ this class, the asset and the registration in one step.
 
 ## Removal timeline
 
-`IModuleInstaller`, `ModuleRegistry`, `ModuleInfo` and `ModuleBootstrapper` are obsolete
-now and are deleted before the v2.0 release. Their tests (`ModulePropertyTests`) stay until then to keep
+`IModuleInstaller`, `ModuleRegistry` and `ModuleInfo` are marked `[Obsolete]`;
+`ModuleBootstrapper` belongs to the same legacy path but carries no `[Obsolete]` yet. All four
+are planned for removal before the v2.0 release (the package is at `2.0.0-alpha.1`). Their tests (`ModulePropertyTests`) stay until then to keep
 the sort correct for projects mid-migration.

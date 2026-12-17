@@ -23,9 +23,14 @@ namespace Strada.Core.Editor.Settings
         public StradaLogSettingsProvider(string path, SettingsScope scope)
             : base(path, scope) { }
 
+        // Where StradaLogSettings.Instance loads from (Resources.Load("StradaLogSettings")).
+        internal const string DefaultAssetPath = "Assets/Resources/StradaLogSettings.asset";
+
         public override void OnGUI(string searchContext)
         {
             EditorGUILayout.Space(10);
+
+            DrawMissingAssetNotice();
 
             _scrollPosition = EditorGUILayout.BeginScrollView(_scrollPosition);
 
@@ -261,9 +266,50 @@ namespace Strada.Core.Editor.Settings
                 MessageType.Info);
         }
 
+        /// <summary>
+        /// Without a StradaLogSettings asset in a Resources folder, Instance is an in-memory
+        /// default: edits here applied for the session and were lost on the next domain reload
+        /// (M06-18). Say so, and offer to save the current values as the asset.
+        /// </summary>
+        private void DrawMissingAssetNotice()
+        {
+            if (EditorUtility.IsPersistent(StradaLogSettings.Instance))
+                return;
+
+            EditorGUILayout.HelpBox(
+                "No StradaLogSettings asset in a Resources folder: these values are defaults held in " +
+                "memory, and changes are lost on the next domain reload.",
+                MessageType.Warning);
+
+            if (GUILayout.Button($"Create {DefaultAssetPath}"))
+                CreateSettingsAsset();
+
+            EditorGUILayout.Space(10);
+        }
+
+        /// <summary>
+        /// Saves the in-memory instance itself as the asset, so the object every caller already
+        /// holds becomes the persisted one; the runtime cache needs no reset.
+        /// </summary>
+        internal static void CreateSettingsAsset()
+        {
+            var instance = StradaLogSettings.Instance;
+            if (EditorUtility.IsPersistent(instance))
+                return;
+
+            var folder = System.IO.Path.GetDirectoryName(DefaultAssetPath);
+            if (!string.IsNullOrEmpty(folder) && !AssetDatabase.IsValidFolder(folder))
+                AssetDatabase.CreateFolder("Assets", "Resources");
+
+            AssetDatabase.CreateAsset(instance, DefaultAssetPath);
+            AssetDatabase.SaveAssets();
+        }
+
         private void MarkSettingsDirty()
         {
-            EditorUtility.SetDirty(StradaLogSettings.Instance);
+            // SetDirty on an object that is not an asset persists nothing (M06-18).
+            if (EditorUtility.IsPersistent(StradaLogSettings.Instance))
+                EditorUtility.SetDirty(StradaLogSettings.Instance);
         }
 
         [SettingsProvider]

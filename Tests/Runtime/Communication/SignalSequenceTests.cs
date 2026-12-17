@@ -328,15 +328,18 @@ namespace Strada.Core.Tests.Tests.Runtime.Communication
                 .Then(new TestSignal { Value = 2 })
                 .Then(new TestSignal { Value = 3 });
 
+            // M09-36: the cancellation must reach the caller, not be swallowed by the sequence.
+            OperationCanceledException caught = null;
             try
             {
                 await sequence.ExecuteAsync(cts.Token);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException e)
             {
-                // Expected
+                caught = e;
             }
 
+            Assert.IsNotNull(caught, "ExecuteAsync must surface the cancellation");
             Assert.AreEqual(1, executed.Count);
             Assert.AreEqual(1, executed[0]);
         }
@@ -375,11 +378,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Communication
         [Test]
         public void Registry_Remove_DisposesSequence()
         {
+            var sent = 0;
+            _bus.RegisterSignalHandler<TestSignal>(_ => sent++);
             var registry = new SignalSequenceRegistry(_bus);
-            registry.Create("test", seq => seq.Then(new TestSignal { Value = 1 }));
+            var sequence = registry.Create("test", seq => seq.Then(new TestSignal { Value = 1 }));
 
             Assert.IsTrue(registry.Remove("test"));
             Assert.IsFalse(registry.Contains("test"));
+
+            // M09-79: a disposed sequence ignores Execute; one that was only forgotten, or
+            // only emptied, would send the signal added here.
+            sequence.Then(new TestSignal { Value = 2 });
+            sequence.Execute();
+            Assert.AreEqual(0, sent, "Remove must dispose the sequence, not just forget it");
 
             registry.Dispose();
         }

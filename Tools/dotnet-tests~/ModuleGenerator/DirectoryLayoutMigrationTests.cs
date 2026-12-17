@@ -14,10 +14,70 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
     {
         static int Value(MigrationResult r, string path) => (int)r.Entries.Single(e => e.Path == path).RequiredComponent;
 
+        // --- frozen fixtures ------------------------------------------------------------------
+        // M08-25: the inputs below are literal copies of what the package wrote to disk in
+        // each era, not calls to DirectoryLayoutMigration's own lists. A change to one of those
+        // lists would otherwise move the input and the expectation together and every test here
+        // would still pass while real assets on disk stopped being recognised.
+
+        static FolderEntry E(string path, int component = 0, bool mandatory = false, bool optional = false) =>
+            new FolderEntry { Path = path, RequiredComponent = (ComponentType)component, IsMandatory = mandatory, IsOptional = optional };
+
+        /// <summary>The default list as written before d14df0e (bc24697), legacy numbering.</summary>
+        static List<FolderEntry> FrozenLegacy() => new List<FolderEntry>
+        {
+            E("Scripts", mandatory: true),
+            E("Scripts/Interfaces", 3), E("Scripts/Services", 4), E("Scripts/Controllers", 5),
+            E("Scripts/Models", 6), E("Scripts/Views", 7), E("Scripts/Systems", 8), E("Scripts/Components", 9),
+            E("Scripts/Events", 13), E("Scripts/Signals", 14),
+            E("Scripts/Data/UnityObjects", 11), E("Scripts/Data/ValueObjects", 12),
+            E("Editor", 17),
+            E("Resources/Configs", optional: true), E("Resources/Prefabs", optional: true),
+            E("Tests/Runtime", 15), E("Tests/Editor", 16),
+            E("Scenes", optional: true),
+        };
+
+        /// <summary>The default list written by d14df0e, schema-1 numbering.</summary>
+        static List<FolderEntry> FrozenSchema1A() => new List<FolderEntry>
+        {
+            E("Scripts", mandatory: true),
+            E("Scripts/Interfaces", 3), E("Scripts/Services", 4), E("Scripts/Controllers", 5), E("Scripts/Commands", 6),
+            E("Scripts/Models", 7), E("Scripts/Views", 8), E("Scripts/Systems", 9), E("Scripts/Components", 10),
+            E("Scripts/Events", 14), E("Scripts/Signals", 15),
+            E("Scripts/Data/UnityObjects", 12), E("Scripts/Data/ValueObjects", 13),
+            E("Editor", 18),
+            E("Resources/Configs", optional: true), E("Resources/Prefabs", optional: true),
+            E("Tests/Runtime", 16), E("Tests/Editor", 17),
+            E("Scenes", optional: true),
+        };
+
+        /// <summary>The default list written by 29e08c9, schema-1 numbering.</summary>
+        static List<FolderEntry> FrozenSchema1B() => new List<FolderEntry>
+        {
+            E("Scripts", mandatory: true),
+            E("Scripts/Interfaces", 3), E("Scripts/Services", 4), E("Scripts/Controllers", 5), E("Scripts/Commands", 6),
+            E("Scripts/Models", 7), E("Scripts/Views", 8), E("Scripts/Systems", 9), E("Scripts/Components", 10),
+            E("Scripts/Events", 14), E("Scripts/Signals", 15),
+            E("Scripts/Data/UnityObjects", 12), E("Scripts/Data/ValueObjects", 13),
+            E("Scripts/Editor", 18),
+            E("Tests/Runtime", 16), E("Tests/Editor", 17),
+            E("Art/Models", optional: true), E("Art/Textures", optional: true), E("Art/Materials", optional: true), E("Art/Prefabs", optional: true),
+            E("Prefabs", optional: true), E("Resources", optional: true), E("Scriptables", optional: true), E("Settings", optional: true),
+            E("Sprites", optional: true), E("Audio", optional: true), E("Scenes", optional: true),
+        };
+
+        [Test]
+        public void KnownDefaults_AreExactlyTheListsThatWereShipped()
+        {
+            Assert.That(DirectoryLayoutMigration.Matches(DirectoryLayoutMigration.LegacyDefault(), FrozenLegacy()), Is.True, "LegacyDefault() changed");
+            Assert.That(DirectoryLayoutMigration.Matches(DirectoryLayoutMigration.Schema1DefaultA(), FrozenSchema1A()), Is.True, "Schema1DefaultA() changed");
+            Assert.That(DirectoryLayoutMigration.Matches(DirectoryLayoutMigration.Schema1DefaultB(), FrozenSchema1B()), Is.True, "Schema1DefaultB() changed");
+        }
+
         [Test]
         public void LegacyDefault_IsRenumbered()
         {
-            var r = DirectoryLayoutMigration.Classify(DirectoryLayoutMigration.LegacyDefault(), 0);
+            var r = DirectoryLayoutMigration.Classify(FrozenLegacy(), 0);
 
             Assert.That(r.Kind, Is.EqualTo(MigrationKind.Migrated));
             Assert.That(r.Recognised, Is.EqualTo(LayoutNumbering.Legacy));
@@ -30,7 +90,7 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
         [Test]
         public void Schema1Defaults_KeepValuesAndDropCommands()
         {
-            foreach (var known in new[] { DirectoryLayoutMigration.Schema1DefaultA(), DirectoryLayoutMigration.Schema1DefaultB() })
+            foreach (var known in new[] { FrozenSchema1A(), FrozenSchema1B() })
             {
                 var r = DirectoryLayoutMigration.Classify(known, 0);
                 Assert.That(r.Kind, Is.EqualTo(MigrationKind.Migrated));
@@ -60,7 +120,7 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
         [Test]
         public void StampedSchema1_IsConvertedWithoutGuessing()
         {
-            var custom = DirectoryLayoutMigration.Schema1DefaultB();
+            var custom = FrozenSchema1B();
             custom.Single(e => e.Path == "Scripts/Models").Path = "Scripts/Domain";
             var r = DirectoryLayoutMigration.Classify(custom, 1);
             Assert.That(r.Kind, Is.EqualTo(MigrationKind.Migrated));
@@ -82,19 +142,19 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
 
         static IEnumerable<TestCaseData> AmbiguousFixtures()
         {
-            var customPath = DirectoryLayoutMigration.LegacyDefault();
+            var customPath = FrozenLegacy();
             customPath.Single(e => e.Path == "Scripts/Models").Path = "Scripts/Domain";
             yield return new TestCaseData("custom path", customPath);
 
-            var missing = DirectoryLayoutMigration.Schema1DefaultB();
+            var missing = FrozenSchema1B();
             missing.RemoveAll(e => e.Path == "Scripts/Views");
             yield return new TestCaseData("missing entry", missing);
 
-            var extra = DirectoryLayoutMigration.LegacyDefault();
+            var extra = FrozenLegacy();
             extra.Add(new FolderEntry { Path = "Scripts/StateMachines", RequiredComponent = (ComponentType)6 });
             yield return new TestCaseData("extra entry", extra);
 
-            var reordered = DirectoryLayoutMigration.Schema1DefaultA();
+            var reordered = FrozenSchema1A();
             (reordered[1], reordered[2]) = (reordered[2], reordered[1]);
             yield return new TestCaseData("reordered", reordered);
         }
@@ -102,7 +162,7 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
         [Test]
         public void Convert_WithAnExplicitNumbering_AppliesIt()
         {
-            var custom = DirectoryLayoutMigration.LegacyDefault();
+            var custom = FrozenLegacy();
             custom.Single(e => e.Path == "Scripts/Models").Path = "Scripts/Domain";
 
             var asLegacy = DirectoryLayoutMigration.Convert(custom, LayoutNumbering.Legacy);

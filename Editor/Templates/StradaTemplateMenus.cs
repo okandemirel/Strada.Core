@@ -62,7 +62,15 @@ namespace Strada.Core.Editor.Templates
         [MenuItem("Assets/Create/Strada/Context-Aware Template...", false, MenuPriority + 20)]
         public static void CreateContextAwareTemplate()
         {
+            // With nothing selected the file goes to Assets, as the per-type menu items do;
+            // a null folder used to reach Path.Combine and fail after the window had closed
+            // (M06-69).
             var folderPath = TemplateContextDetector.GetSelectedFolderPath();
+            if (string.IsNullOrEmpty(folderPath))
+            {
+                folderPath = "Assets";
+            }
+
             var templates = TemplateContextDetector.DetectContext(folderPath);
 
             if (templates.Count == 0)
@@ -100,9 +108,11 @@ namespace Strada.Core.Editor.Templates
     /// </summary>
     public class TemplateNameInputWindow : EditorWindow
     {
-        private TemplateContextDetector.TemplateType _templateType;
-        private string _folderPath;
-        private string _className = "";
+        // Serialized so a domain reload while the window is open keeps its state; a reset
+        // folder path made Create fail (M06-68).
+        [SerializeField] private TemplateContextDetector.TemplateType _templateType;
+        [SerializeField] private string _folderPath;
+        [SerializeField] private string _className = "";
         private string _preview = "";
 
         public void Initialize(
@@ -167,8 +177,9 @@ namespace Strada.Core.Editor.Templates
             EditorGUI.BeginDisabledGroup(!StradaTemplates.IsValidClassName(_className));
             if (GUILayout.Button("Create", GUILayout.Width(80)))
             {
-                CreateTemplate();
-                Close();
+                // Closes only on success, so a failed create leaves the input to correct.
+                if (CreateTemplate())
+                    Close();
             }
             EditorGUI.EndDisabledGroup();
 
@@ -186,7 +197,7 @@ namespace Strada.Core.Editor.Templates
             if (!StradaTemplates.IsValidClassName(_className))
             {
                 _preview = $"'{_className}' is not a valid C# identifier. Use letters, digits and " +
-                           "underscores only, and do not start with a digit.";
+                           "underscores only, do not start with a digit, and do not use a C# keyword.";
                 return;
             }
 
@@ -194,12 +205,12 @@ namespace Strada.Core.Editor.Templates
             _preview = StradaTemplates.GenerateTemplate(_templateType, _className, namespaceName);
         }
 
-        private void CreateTemplate()
+        private bool CreateTemplate()
         {
             if (string.IsNullOrWhiteSpace(_className))
-                return;
+                return false;
 
-            StradaTemplates.CreateFileFromTemplate(_templateType, _className, _folderPath);
+            return StradaTemplates.CreateFileFromTemplate(_templateType, _className, _folderPath);
         }
     }
 
@@ -208,10 +219,12 @@ namespace Strada.Core.Editor.Templates
     /// </summary>
     public class TemplateSelectionWindow : EditorWindow
     {
-        private string _folderPath;
+        // _templates is not serializable and comes back null after a domain reload; it is
+        // rebuilt from the (serialized) folder instead of throwing in OnGUI (M06-68).
+        [SerializeField] private string _folderPath;
         private System.Collections.Generic.List<TemplateContextDetector.TemplateInfo> _templates;
-        private int _selectedIndex;
-        private string _className = "NewClass";
+        [SerializeField] private int _selectedIndex;
+        [SerializeField] private string _className = "NewClass";
         private string _preview = "";
         private Vector2 _scrollPosition;
 
@@ -232,6 +245,13 @@ namespace Strada.Core.Editor.Templates
 
         private void OnGUI()
         {
+            if (_templates == null)
+            {
+                _templates = TemplateContextDetector.DetectContext(_folderPath);
+                if (_selectedIndex >= _templates.Count) _selectedIndex = 0;
+                UpdatePreview();
+            }
+
             EditorGUILayout.Space(10);
             EditorGUILayout.LabelField("Context-Aware Template Creation", EditorStyles.boldLabel);
             EditorGUILayout.Space(5);
@@ -295,8 +315,8 @@ namespace Strada.Core.Editor.Templates
             EditorGUI.BeginDisabledGroup(!StradaTemplates.IsValidClassName(_className));
             if (GUILayout.Button("Create", GUILayout.Width(80)))
             {
-                CreateTemplate();
-                Close();
+                if (CreateTemplate())
+                    Close();
             }
             EditorGUI.EndDisabledGroup();
 
@@ -320,7 +340,7 @@ namespace Strada.Core.Editor.Templates
             if (!StradaTemplates.IsValidClassName(_className))
             {
                 _preview = $"'{_className}' is not a valid C# identifier. Use letters, digits and " +
-                           "underscores only, and do not start with a digit.";
+                           "underscores only, do not start with a digit, and do not use a C# keyword.";
                 return;
             }
 
@@ -329,16 +349,16 @@ namespace Strada.Core.Editor.Templates
             _preview = StradaTemplates.GenerateTemplate(template.Type, _className, namespaceName);
         }
 
-        private void CreateTemplate()
+        private bool CreateTemplate()
         {
             if (_templates == null || _templates.Count == 0 || _selectedIndex >= _templates.Count)
-                return;
+                return false;
 
             if (string.IsNullOrWhiteSpace(_className))
-                return;
+                return false;
 
             var template = _templates[_selectedIndex];
-            StradaTemplates.CreateFileFromTemplate(template.Type, _className, _folderPath);
+            return StradaTemplates.CreateFileFromTemplate(template.Type, _className, _folderPath);
         }
     }
 }

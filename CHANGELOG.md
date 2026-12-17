@@ -164,15 +164,6 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
   required members, file-local and partial types (or partial bases), names that do not bind to
   the intended symbol, and a constructor with a parameter that can hold `Type.Missing`.
 
-#### Known inconsistencies
-
-- **`[AutoRegister]` types surface a constructor's exception unwrapped.** Their generated
-  factory (`DirectFactory`) calls the constructor directly, so a throwing constructor surfaces
-  its own exception, while a type built by reflection, or by a generated constructor call,
-  surfaces it as a `TargetInvocationException` with the original as `InnerException`. This
-  predates the generated constructor calls and is left as is; it is pinned by
-  `GeneratedConstructorTests.AnAutoRegisteredType_KeepsItsGeneratedFactory_WhichSurfacesTheConstructorsExceptionUnwrapped`.
-
 #### Documentation
 
 - README and `Documentation~/Messaging.md` describe `EventBus` (events/signals/queries);
@@ -193,6 +184,67 @@ Zenject, MessagePipe and Unity Entities (`Tools/comparative-bench~/`).
 - CI: script gates (57 scenarios), generator DLL verification, Unity-free tests, naming gate
   (`Tools/ci/naming-gate.sh`), whitespace format on the play-through sources; Unity job on
   dispatch or `vars.STRADA_UNITY_CI`.
+
+### Remaining audit findings, December 2026 (MEDIUM/LOW)
+
+All are additive or fix behaviour that was wrong; no public member was renamed or removed.
+
+#### Added
+
+- `StradaTemplates.CreateFileFromTemplate(type, className, folderPath, namespaceName)` overload.
+- `StradaConfigDataManagerWindow.ValidationResult.NoValidator`.
+- Log settings page warns when no `StradaLogSettings` asset exists in Resources and offers to
+  create one. Module validation reports two configs with one module name and system entries
+  with no type.
+
+#### Changed
+
+- **`[AutoRegister]` factories wrap a throwing constructor** in `TargetInvocationException`,
+  like every other construction path; a failing dependency still surfaces unchanged. This
+  closes the former "known inconsistency".
+- `ObjectPool`/`ViewPool` `Prewarm` and `initialSize` stop at `maxSize`; `ViewPool` ignores a
+  despawn of a prewarmed view and stops counting a view it destroys over the cap.
+- Disposed `ArchetypeManager`/`ReactiveEntityManager` throw `ObjectDisposedException`.
+- `ModuleConfig` keeps empty dependency slots; validation tolerates them and reports two
+  assets of one `ModuleConfig` type.
+- Hot Reload settings moved from Project Settings to Preferences (Strada/Hot Reload
+  (Experimental)), matching their per-user storage.
+- Templates and module/namespace validation reject C# keywords; templates take the enclosing
+  asmdef's `rootNamespace`; the Config template derives from `ConfigData`.
+- Architecture rules also validate classes implementing `IView`/`IController`/`IService`
+  directly; the Module Generator and structure validator scan the configured target path; the
+  system registry generator orders systems as the runtime does.
+- Bus tooling shows the kind formerly labelled "Command" as "Signal" (`MessageKind` unchanged).
+  The System Profiler shortcut has no default binding (it was Alt+F4).
+- CI: the Unity jobs assemble the host project under `$RUNNER_TEMP`, and also compile the
+  package without `STRADA_PLAYTHROUGH`.
+
+#### Fixed
+
+- Runtime: `Register(Type, Type)` refuses a value-type service; a typed `SystemBase` keeps its
+  `deltaTime` across a re-entrant `Update`; `EntityManager.RestoreState` applies the arrays it
+  validated; `ECSBuilder.WithSystem(null)` throws `ArgumentNullException`; `StradaLog`'s buffer
+  stays oldest-first when `MaxLogEntries` changes; `RuntimeSystemDiscovery` skips open generic
+  systems, no longer skips assemblies such as `Systems.Combat`, and returns snapshots; the
+  play-through frame ceiling holds every session's end frame.
+- Editor windows: Bus Debugger chains include messages published from a handler, follow a
+  replaced World and list every subscribed struct; `BusDataProvider.GetSubscriberCount(Type)`
+  returns the real count; module and container providers follow the bootstrapper's order and
+  the constructor the container picks; System Profiler, Time Machine, Query Tester, Entity
+  Inspector, Log window, Reactive Property Watcher, Config Data Manager, inspectors, Dashboard
+  and About window fixes (stale results, NaN bars, culture-invariant values, Cmd shortcuts on
+  macOS, scrolling, configs without `Validate()` reported as not checked).
+- Editor tooling: headless result JSON escapes every control character; business-logic name
+  checks match whole words; generated module initializers find moved configs by GUID; code-gen
+  imports are no longer dropped by the debounce; hot reload keeps a quick second save; module
+  graph and entry drawers match the runtime order.
+- Unity-free tests compile runtime templates and doc samples without UnityEditor/NUnit, use the
+  editor's own CoreModule and frozen migration fixtures; CI gate scripts exit 2 when they
+  cannot create a temp directory; the docs check covers paths containing `~`.
+- About thirty weak, vacuous or flaky tests now fail when the behaviour they name breaks;
+  FsCheck failures print their replay seed.
+- Docs: module layout, README `UNITY` wording, API parameter names, Messaging logging,
+  Migration obsolete status, Debugging sample and Hot Reload location match the code.
 
 ### BREAKING CHANGES — Phase 2B (v2.0)
 

@@ -8,6 +8,7 @@ using Strada.Core.ECS.Storage;
 using Strada.Core.ECS.World;
 using Strada.Core.Editor.DataProviders;
 using Strada.Core.Editor.DataProviders.Models;
+using Strada.Core.Editor.Utilities;
 using UnityEditor;
 using UnityEngine;
 
@@ -98,7 +99,6 @@ namespace Strada.Core.Editor.Windows
             window.Show();
         }
 
-
         private void OnEnable()
         {
             _worldDataProvider = WorldDataProvider.Instance;
@@ -161,7 +161,7 @@ namespace Strada.Core.Editor.Windows
 
             _selectedEntityStyle = new GUIStyle(_entityItemStyle)
             {
-                normal = { background = CreateColorTexture(new Color(0.24f, 0.49f, 0.91f, 0.4f)) }
+                normal = { background = StradaEditorStyles.CreateColorTexture(new Color(0.24f, 0.49f, 0.91f, 0.4f)) }
             };
 
             _componentHeaderStyle = new GUIStyle(EditorStyles.foldoutHeader)
@@ -176,14 +176,6 @@ namespace Strada.Core.Editor.Windows
             };
 
             _stylesInitialized = true;
-        }
-
-        private Texture2D CreateColorTexture(Color color)
-        {
-            var tex = new Texture2D(1, 1);
-            tex.SetPixel(0, 0, color);
-            tex.Apply();
-            return tex;
         }
 
         private void OnGUI()
@@ -240,7 +232,6 @@ namespace Strada.Core.Editor.Windows
             GUILayout.FlexibleSpace();
             EditorGUILayout.EndVertical();
         }
-
 
         private void DrawToolbar()
         {
@@ -530,7 +521,6 @@ namespace Strada.Core.Editor.Windows
             EditorGUI.DrawRect(resizeRect, new Color(0.15f, 0.15f, 0.15f, 1f));
         }
 
-
         private void DrawComponentDetailsPanel()
         {
             EditorGUILayout.BeginVertical();
@@ -795,7 +785,6 @@ namespace Strada.Core.Editor.Windows
             }
             return copy;
         }
-
 
         private void DrawComponentFields(ComponentInfo component)
         {
@@ -1203,7 +1192,7 @@ namespace Strada.Core.Editor.Windows
                 {
                     foreach (var type in assembly.GetTypes())
                     {
-                        if (IsValidComponentType(type))
+                        if (EntityInspectorOps.IsPickableComponentType(type))
                         {
                             _availableComponentTypes.Add(type);
                         }
@@ -1215,37 +1204,6 @@ namespace Strada.Core.Editor.Windows
             }
 
             _availableComponentTypes = _availableComponentTypes.OrderBy(t => t.Name).ToList();
-        }
-
-        private bool IsValidComponentType(Type type)
-        {
-            if (type == null || type.IsAbstract || type.IsInterface)
-                return false;
-
-            if (!typeof(IComponent).IsAssignableFrom(type))
-                return false;
-
-            if (!type.IsValueType)
-                return false;
-
-            return IsUnmanagedType(type);
-        }
-
-        private bool IsUnmanagedType(Type type)
-        {
-            if (type.IsPrimitive || type.IsEnum || type.IsPointer)
-                return true;
-
-            if (!type.IsValueType)
-                return false;
-
-            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance))
-            {
-                if (!IsUnmanagedType(field.FieldType))
-                    return false;
-            }
-
-            return true;
         }
 
         private void AddComponentToEntity(int entityId, Type componentType)

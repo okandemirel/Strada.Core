@@ -24,11 +24,12 @@ namespace Strada.Core.Tests.Tests.Runtime.Generators
     /// </summary>
     public class DisposableTestService : ITestServiceA, IDisposable
     {
-        public bool IsDisposed { get; private set; }
+        public bool IsDisposed => DisposeCount > 0;
+        public int DisposeCount { get; private set; }
 
         public void Dispose()
         {
-            IsDisposed = true;
+            DisposeCount++;
         }
     }
 
@@ -101,7 +102,7 @@ namespace Strada.Core.Tests.Tests.Runtime.Generators
         /// Generator for Lifetime enum values.
         /// </summary>
         public static Gen<Lifetime> LifetimeGen =>
-            Gen.Elements(Lifetime.Singleton, Lifetime.Transient);
+            Gen.Elements(Lifetime.Singleton, Lifetime.Transient, Lifetime.Scoped);
 
         /// <summary>
         /// Generator for a single registration configuration.

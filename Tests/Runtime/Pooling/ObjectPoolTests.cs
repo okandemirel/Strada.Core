@@ -6,11 +6,14 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
     [TestFixture]
     public sealed class ObjectPoolTests
     {
-        private sealed class TestPoolable : IPoolable
+        private sealed class TestPoolable : IPoolable, System.IDisposable
         {
             public int SpawnCount;
             public int DespawnCount;
+            public int DisposeCount;
             public bool IsActive;
+
+            public void Dispose() => DisposeCount++;
 
             public void OnSpawn()
             {
@@ -25,14 +28,33 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
             }
         }
 
+        // M10-33: the pool never holds more idle instances than its maxSize, prewarmed or not.
+        [Test]
+        public void Prewarm_StopsAtMaxSize()
+        {
+            var pool = new ObjectPool<TestPoolable>(() => new TestPoolable(), initialSize: 5, maxSize: 2);
+            Assert.AreEqual(2, pool.AvailableCount, "the constructor's initialSize is capped");
+            Assert.AreEqual(2, pool.TotalCreated);
+
+            pool.Prewarm(3);
+            Assert.AreEqual(2, pool.AvailableCount, "a later Prewarm is capped too");
+            Assert.AreEqual(2, pool.TotalCreated);
+            Assert.AreEqual(0, pool.ActiveCount);
+        }
+
         [Test]
         public void Spawn_ReturnsNewInstance_WhenPoolEmpty()
         {
-            var pool = new ObjectPool<TestPoolable>(() => new TestPoolable(), 4);
+            // M09-72: initialSize 4 prewarmed the pool, so this spawn came from it and the
+            // "pool empty" path was never reached.
+            var created = 0;
+            var pool = new ObjectPool<TestPoolable>(() => { created++; return new TestPoolable(); }, 0);
+            Assert.AreEqual(0, pool.AvailableCount);
 
             var instance = pool.Spawn();
 
             Assert.IsNotNull(instance);
+            Assert.AreEqual(1, created, "an empty pool calls its factory");
             Assert.AreEqual(1, instance.SpawnCount);
         }
 
@@ -80,7 +102,8 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
         [Test]
         public void Clear_DisposesAllPooledInstances()
         {
-            var pool = new ObjectPool<TestPoolable>(() => new TestPoolable(), 4);
+            var made = new System.Collections.Generic.List<TestPoolable>();
+            var pool = new ObjectPool<TestPoolable>(() => { var x = new TestPoolable(); made.Add(x); return x; }, 4);
 
             var a = pool.Spawn();
             var b = pool.Spawn();
@@ -89,6 +112,10 @@ namespace Strada.Core.Tests.Tests.Runtime.Pooling
             pool.Clear();
 
             Assert.AreEqual(0, pool.AvailableCount);
+            // M09-72: the count alone passed for a Clear that dropped instances undisposed.
+            Assert.AreEqual(4, made.Count);
+            foreach (var p in made)
+                Assert.AreEqual(1, p.DisposeCount, "every pooled instance is disposed exactly once");
         }
 
         [Test]

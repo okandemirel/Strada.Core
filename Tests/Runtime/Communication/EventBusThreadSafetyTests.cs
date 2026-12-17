@@ -1,6 +1,5 @@
 using System;
 using System.Threading;
-using System.Threading.Tasks;
 using NUnit.Framework;
 using Strada.Core.Communication;
 
@@ -29,20 +28,15 @@ namespace Strada.Core.Tests.Communication
         {
             const int threadCount = 4;
             const int subscriptionsPerThread = 25;
-            var tasks = new Task[threadCount];
 
-            for (int t = 0; t < threadCount; t++)
+            ConcurrentRun.Run(threadCount, worker =>
             {
-                tasks[t] = Task.Run(() =>
+                for (int i = 0; i < subscriptionsPerThread; i++)
                 {
-                    for (int i = 0; i < subscriptionsPerThread; i++)
-                    {
-                        _bus.Subscribe<TestEvent>(e => { });
-                    }
-                });
-            }
+                    _bus.Subscribe<TestEvent>(e => { });
+                }
+            });
 
-            Task.WaitAll(tasks);
             Assert.AreEqual(threadCount * subscriptionsPerThread, _bus.GetSubscriberCount<TestEvent>());
         }
 
@@ -50,7 +44,6 @@ namespace Strada.Core.Tests.Communication
         public void SubscribeAndPublish_ConcurrentAccess_DoesNotThrow()
         {
             const int threadCount = 4;
-            var tasks = new Task[threadCount * 2];
 
             // Pre-subscribe some handlers
             for (int i = 0; i < 5; i++)
@@ -58,32 +51,22 @@ namespace Strada.Core.Tests.Communication
                 _bus.Subscribe<TestEvent>(e => { });
             }
 
-            // Concurrent subscribe tasks
-            for (int t = 0; t < threadCount; t++)
+            // Half the workers subscribe while the other half publish; all start together.
+            ConcurrentRun.Run(threadCount * 2, worker =>
             {
-                tasks[t] = Task.Run(() =>
+                if (worker < threadCount)
                 {
                     for (int i = 0; i < 10; i++)
-                    {
                         _bus.Subscribe<TestEvent>(e => { });
-                    }
-                });
-            }
-
-            // Concurrent publish tasks
-            for (int t = 0; t < threadCount; t++)
-            {
-                int index = threadCount + t;
-                tasks[index] = Task.Run(() =>
+                }
+                else
                 {
                     for (int i = 0; i < 20; i++)
-                    {
                         _bus.Publish(new TestEvent { Value = i });
-                    }
-                });
-            }
+                }
+            });
 
-            Assert.DoesNotThrow(() => Task.WaitAll(tasks));
+            Assert.AreEqual(5 + threadCount * 10, _bus.GetSubscriberCount<TestEvent>());
         }
 
         [Test]
@@ -94,20 +77,14 @@ namespace Strada.Core.Tests.Communication
 
             const int threadCount = 4;
             const int sendsPerThread = 25;
-            var tasks = new Task[threadCount];
 
-            for (int t = 0; t < threadCount; t++)
+            ConcurrentRun.Run(threadCount, worker =>
             {
-                tasks[t] = Task.Run(() =>
+                for (int i = 0; i < sendsPerThread; i++)
                 {
-                    for (int i = 0; i < sendsPerThread; i++)
-                    {
-                        _bus.Send(new TestSignal { Value = i });
-                    }
-                });
-            }
-
-            Task.WaitAll(tasks);
+                    _bus.Send(new TestSignal { Value = i });
+                }
+            });
 
             Assert.AreEqual(threadCount * sendsPerThread, counter);
         }

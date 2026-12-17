@@ -179,7 +179,8 @@ namespace Strada.Core.Editor.ModuleGenerator
             var e = Event.current;
             if (e.type == EventType.KeyDown)
             {
-                if (e.control && e.keyCode == KeyCode.Return)
+                // Cmd+Enter on macOS, Ctrl+Enter elsewhere (either is accepted everywhere).
+                if ((e.control || e.command) && e.keyCode == KeyCode.Return)
                 {
                     if (CanGenerate())
                     {

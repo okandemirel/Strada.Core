@@ -107,6 +107,10 @@ namespace Strada.Core.ECS.Reactive
             if (_reactiveStorages.TryGetValue(type, out var storage))
                 return (ReactiveComponentStorage<T>)storage;
 
+            // After Dispose the destroy and clear hooks are detached, so a storage made now
+            // would never be cleaned (M02-56).
+            if (_disposed) throw new ObjectDisposedException(nameof(ReactiveEntityManager));
+
             var newStorage = new ReactiveComponentStorage<T>();
             _reactiveStorages[type] = newStorage;
             _storageList.Add(newStorage);
@@ -201,8 +205,12 @@ namespace Strada.Core.ECS.Reactive
             return GetReactiveStorage<T>().SubscribeOnChange(callback);
         }
 
+        private bool _disposed;
+
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
             _entityManager.EntityDestroying -= OnEntityDestroying;
             _entityManager.Clearing -= OnClearing;
 

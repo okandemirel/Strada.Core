@@ -115,6 +115,20 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             source.Value = 5;
             Assert.AreEqual(2, notifyCount);
 
+            // M09-77: the setter above already drops an equal value, so none of those lines
+            // reached the operator with a duplicate. Notify() re-emits the current value.
+            int sourceCount = 0;
+            using (source.Subscribe(_ => sourceCount++))
+            {
+                source.Notify();
+                Assert.AreEqual(1, sourceCount, "the source did emit the duplicate");
+                Assert.AreEqual(2, notifyCount, "DistinctUntilChanged drops a repeat of the last value");
+
+                source.SetWithoutNotify(10);
+                source.Notify();
+                Assert.AreEqual(3, notifyCount, "a different value still passes");
+            }
+
             distinct.Dispose();
         }
 

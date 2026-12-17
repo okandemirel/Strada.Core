@@ -2,8 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
-using System.Text.RegularExpressions;
 using Strada.Core.Editor.ModuleGenerator.Config;
 using Strada.Core.Editor.ModuleGenerator.Models;
 using UnityEditor;
@@ -18,11 +16,6 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
     {
         public string Name => "Assembly Definition";
         public int Order => 20;
-
-        // Same shape FileGenerationStep enforces, but this step runs first (Order 20 vs 30), so
-        // without its own check the namespace reaches the .asmdef before anything validates it.
-        private static readonly Regex ValidNamespaceRegex =
-            new Regex(@"^[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*$", RegexOptions.Compiled);
 
         /// <summary>
         /// A module's own assembly (and its editor assembly) exist only for a Main module. Test
@@ -46,8 +39,11 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             var name = context.Definition.ModuleName;
             var ns = context.Definition.FullNamespace;
 
-            if (string.IsNullOrEmpty(ns) || !ValidNamespaceRegex.IsMatch(ns))
-                return StepResult.Error($"Invalid namespace '{ns}': must contain only valid C# identifier characters");
+            // Same check FileGenerationStep makes, but this step runs first (Order 20 vs 30), so
+            // without its own the namespace reaches the .asmdef before anything validates it.
+            // Keywords are refused too: `Game.class` is not a namespace (M06-36).
+            if (!CodeGen.CSharpIdentifier.IsValidNamespace(ns, out var badSegment))
+                return StepResult.Error($"Invalid namespace '{ns}': '{badSegment}' is not a C# identifier");
 
             // The assembly the module's runtime code compiles into, which its tests reference:
             // its own for a Main module, the parent's for a module nested inside one.
@@ -146,11 +142,12 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
             AssetDatabase.Refresh();
         }
 
-        /// <summary>The one field of an .asmdef this step reads back.</summary>
+        /// <summary>The fields of an .asmdef the editor tools read back.</summary>
         [Serializable]
         private sealed class AsmdefName
         {
             public string name;
+            public string rootNamespace;
         }
 
         /// <summary>
@@ -160,33 +157,56 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
         /// </summary>
         internal static string FindEnclosingAssemblyName(string modulePath)
         {
+            string dir;
+            try { dir = Path.GetDirectoryName(Path.GetFullPath(modulePath)); }
+            catch (Exception) { return null; }
+
+            return TryReadEnclosingAsmdef(dir, out var name, out _) ? name : null;
+        }
+
+        /// <summary>
+        /// Reads the nearest .asmdef in <paramref name="folder"/> or above it, up to the Assets
+        /// folder: its assembly name and its rootNamespace (empty when it declares none).
+        /// </summary>
+        internal static bool TryReadEnclosingAsmdef(string folder, out string name, out string rootNamespace)
+        {
+            name = null;
+            rootNamespace = null;
+
             string assetsRoot;
             string dir;
             try
             {
                 assetsRoot = Path.GetFullPath(Application.dataPath);
-                dir = Path.GetDirectoryName(Path.GetFullPath(modulePath));
+                dir = Path.GetFullPath(folder);
             }
             catch (Exception)
             {
-                return null;
+                return false;
             }
 
             while (!string.IsNullOrEmpty(dir) && dir.StartsWith(assetsRoot, StringComparison.Ordinal))
             {
-                foreach (var asmdef in Directory.GetFiles(dir, "*.asmdef"))
+                if (Directory.Exists(dir))
                 {
-                    // The root "name" field, parsed as JSON: a regex took the first "name"
-                    // anywhere in the file, which a versionDefines entry can supply first.
-                    AsmdefName parsed;
-                    try { parsed = JsonUtility.FromJson<AsmdefName>(File.ReadAllText(asmdef)); }
-                    catch (Exception) { continue; }
-                    if (!string.IsNullOrEmpty(parsed?.name)) return parsed.name;
+                    foreach (var asmdef in Directory.GetFiles(dir, "*.asmdef"))
+                    {
+                        // The root fields, parsed as JSON: a regex took the first "name"
+                        // anywhere in the file, which a versionDefines entry can supply first.
+                        AsmdefName parsed;
+                        try { parsed = JsonUtility.FromJson<AsmdefName>(File.ReadAllText(asmdef)); }
+                        catch (Exception) { continue; }
+                        if (string.IsNullOrEmpty(parsed?.name)) continue;
+
+                        name = parsed.name;
+                        rootNamespace = parsed.rootNamespace ?? string.Empty;
+                        return true;
+                    }
                 }
                 if (string.Equals(dir, assetsRoot, StringComparison.Ordinal)) break;
                 dir = Path.GetDirectoryName(dir);
             }
-            return null;
+            return false;
         }
 
         // FRAMEWORK DESIGN: The generated .asmdef sets "allowUnsafeCode": true.
@@ -245,38 +265,9 @@ namespace Strada.Core.Editor.ModuleGenerator.Pipeline.Steps
         // One containment check for the whole generator (M06-01).
         private static bool IsInsideAssetsFolder(string fullPath) => StradaModuleGenerator.IsInsideAssetsFolder(fullPath);
 
-        /// <summary>
-        /// Escapes a value for embedding in a JSON string literal, so a name containing a quote
-        /// or backslash cannot break out and inject sibling keys into the .asmdef.
-        /// </summary>
-        private static string EscapeJson(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return "";
-
-            var sb = new StringBuilder(value.Length);
-            foreach (var c in value)
-            {
-                switch (c)
-                {
-                    case '"': sb.Append("\\\""); break;
-                    case '\\': sb.Append("\\\\"); break;
-                    case '\b': sb.Append("\\b"); break;
-                    case '\f': sb.Append("\\f"); break;
-                    case '\n': sb.Append("\\n"); break;
-                    case '\r': sb.Append("\\r"); break;
-                    case '\t': sb.Append("\\t"); break;
-                    default:
-                        if (c < ' ')
-                            sb.Append("\\u").Append(((int)c).ToString("x4"));
-                        else
-                            sb.Append(c);
-                        break;
-                }
-            }
-
-            return sb.ToString();
-        }
+        // Quote, backslash and control characters, so a name cannot break out of its string
+        // and inject sibling keys into the .asmdef. Shared with the headless builders.
+        private static string EscapeJson(string value) => CodeGen.JsonText.Escape(value);
 
         private static string FormatJsonArray(string[] items)
         {

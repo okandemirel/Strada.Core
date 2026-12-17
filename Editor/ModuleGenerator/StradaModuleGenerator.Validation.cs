@@ -9,18 +9,12 @@ namespace Strada.Core.Editor.ModuleGenerator
 {
     public partial class StradaModuleGenerator
     {
+        // Names that would shadow a namespace or collide with the generated layout. C# keywords
+        // are not listed: they are all lowercase and the name must be PascalCase, so the
+        // keyword entries this set used to carry could never match (M10-121). Keywords matter
+        // for the namespace, whose segments go through CSharpIdentifier.
         private static readonly HashSet<string> ReservedNames = new HashSet<string>
         {
-            "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char",
-            "checked", "class", "const", "continue", "decimal", "default", "delegate", "do",
-            "double", "else", "enum", "event", "explicit", "extern", "false", "finally",
-            "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int",
-            "interface", "internal", "is", "lock", "long", "namespace", "new", "null",
-            "object", "operator", "out", "override", "params", "private", "protected", "public",
-            "readonly", "ref", "return", "sbyte", "sealed", "short", "sizeof", "stackalloc",
-            "static", "string", "struct", "switch", "this", "throw", "true", "try", "typeof",
-            "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void",
-            "volatile", "while",
             "System", "Unity", "UnityEngine", "UnityEditor", "Strada", "Module", "Test", "Editor"
         };
 
@@ -115,6 +109,18 @@ namespace Strada.Core.Editor.ModuleGenerator
                     _validationMessages.Add(ValidationMessage.Error($"Namespace segment '{part}' must start with a letter.", "Namespace"));
                     return;
                 }
+            }
+
+            // The checks above passed `Game.class` and `Game.My-Mod`; the generation steps
+            // then refused the namespace, or the generated code did not compile (M10-77).
+            if (!CodeGen.CSharpIdentifier.IsValidNamespace(ns, out var badSegment))
+            {
+                _validationMessages.Add(ValidationMessage.Error(
+                    CodeGen.CSharpIdentifier.IsKeyword(badSegment)
+                        ? $"Namespace segment '{badSegment}' is a C# keyword."
+                        : $"Namespace segment '{badSegment}' must contain only letters, digits and underscores.",
+                    "Namespace"));
+                return;
             }
 
             if (parts.Length > 6)
@@ -221,22 +227,44 @@ namespace Strada.Core.Editor.ModuleGenerator
                     _validationMessages.Add(ValidationMessage.Error("Sub modules require a parent module.", "ParentModule"));
                 }
             }
+
+            // Selecting a parent sets the target path to the parent's folder, but the path
+            // stays editable; a module generated elsewhere is not inside its parent (M06-41).
+            var parentPath = _moduleDefinition.ParentModulePath;
+            if (_moduleDefinition.ModuleType != ModuleType.Main &&
+                !string.IsNullOrEmpty(parentPath) &&
+                !IsSameOrInside(_moduleDefinition.TargetPath, parentPath))
+            {
+                _validationMessages.Add(ValidationMessage.Warning(
+                    $"Target path is outside the parent module '{_moduleDefinition.ParentModuleName}' ({parentPath}).",
+                    "TargetPath"));
+            }
+        }
+
+        private static bool IsSameOrInside(string path, string root)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(root))
+                return false;
+
+            path = path.Replace('\\', '/').TrimEnd('/');
+            root = root.Replace('\\', '/').TrimEnd('/');
+            return string.Equals(path, root, StringComparison.Ordinal) ||
+                   path.StartsWith(root + "/", StringComparison.Ordinal);
         }
 
         private void ValidateComponents()
         {
             var components = _moduleDefinition.Components;
 
+            // Every selection that writes a file counts (M06-44): the asmdef and the editor
+            // scripts' asmdef as well as the HasAny* groups.
             if (!components.ModuleConfig &&
-                !components.Service &&
-                !components.Controller &&
-                !components.EcsSystem &&
-                !components.EcsComponent &&
-                !components.Model &&
-                !components.View &&
-                !components.ConfigData &&
-                !components.RuntimeTests &&
-                !components.EditorTests)
+                !components.AssemblyDefinition &&
+                !components.EditorScripts &&
+                !components.HasAnyMvcs &&
+                !components.HasAnyEcs &&
+                !components.HasAnyData &&
+                !components.HasAnyTests)
             {
                 _validationMessages.Add(ValidationMessage.Warning("No components selected to generate.", "Components"));
             }

@@ -19,15 +19,20 @@ namespace Strada.Core.Play.Tests
     [TestFixture]
     public class PlayerPlaythroughRunnerTests
     {
-        /// <summary>Accepts every StartSession but always runs session 1, and says so.</summary>
+        /// <summary>
+        /// Accepts every StartSession but always runs session 1, and says so. It plays and wins
+        /// that session (M09-40: a fake that never acted or won could not show that a WON wrong
+        /// session still fails the run).
+        /// </summary>
         public sealed class ClampingGame : IPlaythroughDriver, IActiveSession, ISessionCatalog
         {
             public int Requested;
+            public int Acts;
             public string Phase => Requested > 0 ? "playing" : "menu";
             public bool IsSessionActive => false;
-            public PlaythroughOutcome Outcome => PlaythroughOutcome.None;
+            public PlaythroughOutcome Outcome => Acts >= 2 ? PlaythroughOutcome.Won : PlaythroughOutcome.None;
             public bool StartSession(int index) { Requested = index; return true; }
-            public bool Act() => false;
+            public bool Act() { Acts++; return true; }
             public int ActiveSession => Requested > 0 ? 1 : 0;
             public int SessionCount => 3;
         }
@@ -128,7 +133,9 @@ namespace Strada.Core.Play.Tests
         {
             _originalCommandLine = PlayerPlaythroughRunner.CommandLine;
             _originalQuit = PlayerPlaythroughRunner.Quit;
-            _json = Path.Combine(Application.temporaryCachePath, "strada-playthrough-test.json");
+            // M09-85: one file per test, so a record left by another test (or another run)
+            // can never stand in for this one.
+            _json = Path.Combine(Application.temporaryCachePath, "strada-playthrough-test-" + Guid.NewGuid().ToString("N") + ".json");
             LogAssert.ignoreFailingMessages = true;
         }
 
@@ -206,7 +213,16 @@ namespace Strada.Core.Play.Tests
             Assert.That(s.identityVerified, Is.False, "acceptance alone must not certify session 2");
             Assert.That(s.identitySource, Is.EqualTo(PlaythroughIdentity.SourceUnverified));
             Assert.That(record.sessionCount, Is.EqualTo(3));
+            Assert.That(s.reachedOutcome, Is.True, "the wrong session was won, and the run still fails");
+
+            // M09-85: the file must hold this run's record, not merely exist.
             Assert.That(File.Exists(_json), Is.True, "the record is written even in play mode");
+            var onDisk = JsonUtility.FromJson<PlayerPlaythroughRunner.Record>(File.ReadAllText(_json));
+            Assert.That(onDisk.exitReason, Is.EqualTo("identity-mismatch"));
+            Assert.That(onDisk.sessions, Has.Count.EqualTo(1));
+            Assert.That(onDisk.sessions[0].requestedIndex, Is.EqualTo(2));
+            Assert.That(onDisk.sessions[0].observedIndex, Is.EqualTo(1));
+            Assert.That(onDisk.sessions[0].identityVerified, Is.False);
         }
 
         [UnityTest]
@@ -288,6 +304,20 @@ namespace Strada.Core.Play.Tests
 
             Assert.That(exitCode(), Is.EqualTo(PlaythroughVerdict.NoOutcome));
             Assert.That(_runner.Current.exitReason, Is.EqualTo("identity-mismatch"));
+        }
+
+        static int Const(string name) =>
+            (int)typeof(PlayerPlaythroughRunner).GetField(name, BindingFlags.NonPublic | BindingFlags.Static).GetRawConstantValue();
+
+        // M10-110: each session may take its own budget plus the end-of-session frame, which
+        // is captured after the budget is reset; with the boot and final frames the global
+        // ceiling must hold all of them, or the last session's end frame is dropped.
+        [Test]
+        public void TheGlobalFrameCeiling_HoldsEverySessionsBudget_ItsEndFrame_AndTheBootAndFinalFrames()
+        {
+            var perSession = Const("MaxFramesPerSession") + 1;
+            var needed = 1 + Const("MaxSessionsPerRun") * perSession + 1;
+            Assert.That(Const("MaxFrames"), Is.GreaterThanOrEqualTo(needed));
         }
     }
 }

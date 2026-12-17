@@ -14,34 +14,39 @@ namespace Strada.Core.Editor.Validation
     public class ModuleStructureValidator
     {
         // The folders a module may have, from the same table the generator creates them
-        // from. The validator used to require Controllers/Data/Interfaces/Systems of every
+        // from — the project's own layout config when there is one, else the defaults
+        // (M06-27). The validator used to require Controllers/Data/Interfaces/Systems of every
         // module — folders the generator only creates for the components an author selects
         // — and to list Commands and Signals folders the generator no longer produces.
         private static IEnumerable<string> KnownScriptFolders()
         {
-            foreach (var entry in ModuleGenerator.Config.ModuleLayout.DefaultEntries())
+            foreach (var entry in ModuleGenerator.Config.DirectoryStructureConfig.CurrentEntries())
             {
-                if (entry.Path.StartsWith("Scripts/", System.StringComparison.Ordinal))
+                if (entry?.Path != null && entry.Path.StartsWith("Scripts/", System.StringComparison.Ordinal))
                     yield return entry.Path.Substring("Scripts/".Length);
             }
         }
+
+        /// <summary>The module folder name without its trailing "Module" (and only that one).</summary>
+        private static string BaseName(string moduleName) =>
+            moduleName.EndsWith("Module", System.StringComparison.Ordinal)
+                ? moduleName.Substring(0, moduleName.Length - "Module".Length)
+                : moduleName;
 
         private static readonly Regex PascalCasePattern = new Regex(@"^[A-Z][a-zA-Z0-9]*$", RegexOptions.Compiled);
 
         [MenuItem("Strada/Validate Module Structure")]
         public static void ValidateAllModules()
         {
-            var modulesPath = Path.Combine(Application.dataPath, "Modules");
-            if (!Directory.Exists(modulesPath))
-            {
-                Debug.LogWarning("[Strada] No Modules folder found at Assets/Modules");
-                return;
-            }
-
-            var modules = Directory.GetDirectories(modulesPath);
+            // Assets/Modules and the generator's configured target path (M06-27).
+            var roots = ModuleGenerator.ModuleDiscovery.ModuleRoots();
+            var modules = roots
+                .Where(Directory.Exists)
+                .SelectMany(root => Directory.GetDirectories(root))
+                .ToArray();
             if (modules.Length == 0)
             {
-                Debug.Log("[Strada] No modules found in Assets/Modules");
+                Debug.Log($"[Strada] No modules found in {string.Join(", ", roots)}");
                 return;
             }
 
@@ -94,7 +99,7 @@ namespace Strada.Core.Editor.Validation
                     .WithFile(modulePath));
             }
 
-            var baseName = moduleName.Replace("Module", "");
+            var baseName = BaseName(moduleName);
             if (!string.IsNullOrEmpty(baseName) && !IsPascalCase(baseName))
             {
                 issues.Add(new ValidationIssue(
@@ -117,19 +122,10 @@ namespace Strada.Core.Editor.Validation
 
             // A folder under Scripts/ the layout does not know is worth a look, not an error:
             // the generator never made it, so either the author added it on purpose or it
-            // is a leftover (Scripts/Commands from an older generator, say).
+            // is a leftover (Scripts/Commands from an older generator, say). Nested folders
+            // are checked too (Scripts/Data/Legacy); below a known leaf folder anything goes.
             var known = new HashSet<string>(KnownScriptFolders());
-            foreach (var dir in Directory.GetDirectories(scriptsPath))
-            {
-                var relative = Path.GetFileName(dir);
-                if (known.Contains(relative) || known.Any(k => k.StartsWith(relative + "/", System.StringComparison.Ordinal)))
-                    continue;
-                issues.Add(new ValidationIssue(
-                    ValidationSeverity.Info,
-                    $"Module '{moduleName}' has a folder the module layout does not define: Scripts/{relative}",
-                    "Known folders: " + string.Join(", ", known))
-                    .WithFile(dir));
-            }
+            ReportUnknownFolders(scriptsPath, "", known, moduleName, issues);
 
             // The generator writes {Name}.asmdef at the module root; older hand-made modules
             // kept it under Scripts/. Either satisfies the check.
@@ -152,6 +148,31 @@ namespace Strada.Core.Editor.Validation
             return issues;
         }
 
+        private static void ReportUnknownFolders(string dirPath, string relativeDir, HashSet<string> known,
+            string moduleName, List<ValidationIssue> issues)
+        {
+            foreach (var dir in Directory.GetDirectories(dirPath))
+            {
+                var relative = relativeDir.Length == 0 ? Path.GetFileName(dir) : relativeDir + "/" + Path.GetFileName(dir);
+                bool isKnown = known.Contains(relative);
+                bool isAncestor = known.Any(k => k.StartsWith(relative + "/", System.StringComparison.Ordinal));
+
+                if (!isKnown && !isAncestor)
+                {
+                    issues.Add(new ValidationIssue(
+                        ValidationSeverity.Info,
+                        $"Module '{moduleName}' has a folder the module layout does not define: Scripts/{relative}",
+                        "Known folders: " + string.Join(", ", known))
+                        .WithFile(dir));
+                    continue;
+                }
+
+                // Only a pure ancestor (Scripts/Data) has layout-defined children to check.
+                if (isAncestor && !isKnown)
+                    ReportUnknownFolders(dir, relative, known, moduleName, issues);
+            }
+        }
+
         /// <summary>
         /// Validates file naming conventions within a module.
         /// </summary>
@@ -159,7 +180,7 @@ namespace Strada.Core.Editor.Validation
         {
             var issues = new List<ValidationIssue>();
             var csFiles = Directory.GetFiles(scriptsPath, "*.cs", SearchOption.AllDirectories);
-            var modulePrefix = moduleName.Replace("Module", "");
+            var modulePrefix = BaseName(moduleName);
 
             foreach (var file in csFiles)
             {

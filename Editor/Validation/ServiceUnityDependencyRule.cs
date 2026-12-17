@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Reflection;
 using Strada.Core.Patterns;
+using Strada.Core.Patterns.Interfaces;
 using UnityEngine;
 
 namespace Strada.Core.Editor.Validation
@@ -21,8 +22,9 @@ namespace Strada.Core.Editor.Validation
             typeof(MonoBehaviour),
             typeof(Component),
             typeof(Transform),
-            typeof(GameObject),
-            typeof(ScriptableObject)
+            typeof(GameObject)
+            // Not ScriptableObject: a ConfigData asset is one, and injecting config into a
+            // service is the intended pattern (M06-62).
         };
 
         private static readonly string[] UnityTypeNames = new[]
@@ -40,16 +42,23 @@ namespace Strada.Core.Editor.Validation
 
         public bool AppliesTo(Type type)
         {
-            if (type == null || type.IsInterface || type.IsAbstract)
+            if (type == null || type.IsInterface)
+                return false;
+            // As in ControllerEcsAccessRule: the framework's own bases are excluded, a user's
+            // abstract service base is validated, since members are scanned DeclaredOnly.
+            if (type.Assembly == typeof(Service).Assembly)
                 return false;
 
-            return typeof(Service).IsAssignableFrom(type);
+            // IService as well as the base class (M06-63).
+            return typeof(Service).IsAssignableFrom(type) || typeof(IService).IsAssignableFrom(type);
         }
 
         public IEnumerable<ValidationIssue> Validate(Type type)
         {
-            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Static | 
-                                        BindingFlags.Public | BindingFlags.NonPublic);
+            // DeclaredOnly, like the method scan: an inherited member is reported on the class
+            // that declares it, not again on every subclass (M06-62).
+            var fields = type.GetFields(BindingFlags.Instance | BindingFlags.Static |
+                                        BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
             foreach (var field in fields)
             {
                 if (IsUnityType(field.FieldType))
@@ -62,8 +71,8 @@ namespace Strada.Core.Editor.Validation
                 }
             }
 
-            var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Static | 
-                                                BindingFlags.Public | BindingFlags.NonPublic);
+            var properties = type.GetProperties(BindingFlags.Instance | BindingFlags.Static |
+                                                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
             foreach (var prop in properties)
             {
                 if (IsUnityType(prop.PropertyType))
@@ -132,14 +141,11 @@ namespace Strada.Core.Editor.Validation
                     return true;
             }
 
-            if (type.Namespace != null && type.Namespace.StartsWith("UnityEngine"))
+            if (type.Namespace != null && type.Namespace.StartsWith("UnityEngine", StringComparison.Ordinal))
             {
-                if (type.IsValueType || type.IsEnum)
-                    return false;
-
-                if (type == typeof(Vector2) || type == typeof(Vector3) || type == typeof(Vector4) ||
-                    type == typeof(Quaternion) || type == typeof(Color) || type == typeof(Color32) ||
-                    type == typeof(Matrix4x4) || type == typeof(Rect) || type == typeof(Bounds))
+                // Value types (Vector3, Color, Rect, …) and enums are plain data, and a
+                // ScriptableObject is an asset, not scene state.
+                if (type.IsValueType || type.IsEnum || typeof(ScriptableObject).IsAssignableFrom(type))
                     return false;
 
                 return true;

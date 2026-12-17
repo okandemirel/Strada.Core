@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using Strada.Core.Editor.Utilities;
@@ -496,8 +497,9 @@ namespace Strada.Core.Editor.Windows
                 GUILayout.Space(4);
                 EditorGUILayout.LabelField("Value History:", EditorStyles.boldLabel);
 
-                int startIndex = Mathf.Max(0, entry.ValueHistory.Count - 10);
-                for (int i = entry.ValueHistory.Count - 1; i >= startIndex; i--)
+                // Every kept entry (at most MaxHistoryPerProperty): the list showed ten and hid
+                // the rest, which for a non-numeric property no other view shows (M05-88).
+                for (int i = entry.ValueHistory.Count - 1; i >= 0; i--)
                 {
                     var historyEntry = entry.ValueHistory[i];
                     EditorGUILayout.BeginHorizontal();
@@ -512,12 +514,6 @@ namespace Strada.Core.Editor.Windows
                     EditorGUILayout.EndHorizontal();
                 }
 
-                if (entry.ValueHistory.Count > 10)
-                {
-                    EditorGUILayout.LabelField(
-                        $"... {entry.ValueHistory.Count - 10} more entries",
-                        EditorStyles.centeredGreyMiniLabel);
-                }
             }
 
             EditorGUILayout.EndVertical();
@@ -778,13 +774,14 @@ namespace Strada.Core.Editor.Windows
 
                     entry.ReactiveInstance = reactiveObj;
 
-                    string newValueStr = ReadValueAsString(reactiveObj);
+                    string newValueStr = ReadValueAsString(reactiveObj, out var newRawValue);
                     float? numericValue = entry.IsNumeric ? ReadNumericValue(reactiveObj) : null;
                     int subscriberCount = ReadSubscriberCount(reactiveObj);
 
                     entry.SubscriberCount = subscriberCount;
 
-                    if (entry.CurrentValueString != null && newValueStr != entry.CurrentValueString)
+                    if (entry.CurrentValueString != null &&
+                        ValueChanged(entry.CurrentRawValue, newRawValue, entry.CurrentValueString, newValueStr))
                     {
                         entry.ChangeCount++;
                         entry.LastChangeTime = EditorApplication.timeSinceStartup;
@@ -812,6 +809,7 @@ namespace Strada.Core.Editor.Windows
                     }
 
                     entry.CurrentValueString = newValueStr;
+                    entry.CurrentRawValue = newRawValue;
                 }
                 catch
                 {
@@ -825,8 +823,9 @@ namespace Strada.Core.Editor.Windows
         /// <summary>
         /// Reads the Value property from a ReactiveProperty instance via reflection.
         /// </summary>
-        private static string ReadValueAsString(object reactiveInstance)
+        private static string ReadValueAsString(object reactiveInstance, out object rawValue)
         {
+            rawValue = null;
             var valueProperty = reactiveInstance.GetType().GetProperty("Value",
                 BindingFlags.Public | BindingFlags.Instance);
 
@@ -835,6 +834,7 @@ namespace Strada.Core.Editor.Windows
             try
             {
                 var value = valueProperty.GetValue(reactiveInstance);
+                rawValue = value;
                 return FormatValue(value);
             }
             catch
@@ -899,25 +899,34 @@ namespace Strada.Core.Editor.Windows
         }
 
         /// <summary>
+        /// Whether a watched value changed between two polls. The raw values are compared as
+        /// well as the text: the display rounds floats to four decimals, and a change below
+        /// that was never counted (M05-39).
+        /// </summary>
+        internal static bool ValueChanged(object oldRaw, object newRaw, string oldText, string newText)
+            => newText != oldText || !Equals(oldRaw, newRaw);
+
+        /// <summary>
         /// Formats a value for display, handling common Unity and primitive types.
         /// </summary>
-        private static string FormatValue(object value)
+        internal static string FormatValue(object value)
         {
             if (value == null) return "(null)";
 
             var type = value.GetType();
 
-            if (type == typeof(float)) return ((float)value).ToString("F4");
-            if (type == typeof(double)) return ((double)value).ToString("F4");
+            if (type == typeof(float)) return ((float)value).ToString("F4", CultureInfo.InvariantCulture);
+            if (type == typeof(double)) return ((double)value).ToString("F4", CultureInfo.InvariantCulture);
             if (type == typeof(Vector2)) return ((Vector2)value).ToString("F3");
             if (type == typeof(Vector3)) return ((Vector3)value).ToString("F3");
             if (type == typeof(Vector4)) return ((Vector4)value).ToString("F3");
             if (type == typeof(Quaternion))
             {
                 var q = (Quaternion)value;
-                return $"({q.x:F3}, {q.y:F3}, {q.z:F3}, {q.w:F3})";
+                return string.Format(CultureInfo.InvariantCulture, "({0:F3}, {1:F3}, {2:F3}, {3:F3})", q.x, q.y, q.z, q.w);
             }
-            if (type == typeof(Color)) return ((Color)value).ToString();
+            if (type == typeof(Color)) return ((Color)value).ToString("F3");
+            if (value is IFormattable formattable) return formattable.ToString(null, CultureInfo.InvariantCulture);
             if (type == typeof(bool)) return ((bool)value) ? "True" : "False";
 
             return value.ToString();
@@ -982,6 +991,7 @@ namespace Strada.Core.Editor.Windows
             public string ValueTypeName;
             public bool IsNumeric;
             public string CurrentValueString;
+            public object CurrentRawValue;
             public int ChangeCount;
             public int SubscriberCount;
             public double LastChangeTime;
