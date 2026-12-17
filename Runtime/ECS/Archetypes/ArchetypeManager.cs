@@ -105,6 +105,7 @@ namespace Strada.Core.ECS.Archetypes
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public Entity CreateEntity<T>() where T : IEntityDescriptor, new()
         {
+            if (_disposed) ThrowDisposed();
             var descriptor = EnsureDescriptor<T>();
             SweepIfBacklogged();
 
@@ -129,6 +130,7 @@ namespace Strada.Core.ECS.Archetypes
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CreateEntities<T>(Span<Entity> buffer) where T : IEntityDescriptor, new()
         {
+            if (_disposed) ThrowDisposed();
             var descriptor = EnsureDescriptor<T>();
             SweepIfBacklogged();
             var list = EnsureTrackingList(typeof(T));
@@ -166,8 +168,14 @@ namespace Strada.Core.ECS.Archetypes
             _trackedCount += buffer.Length;
         }
 
+        // A disposed manager re-registered descriptors and tracked entities that nothing would
+        // clean up any more (M02-56).
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowDisposed() => throw new ObjectDisposedException(nameof(ArchetypeManager));
+
         public Entity[] CreateEntities<T>(int count) where T : IEntityDescriptor, new()
         {
+            if (_disposed) ThrowDisposed();
             var entities = new Entity[count];
             CreateEntities<T>(entities);
             return entities;
