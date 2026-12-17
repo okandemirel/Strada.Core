@@ -16,6 +16,7 @@ namespace Strada.Core.DotnetTests.Support
     {
         private static Assembly _editor;
         private static List<string> _probe;
+        private static bool _resolverInstalled;
 
         public static Assembly Load()
         {
@@ -40,16 +41,22 @@ namespace Strada.Core.DotnetTests.Support
                 FrameworkReferences.Missing("UNITY_EDITOR_DIR (or UNITY) does not point at a Unity installation; editor templates not checked.");
 
             _probe = FrameworkReferences.ProbeDirectories(bench, editorDir).Where(Directory.Exists).ToList();
-            AppDomain.CurrentDomain.AssemblyResolve += (_, args) =>
+            // Once per process: a load that fails below leaves _editor null, so every later
+            // call comes back here, and each used to add another resolver (M08-58).
+            if (!_resolverInstalled)
             {
-                var name = new AssemblyName(args.Name).Name + ".dll";
-                foreach (var dir in _probe)
+                _resolverInstalled = true;
+                AppDomain.CurrentDomain.AssemblyResolve += (_, args) =>
                 {
-                    var candidate = Path.Combine(dir, name);
-                    if (File.Exists(candidate)) return Assembly.LoadFrom(candidate);
-                }
-                return null;
-            };
+                    var name = new AssemblyName(args.Name).Name + ".dll";
+                    foreach (var dir in _probe)
+                    {
+                        var candidate = Path.Combine(dir, name);
+                        if (File.Exists(candidate)) return Assembly.LoadFrom(candidate);
+                    }
+                    return null;
+                };
+            }
 
             var path = Path.Combine(bench, "Library", "ScriptAssemblies", "Strada.Core.Editor.dll");
             if (!File.Exists(path))

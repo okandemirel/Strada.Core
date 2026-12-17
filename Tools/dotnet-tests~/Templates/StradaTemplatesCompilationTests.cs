@@ -22,7 +22,7 @@ namespace Strada.Core.DotnetTests.Templates
         [TestCase("Event")]
         public void Template_Compiles(string templateType)
         {
-            var references = FrameworkReferences.Require();
+            var references = FrameworkReferences.RequireRuntime();
             var source = EditorAssembly.GenerateTemplate(templateType, "Sample", "Game.Sample");
             Assert.That(source, Is.Not.Empty);
 

@@ -32,7 +32,37 @@ namespace Strada.Core.DotnetTests.Support
             NUnit.Framework.Assert.Ignore(reason);
         }
 
-        public static List<MetadataReference> Require()
+        /// <summary>
+        /// Everything a generated module compiles against, editor and test assemblies included
+        /// (UnityEditor.dll, nunit.framework.dll): for the generated test files.
+        /// </summary>
+        public static List<MetadataReference> Require() => Build(editorAndTests: true);
+
+        /// <summary>
+        /// What a runtime assembly sees in a player: the package's runtime assemblies and the
+        /// engine modules, without UnityEditor.dll or NUnit. Runtime templates and documentation
+        /// samples compile against this, so an editor-only API in one fails here instead of
+        /// compiling in the editor and breaking the player build (M08-24).
+        /// </summary>
+        public static List<MetadataReference> RequireRuntime() => Build(editorAndTests: false);
+
+        /// <summary>
+        /// The editor's own UnityEngine.CoreModule.dll. An installation ships several copies (one
+        /// per player variation under PlaybackEngines); the first one a directory walk yields
+        /// differs between machines, so the editor's Managed/UnityEngine copy is preferred and
+        /// any other choice is made in a stable, sorted order (M08-57).
+        /// </summary>
+        public static string FindCoreModule(string editorDir)
+        {
+            var all = Directory.EnumerateFiles(editorDir, "UnityEngine.CoreModule.dll", SearchOption.AllDirectories)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+            return all.FirstOrDefault(p => p.Replace('\\', '/').EndsWith("/Managed/UnityEngine/UnityEngine.CoreModule.dll", StringComparison.Ordinal)
+                                           && !p.Replace('\\', '/').Contains("/PlaybackEngines/"))
+                   ?? all.FirstOrDefault();
+        }
+
+        private static List<MetadataReference> Build(bool editorAndTests)
         {
             var bench = Environment.GetEnvironmentVariable("STRADA_BENCH_DIR");
             if (string.IsNullOrEmpty(bench) || !Directory.Exists(Path.Combine(bench, "Library", "ScriptAssemblies")))
@@ -65,7 +95,7 @@ namespace Strada.Core.DotnetTests.Support
             if (!refs.Any(r => r.Display != null && r.Display.EndsWith("Strada.Core.dll")))
                 Missing($"Strada.Core.dll not found under {scriptAssemblies}; open or compile the host project first.");
 
-            var coreModule = Directory.EnumerateFiles(editorDir, "UnityEngine.CoreModule.dll", SearchOption.AllDirectories).FirstOrDefault();
+            var coreModule = FindCoreModule(editorDir);
             if (coreModule == null)
                 Missing($"UnityEngine.CoreModule.dll not found under {editorDir}.");
             var engineDir = Path.GetDirectoryName(coreModule);
@@ -81,6 +111,8 @@ namespace Strada.Core.DotnetTests.Support
             // The facade forwards to these; Roslyn wants them present for some well-known types.
             foreach (var extra in Directory.GetFiles(Path.GetDirectoryName(netstandard), "*.dll"))
                 if (extra != netstandard) refs.Add(MetadataReference.CreateFromFile(extra));
+
+            if (!editorAndTests) return refs;
 
             // What the generated test files and editor-side templates compile against.
             var editorDll = Path.Combine(Path.GetDirectoryName(coreModule), "..", "UnityEditor.dll");
@@ -105,7 +137,7 @@ namespace Strada.Core.DotnetTests.Support
         public static IEnumerable<string> ProbeDirectories(string bench, string editorDir)
         {
             yield return Path.Combine(bench, "Library", "ScriptAssemblies");
-            var coreModule = Directory.EnumerateFiles(editorDir, "UnityEngine.CoreModule.dll", SearchOption.AllDirectories).FirstOrDefault();
+            var coreModule = FindCoreModule(editorDir);
             if (coreModule != null)
             {
                 yield return Path.GetDirectoryName(coreModule);
