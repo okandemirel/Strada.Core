@@ -62,6 +62,19 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
             public void Install(IContainerBuilder builder) { }
         }
 
+        // Declared before the module it depends on, so discovery (which registers in
+        // declaration order) meets it first and only the sort can put it after.
+        [ModuleDependsOn(typeof(LateDeclaredDependency))]
+        public class EarlyDeclaredDependent : IModuleInstaller
+        {
+            public void Install(IContainerBuilder builder) { }
+        }
+
+        public class LateDeclaredDependency : IModuleInstaller
+        {
+            public void Install(IContainerBuilder builder) { }
+        }
+
         [ModuleDependsOn(typeof(CircularModuleB))]
         public class CircularModuleA : IModuleInstaller
         {
@@ -228,6 +241,11 @@ namespace Strada.Core.Tests.Tests.Runtime.Modules
             Assert.That(indexA, Is.Not.Negative, "TestModuleA was not discovered");
             Assert.Less(indexA, indexDependent);
             Assert.Less(indexDependent, indexChained);
+
+            var indexDependency = moduleOrder.IndexOf(typeof(LateDeclaredDependency));
+            var indexEarly = moduleOrder.IndexOf(typeof(EarlyDeclaredDependent));
+            Assert.That(indexDependency, Is.Not.Negative);
+            Assert.Less(indexDependency, indexEarly, "a module found before its dependency must still be sorted after it");
         }
 
         [Test]

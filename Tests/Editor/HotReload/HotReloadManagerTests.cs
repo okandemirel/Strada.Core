@@ -1,16 +1,19 @@
 using System;
+using System.Reflection;
 using NUnit.Framework;
 using Strada.Core.Data;
 using Strada.Core.Editor.HotReload;
+using UnityEditor;
 using UnityEngine;
 
 namespace Strada.Core.Editor.Tests.HotReload
 {
     /// <summary>
-    /// M09-84: nothing covered HotReloadManager. Its queue and its reload pass run only in
-    /// play mode (Application.isPlaying), which an edit-mode test cannot enter without a
-    /// domain reload; what edit mode reaches is the dependency registry and the rule that
-    /// nothing is queued outside play mode.
+    /// M09-84: nothing covered HotReloadManager. Its queue is drained only in play mode
+    /// (Application.isPlaying), which an edit-mode test cannot enter without a domain reload,
+    /// so the reload pass and the exit-play-mode reset are driven through their private
+    /// methods, the way other tests here reach private seams. The postprocessor's own
+    /// play-mode detection of a saved CD_ asset is still not covered.
     /// </summary>
     [TestFixture]
     public class HotReloadManagerTests
@@ -24,7 +27,34 @@ namespace Strada.Core.Editor.Tests.HotReload
             public void OnConfigReloaded(ConfigData config) => Reloads++;
         }
 
+        private sealed class Throwing : IConfigDependentService
+        {
+            public void OnConfigReloaded(ConfigData config) => throw new InvalidOperationException("reload failed on purpose");
+        }
+
+        private static readonly BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Static;
+
+        private static HotReloadResult Reload(string path, ConfigData config)
+        {
+            HotReloadResult result = null;
+            Action<HotReloadResult> onComplete = r => result = r;
+            HotReloadManager.OnHotReloadComplete += onComplete;
+            try
+            {
+                typeof(HotReloadManager).GetMethod("ProcessConfigChange", Private)
+                    .Invoke(null, new object[] { new ConfigChangeInfo { AssetPath = path, Config = config, ConfigType = config.GetType(), Timestamp = DateTime.Now } });
+            }
+            finally
+            {
+                HotReloadManager.OnHotReloadComplete -= onComplete;
+            }
+            Assert.That(result, Is.Not.Null, "a reload pass always reports its result");
+            return result;
+        }
+
         private Dependent _a;
+        private Throwing _throwing;
+        private bool _notifications;
         private Dependent _b;
         private TestConfig _config;
 
@@ -33,6 +63,10 @@ namespace Strada.Core.Editor.Tests.HotReload
         {
             _a = new Dependent();
             _b = new Dependent();
+            _throwing = new Throwing();
+            // The reload pass logs each result; these tests read the result instead.
+            _notifications = HotReloadManager.NotificationsEnabled;
+            HotReloadManager.NotificationsEnabled = false;
             _config = ScriptableObject.CreateInstance<TestConfig>();
             _config.name = "CD_HotReloadManagerTests";
         }
@@ -43,6 +77,9 @@ namespace Strada.Core.Editor.Tests.HotReload
             HotReloadManager.UnregisterDependentService<TestConfig>(_a);
             HotReloadManager.UnregisterDependentService<TestConfig>(_b);
             HotReloadManager.UnregisterDependentService<OtherConfig>(_a);
+            HotReloadManager.UnregisterDependentService<TestConfig>(_throwing);
+            HotReloadManager.NotificationsEnabled = _notifications;
+            ExitPlayMode();
             UnityEngine.Object.DestroyImmediate(_config);
         }
 
@@ -69,6 +106,56 @@ namespace Strada.Core.Editor.Tests.HotReload
 
             Assert.That(HotReloadManager.GetDependentServices(typeof(TestConfig)), Is.EqualTo(new[] { _b }));
             Assert.That(HotReloadManager.GetDependentServices(typeof(Dependent)), Is.Empty, "an unknown type has no dependents");
+        }
+
+        private static void ExitPlayMode() =>
+            typeof(HotReloadManager).GetMethod("OnPlayModeStateChanged", Private)
+                .Invoke(null, new object[] { PlayModeStateChange.ExitingPlayMode });
+
+        [Test]
+        public void AReload_NotifiesEveryDependentOfThatConfigType_AndRecordsSuccess()
+        {
+            HotReloadManager.RegisterDependentService<TestConfig>(_a);
+            HotReloadManager.RegisterDependentService<OtherConfig>(_b);
+
+            var result = Reload("Assets/CD_HotReloadManagerTests.asset", _config);
+
+            Assert.That(_a.Reloads, Is.EqualTo(1));
+            Assert.That(_b.Reloads, Is.EqualTo(0), "a dependent of another config type is not told");
+            Assert.That(result.Success, Is.True);
+            Assert.That(result.NotifiedServiceCount, Is.EqualTo(1));
+            Assert.That(HotReloadManager.LastReloadState.WasSuccessful, Is.True);
+            Assert.That(HotReloadManager.LastReloadState.LastConfigPath, Is.EqualTo("Assets/CD_HotReloadManagerTests.asset"));
+        }
+
+        [Test]
+        public void AReload_WithAThrowingDependent_StillNotifiesTheOthers_AndFails()
+        {
+            HotReloadManager.RegisterDependentService<TestConfig>(_throwing);
+            HotReloadManager.RegisterDependentService<TestConfig>(_a);
+
+            var result = Reload("Assets/CD_HotReloadManagerTests.asset", _config);
+
+            Assert.That(_a.Reloads, Is.EqualTo(1), "one dependent's exception must not skip the next");
+            Assert.That(result.Success, Is.False);
+            Assert.That(result.Errors, Has.Some.Contains("reload failed on purpose"));
+            Assert.That(HotReloadManager.LastReloadState.WasSuccessful, Is.False);
+            Assert.That(HotReloadManager.LastReloadState.ErrorMessage, Does.Contain("reload failed on purpose"));
+        }
+
+        [Test]
+        public void ExitingPlayMode_ClearsThePendingQueueAndTheLastReload()
+        {
+            Reload("Assets/CD_HotReloadManagerTests.asset", _config);
+            Assert.That(HotReloadManager.LastReloadState.HasActivity, Is.True);
+            var queue = (System.Collections.Generic.Queue<ConfigChangeInfo>)typeof(HotReloadManager).GetField("_pendingChanges", Private).GetValue(null);
+            queue.Enqueue(new ConfigChangeInfo { AssetPath = "Assets/CD_Pending.asset", Config = _config, ConfigType = typeof(TestConfig) });
+            Assert.That(HotReloadManager.PendingChangeCount, Is.EqualTo(1));
+
+            ExitPlayMode();
+
+            Assert.That(HotReloadManager.PendingChangeCount, Is.EqualTo(0));
+            Assert.That(HotReloadManager.LastReloadState.HasActivity, Is.False, "the last reload belongs to the play session that ended");
         }
 
         [Test]
