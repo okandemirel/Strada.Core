@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using Microsoft.CodeAnalysis;
 using NUnit.Framework;
@@ -81,6 +83,33 @@ namespace Strada.Core.DotnetTests.ModuleGenerator
                 "a runtime source that calls UnityEditor must not compile against the runtime references");
             Assert.That(FrameworkReferences.Compile(new[] { ("Editor.cs", runtime) }, FrameworkReferences.Require()), Is.Empty,
                 "with the editor references it compiles, so the failure above is the missing UnityEditor and nothing else");
+        }
+
+        // M08-57: an installation ships a CoreModule per player variation; the editor's own
+        // copy must win whatever order the directory walk yields.
+        [Test]
+        public void FindCoreModule_PrefersTheEditorsOwnCopy()
+        {
+            var root = Path.Combine(Path.GetTempPath(), "strada-coremodule-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                string Fake(string relative)
+                {
+                    var path = Path.Combine(root, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    File.WriteAllText(path, "");
+                    return path;
+                }
+                Fake("PlaybackEngines/AndroidPlayer/Variations/il2cpp/Managed/UnityEngine.CoreModule.dll");
+                Fake("PlaybackEngines/iOSSupport/Variations/il2cpp/Managed/UnityEngine.CoreModule.dll");
+                var editor = Fake("Unity.app/Contents/Resources/Scripting/Managed/UnityEngine/UnityEngine.CoreModule.dll");
+
+                Assert.That(FrameworkReferences.FindCoreModule(root), Is.EqualTo(editor));
+            }
+            finally
+            {
+                Directory.Delete(root, recursive: true);
+            }
         }
 
         // --- what the module config registers, independent of a Unity toolchain ---------------
