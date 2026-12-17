@@ -141,8 +141,11 @@ bus.Publish(ref big);
 ## Handler Exceptions
 
 An event handler that throws does not stop the publish: the exception is logged and the
-remaining subscribers still run. After three consecutive failing publishes of the same
-event type further exceptions are summarised until a publish succeeds. Signal and query
+remaining subscribers still run. The first three exceptions in a row for an event type are
+logged (the first with its stack trace); after that one "keeps throwing" line is logged and
+further exceptions are suppressed until a publish completes with no handler throwing.
+Exceptions are counted per throwing handler, not per publish, so a single publish with four
+throwing handlers already reaches the limit. Signal and query
 handlers propagate their exceptions to the caller, since there is exactly one of them and
 the caller is waiting.
 
