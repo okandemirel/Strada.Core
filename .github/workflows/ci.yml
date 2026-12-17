@@ -77,6 +77,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           global-json-file: global.json
+      # The gate drives run-tests.sh, which reads NUnit XML with xmllint; the ubuntu-26.04
+      # image no longer ships it, so every scenario that reaches the parser exited 2.
+      - name: Ensure xmllint
+        run: command -v xmllint >/dev/null || { sudo apt-get update -q && sudo apt-get install -y --no-install-recommends libxml2-utils; }
       # run-tests.sh and compile.sh must turn every kind of failure into a non-zero exit.
       # This drives both with stand-in Unity executables through every scenario.
       - name: CI script gates
