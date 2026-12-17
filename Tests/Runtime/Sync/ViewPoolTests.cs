@@ -142,6 +142,65 @@ namespace Strada.Core.Tests.Tests.Runtime.Sync
             pool.Dispose();
         }
 
+        // M10-33: prewarming never fills the pool past its maxSize.
+        [Test]
+        public void ViewPool_Prewarm_StopsAtMaxSize()
+        {
+            var pool = new ViewPool<TestPooledView>(
+                _prefab, _container, _entityManager, _registry,
+                _poolRoot, _activeRoot, initialSize: 5, maxSize: 2);
+
+            Assert.AreEqual(2, pool.AvailableCount);
+            Assert.AreEqual(2, pool.TotalCreated);
+            pool.Prewarm(3);
+            Assert.AreEqual(2, pool.AvailableCount);
+            Assert.AreEqual(2, pool.TotalCreated);
+
+            pool.Dispose();
+        }
+
+        // M10-32: a view destroyed because the pool is full is no longer counted as created,
+        // as ObjectPool already does for an instance it discards.
+        [Test]
+        public void ViewPool_DespawnOverTheCap_StopsCountingTheDestroyedView()
+        {
+            var pool = new ViewPool<TestPooledView>(
+                _prefab, _container, _entityManager, _registry,
+                _poolRoot, _activeRoot, maxSize: 1);
+
+            var a = pool.Spawn(_entityManager.CreateEntity());
+            var b = pool.Spawn(_entityManager.CreateEntity());
+            Assert.AreEqual(2, pool.TotalCreated);
+            pool.Despawn(a);
+            pool.Despawn(b);
+
+            Assert.AreEqual(1, pool.AvailableCount);
+            Assert.AreEqual(0, pool.ActiveCount);
+            Assert.AreEqual(1, pool.TotalCreated, "the view over the cap was destroyed");
+
+            pool.Dispose();
+        }
+
+        // M10-32: a prewarmed view is idle in the pool like a despawned one, so despawning it
+        // is the same double despawn and must not push it a second time.
+        [Test]
+        public void ViewPool_DespawnOfAPrewarmedView_IsIgnoredAsADoubleDespawn()
+        {
+            var pool = new ViewPool<TestPooledView>(
+                _prefab, _container, _entityManager, _registry,
+                _poolRoot, _activeRoot, initialSize: 1);
+            var idle = _poolRoot.GetChild(0).GetComponent<TestPooledView>();
+
+            pool.Despawn(idle);
+
+            Assert.AreEqual(1, pool.AvailableCount, "pushed once, not twice");
+            var first = pool.Spawn(_entityManager.CreateEntity());
+            var second = pool.Spawn(_entityManager.CreateEntity());
+            Assert.AreNotSame(first, second, "one instance must never be handed out twice");
+
+            pool.Dispose();
+        }
+
         [Test]
         public void ViewPool_DespawnAll_ReturnsAllToPool()
         {

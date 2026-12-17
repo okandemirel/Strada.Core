@@ -214,6 +214,10 @@ namespace Strada.Core.Sync
             }
             else
             {
+                // No longer the pool's: it stops counting as created, as ObjectPool's discard
+                // already does (M10-32).
+                if (_totalCreated > _available.Count)
+                    _totalCreated--;
                 UnityEngine.Object.Destroy(view.gameObject);
             }
         }
@@ -241,7 +245,8 @@ namespace Strada.Core.Sync
 
         public void Prewarm(int count)
         {
-            for (int i = 0; i < count; i++)
+            // Never past maxSize: Despawn would destroy anything beyond it (M10-33).
+            for (int i = 0; i < count && _available.Count < _maxSize; i++)
             {
                 var go = UnityEngine.Object.Instantiate(_prefab);
                 var view = go.GetComponent<TView>();
@@ -256,6 +261,9 @@ namespace Strada.Core.Sync
                     view.transform.SetParent(_poolRoot, false);
 
                 _available.Push(view);
+                // Idle in the pool like a despawned view, so a Despawn of it is the double
+                // despawn it is, not a second push (M10-32).
+                _pooled.Add(view);
                 _totalCreated++;
             }
         }
