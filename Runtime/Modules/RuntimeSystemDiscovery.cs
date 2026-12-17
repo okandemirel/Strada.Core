@@ -27,14 +27,16 @@ namespace Strada.Core.Modules
         {
             EnsureCacheInitialized();
 
+            // Copies, not views of the cache: a Refresh during an enumeration changed the
+            // dictionary under it, and the cached list itself was handed out (M10-107).
             if (string.IsNullOrEmpty(filterModule))
             {
-                return _cachedSystems.Values.SelectMany(list => list);
+                return _cachedSystems.Values.SelectMany(list => list).ToArray();
             }
 
             if (_cachedSystems.TryGetValue(filterModule, out var systems))
             {
-                return systems;
+                return systems.ToArray();
             }
 
             return Enumerable.Empty<SystemInfo>();
@@ -156,8 +158,10 @@ namespace Strada.Core.Modules
             if (string.IsNullOrEmpty(name))
                 return true;
 
-            return name.StartsWith("System", StringComparison.Ordinal) ||
-                   name.StartsWith("Microsoft", StringComparison.Ordinal) ||
+            // "System" and "Microsoft" as whole names or dotted prefixes: a bare prefix also
+            // skipped application assemblies such as Systems.Combat (M10-82).
+            return IsNameOrDottedPrefix(name, "System") ||
+                   IsNameOrDottedPrefix(name, "Microsoft") ||
                    name.StartsWith("Unity.", StringComparison.Ordinal) ||
                    name.StartsWith("UnityEngine", StringComparison.Ordinal) ||
                    name.StartsWith("UnityEditor", StringComparison.Ordinal) ||
@@ -165,6 +169,10 @@ namespace Strada.Core.Modules
                    name.StartsWith("netstandard", StringComparison.Ordinal) ||
                    name.StartsWith("Mono.", StringComparison.Ordinal);
         }
+
+        private static bool IsNameOrDottedPrefix(string name, string prefix) =>
+            name.StartsWith(prefix, StringComparison.Ordinal) &&
+            (name.Length == prefix.Length || name[prefix.Length] == '.');
 
         private static IEnumerable<Type> GetSystemTypesFromAssembly(Assembly assembly)
         {
@@ -190,7 +198,8 @@ namespace Strada.Core.Modules
 
             foreach (var type in types)
             {
-                if (type.IsAbstract || type.IsInterface)
+                // An open generic system cannot be instantiated (M10-59).
+                if (type.IsAbstract || type.IsInterface || type.ContainsGenericParameters)
                     continue;
 
                 if (!typeof(ISystem).IsAssignableFrom(type))
