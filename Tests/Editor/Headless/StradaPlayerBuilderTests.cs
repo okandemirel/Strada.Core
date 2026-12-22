@@ -16,18 +16,24 @@ namespace Strada.Core.Editor.Tests.Headless
     public class StradaPlayerBuilderTests
     {
         private EditorBuildSettingsScene[] _scenes;
+        private iOSSdkVersion _sdk;
+        private AppleMobileArchitectureSimulator _architecture;
 
         [SetUp]
         public void SetUp()
         {
             StradaPlayerBuilder.ResetState();
             _scenes = EditorBuildSettings.scenes;
+            _sdk = PlayerSettings.iOS.sdkVersion;
+            _architecture = PlayerSettings.iOS.simulatorSdkArchitecture;
         }
 
         [TearDown]
         public void TearDown()
         {
             EditorBuildSettings.scenes = _scenes;
+            PlayerSettings.iOS.sdkVersion = _sdk;
+            PlayerSettings.iOS.simulatorSdkArchitecture = _architecture;
             StradaPlayerBuilder.ResetState();
         }
 
@@ -75,6 +81,100 @@ namespace Strada.Core.Editor.Tests.Headless
 
             Assert.That(code, Is.EqualTo(StradaPlayerBuilder.ExitNoScenes));
             Assert.That(StradaPlayerBuilder.Errors[0], Does.Contain("no scene"));
+        }
+
+        [Test]
+        public void AnUnknownIosSdk_IsAnArgumentError()
+        {
+            var code = StradaPlayerBuilder.Run("ios", null, false, "emulator", out _, out _, new List<string>(), out _);
+
+            Assert.That(code, Is.EqualTo(StradaPlayerBuilder.ExitArgError));
+            Assert.That(StradaPlayerBuilder.Errors[0], Does.Contain("unknown -stradaIosSdk 'emulator'"));
+        }
+
+        [TestCase("android")]
+        [TestCase("webgl")]
+        [TestCase("macos")]
+        public void TheIosSdk_IsRefusedForAnyOtherTarget(string target)
+        {
+            var code = StradaPlayerBuilder.Run(target, null, false, "simulator", out _, out _, new List<string>(), out _);
+
+            Assert.That(code, Is.EqualTo(StradaPlayerBuilder.ExitArgError));
+            Assert.That(StradaPlayerBuilder.Errors[0], Does.Contain("ios target only"));
+            Assert.That(ResultJson(code, target), Does.Contain("\"iosSdk\":\"\""));
+        }
+
+        // No enabled scene (or no iOS module) stops each of these before a build starts.
+        [TestCase("simulator", iOSSdkVersion.DeviceSDK, "simulator")]
+        [TestCase("device", iOSSdkVersion.SimulatorSDK, "device")]
+        [TestCase(null, iOSSdkVersion.DeviceSDK, "device")]
+        [TestCase(null, iOSSdkVersion.SimulatorSDK, "simulator")]
+        public void TheResult_StatesTheSdk_AndARefusalLeavesTheProjectsOwn(string argument, iOSSdkVersion projects, string stated)
+        {
+            EditorBuildSettings.scenes = new EditorBuildSettingsScene[0];
+            PlayerSettings.iOS.sdkVersion = projects;
+
+            var code = StradaPlayerBuilder.Run("ios", null, false, argument, out _, out _, new List<string>(), out _);
+
+            Assert.That(code, Is.Not.EqualTo(StradaPlayerBuilder.ExitOk));
+            Assert.That(ResultJson(code, "ios"), Does.Contain("\"iosSdk\":\"" + stated + "\""));
+            Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(projects));
+        }
+
+        [Test]
+        public void TheSdkOverride_SetsOneBuildsValues_AndPutsTheProjectsBack()
+        {
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
+            PlayerSettings.iOS.simulatorSdkArchitecture = AppleMobileArchitectureSimulator.Universal;
+
+            using (new StradaPlayerBuilder.IosSdkOverride("simulator"))
+            {
+                Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.SimulatorSDK));
+                Assert.That(PlayerSettings.iOS.simulatorSdkArchitecture,
+                    Is.EqualTo(StradaPlayerBuilder.SimulatorArchitectureFor(SystemInfo.processorType, Application.platform)));
+            }
+
+            Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.DeviceSDK));
+            Assert.That(PlayerSettings.iOS.simulatorSdkArchitecture, Is.EqualTo(AppleMobileArchitectureSimulator.Universal));
+        }
+
+        [Test]
+        public void TheSdkOverride_PutsTheProjectsValuesBack_WhenTheBuildThrows()
+        {
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.SimulatorSDK;
+
+            Assert.Throws<System.InvalidOperationException>(() =>
+            {
+                using (new StradaPlayerBuilder.IosSdkOverride("device"))
+                {
+                    Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.DeviceSDK));
+                    throw new System.InvalidOperationException("build failed");
+                }
+            });
+
+            Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.SimulatorSDK));
+        }
+
+        [TestCase("Apple M1 Pro", RuntimePlatform.OSXEditor, AppleMobileArchitectureSimulator.ARM64)]
+        [TestCase("Intel(R) Core(TM) i9-9980HK", RuntimePlatform.OSXEditor, AppleMobileArchitectureSimulator.X86_64)]
+        [TestCase("AMD Ryzen 9", RuntimePlatform.WindowsEditor, AppleMobileArchitectureSimulator.Universal)]
+        public void TheSimulatorArchitecture_IsTheOneThisKindOfMacRuns(string processor, RuntimePlatform editor, AppleMobileArchitectureSimulator expected)
+        {
+            Assert.That(StradaPlayerBuilder.SimulatorArchitectureFor(processor, editor), Is.EqualTo(expected));
+        }
+
+        private static string ResultJson(int code, string target)
+        {
+            var path = Path.Combine(Application.temporaryCachePath, "strada-build-sdk-test.json");
+            try
+            {
+                StradaPlayerBuilder.WriteResult(path, code, target, null, 0, 1, new List<string>());
+                return File.ReadAllText(path);
+            }
+            finally
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
         }
 
         [Test]

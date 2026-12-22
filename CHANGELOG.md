@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### iOS simulator exports
+
+- `StradaPlayerBuilder -stradaIosSdk device|simulator` (ios target only) picks the SDK of one
+  export, with this Mac's simulator architecture for `simulator`, and puts the project's own
+  values back. The result file states the export's SDK in `iosSdk`, with or without the
+  argument.
+
 ### Correction plan, September 2026 (audit findings BLD/PLAY/DI/ECS/RT/ED/EDX/SG/CFG/DOC, H-01..H-07)
 
 #### Changed contracts

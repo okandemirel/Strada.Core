@@ -22,6 +22,12 @@ namespace Strada.Core.Editor.Headless
     ///         -executeMethod Strada.Core.Editor.Headless.StradaPlayerBuilder.Build
     ///         -stradaTarget android|ios|webgl|windows|macos|linux
     ///         -stradaOutput &lt;dir&gt; -stradaResult result.json -logFile build.log
+    ///         [-stradaIosSdk device|simulator]
+    ///
+    /// -stradaIosSdk is for the ios target only. It picks the SDK of that one export
+    /// (a simulator export also gets the simulator architecture of this Mac) and puts
+    /// the project's own values back afterwards. Without it the project's Target SDK
+    /// decides; the result file states the SDK either way.
     ///
     /// No -quit: the builder owns EditorApplication.Exit and its code carries
     /// the verdict. The result file names what was built, how big it is, how
@@ -38,9 +44,13 @@ namespace Strada.Core.Editor.Headless
         /// <summary>The define that compiles the play-through runner (Strada.Core.Play) into a build.</summary>
         public const string PlaythroughDefine = "STRADA_PLAYTHROUGH";
 
+        internal const string IosSdkDevice = "device";
+        internal const string IosSdkSimulator = "simulator";
+
         internal static readonly List<string> Errors = new List<string>();
         private static int _warnings;
         private static bool _playthrough;
+        private static string _iosSdk = string.Empty;
 
         /// <summary>Clears the state one Build leaves behind, so a test can run several.</summary>
         internal static void ResetState()
@@ -48,6 +58,7 @@ namespace Strada.Core.Editor.Headless
             Errors.Clear();
             _warnings = 0;
             _playthrough = false;
+            _iosSdk = string.Empty;
         }
 
         public static void Build()
@@ -60,6 +71,7 @@ namespace Strada.Core.Editor.Headless
             // in only when the build asks for it, through the STRADA_PLAYTHROUGH define.
             var playthroughArg = ReadArg("-stradaPlaythrough");
             bool playthrough = playthroughArg == "1" || string.Equals(playthroughArg, "true", StringComparison.OrdinalIgnoreCase);
+            string iosSdk = ReadArg("-stradaIosSdk");
             var started = DateTime.UtcNow;
             int code;
             string outputPath = null;
@@ -68,7 +80,7 @@ namespace Strada.Core.Editor.Headless
             string resolvedTarget = target ?? string.Empty;
             try
             {
-                code = Run(target, output, playthrough, out outputPath, out sizeBytes, scenes, out resolvedTarget);
+                code = Run(target, output, playthrough, iosSdk, out outputPath, out sizeBytes, scenes, out resolvedTarget);
             }
             catch (Exception e)
             {
@@ -80,8 +92,12 @@ namespace Strada.Core.Editor.Headless
         }
 
         internal static int Run(string targetName, string output, bool playthrough, out string outputPath, out long sizeBytes, List<string> scenes, out string resolvedTarget)
+            => Run(targetName, output, playthrough, null, out outputPath, out sizeBytes, scenes, out resolvedTarget);
+
+        internal static int Run(string targetName, string output, bool playthrough, string iosSdk, out string outputPath, out long sizeBytes, List<string> scenes, out string resolvedTarget)
         {
             _playthrough = playthrough;
+            _iosSdk = string.Empty;
             outputPath = null;
             sizeBytes = 0;
             resolvedTarget = targetName ?? string.Empty;
@@ -92,6 +108,22 @@ namespace Strada.Core.Editor.Headless
                 Errors.Add($"unknown target '{targetName}' (android, ios, webgl, windows, macos, linux; empty = the project's active target)");
                 return ExitArgError;
             }
+            var requestedSdk = iosSdk?.Trim().ToLowerInvariant();
+            if (requestedSdk != null)
+            {
+                if (requestedSdk != IosSdkDevice && requestedSdk != IosSdkSimulator)
+                {
+                    Errors.Add($"unknown -stradaIosSdk '{iosSdk}' (device, simulator)");
+                    return ExitArgError;
+                }
+                if (target != BuildTarget.iOS)
+                {
+                    Errors.Add($"-stradaIosSdk is valid for the ios target only; this build is for {resolvedTarget}");
+                    return ExitArgError;
+                }
+            }
+            if (target == BuildTarget.iOS)
+                _iosSdk = requestedSdk ?? (PlayerSettings.iOS.sdkVersion == iOSSdkVersion.SimulatorSDK ? IosSdkSimulator : IosSdkDevice);
             if (!BuildPipeline.IsBuildTargetSupported(group, target))
             {
                 Errors.Add($"build target {target} is not supported by this Editor install — the {target} build support module is missing");
@@ -120,7 +152,9 @@ namespace Strada.Core.Editor.Headless
                 options = BuildOptions.None,
                 extraScriptingDefines = playthrough ? new[] { PlaythroughDefine } : null,
             };
-            BuildReport report = BuildPipeline.BuildPlayer(options);
+            BuildReport report;
+            using (requestedSdk == null ? null : new IosSdkOverride(requestedSdk))
+                report = BuildPipeline.BuildPlayer(options);
             var summary = report.summary;
             outputPath = summary.outputPath;
             sizeBytes = (long)summary.totalSize;
@@ -206,6 +240,38 @@ namespace Strada.Core.Editor.Headless
             return false;
         }
 
+        /// <summary>The simulator architecture that runs on the Mac this editor is on.</summary>
+        internal static AppleMobileArchitectureSimulator SimulatorArchitectureFor(string processorType, RuntimePlatform editor)
+        {
+            // Apple silicon names itself "Apple ..." under Rosetta too.
+            if (processorType != null && processorType.Contains("Apple")) return AppleMobileArchitectureSimulator.ARM64;
+            // Not a Mac: the Mac that will compile the export is unknown.
+            return editor == RuntimePlatform.OSXEditor ? AppleMobileArchitectureSimulator.X86_64 : AppleMobileArchitectureSimulator.Universal;
+        }
+
+        /// <summary>The iOS SDK of one build; Dispose puts the project's own values back.</summary>
+        internal sealed class IosSdkOverride : IDisposable
+        {
+            private readonly iOSSdkVersion _sdk = PlayerSettings.iOS.sdkVersion;
+            private readonly AppleMobileArchitectureSimulator _architecture = PlayerSettings.iOS.simulatorSdkArchitecture;
+
+            public IosSdkOverride(string sdk)
+            {
+                bool simulator = sdk == IosSdkSimulator;
+                PlayerSettings.iOS.sdkVersion = simulator ? iOSSdkVersion.SimulatorSDK : iOSSdkVersion.DeviceSDK;
+                if (simulator)
+                    PlayerSettings.iOS.simulatorSdkArchitecture = SimulatorArchitectureFor(SystemInfo.processorType, Application.platform);
+            }
+
+            public void Dispose()
+            {
+                PlayerSettings.iOS.sdkVersion = _sdk;
+                PlayerSettings.iOS.simulatorSdkArchitecture = _architecture;
+                // The build may have written the overridden values to disk.
+                AssetDatabase.SaveAssets();
+            }
+        }
+
         internal static void WriteResult(string path, int code, string target, string outputPath, long sizeBytes, long durationMs, List<string> scenes)
         {
             if (string.IsNullOrEmpty(path)) return;
@@ -214,6 +280,7 @@ namespace Strada.Core.Editor.Headless
             sb.Append(",\"exitCode\":").Append(code);
             sb.Append(",\"playthrough\":").Append(_playthrough ? "true" : "false");
             sb.Append(",\"target\":").Append(Quote(target));
+            sb.Append(",\"iosSdk\":").Append(Quote(_iosSdk));
             sb.Append(",\"outputPath\":").Append(Quote(outputPath ?? string.Empty));
             sb.Append(",\"sizeBytes\":").Append(sizeBytes);
             sb.Append(",\"durationMs\":").Append(durationMs);
