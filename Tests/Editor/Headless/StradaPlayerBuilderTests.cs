@@ -31,6 +31,7 @@ namespace Strada.Core.Editor.Tests.Headless
         [TearDown]
         public void TearDown()
         {
+            File.Delete(StradaPlayerBuilder.IosSdkJournalPath);
             EditorBuildSettings.scenes = _scenes;
             PlayerSettings.iOS.sdkVersion = _sdk;
             PlayerSettings.iOS.simulatorSdkArchitecture = _architecture;
@@ -153,6 +154,60 @@ namespace Strada.Core.Editor.Tests.Headless
             });
 
             Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.SimulatorSDK));
+        }
+
+        // An editor killed mid-build never runs Dispose: an override nobody disposes is that state.
+        [TestCase("ios", null)]
+        [TestCase("ios", "simulator")]
+        [TestCase("android", null)]
+        public void TheNextBuild_AfterAKilledEditor_StartsFromTheProjectsOwnValues(string target, string argument)
+        {
+            EditorBuildSettings.scenes = new EditorBuildSettingsScene[0];
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
+            PlayerSettings.iOS.simulatorSdkArchitecture = AppleMobileArchitectureSimulator.Universal;
+            _ = new StradaPlayerBuilder.IosSdkOverride("simulator");
+
+            var code = StradaPlayerBuilder.Run(target, null, false, argument, out _, out _, new List<string>(), out _);
+
+            Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.DeviceSDK));
+            Assert.That(PlayerSettings.iOS.simulatorSdkArchitecture, Is.EqualTo(AppleMobileArchitectureSimulator.Universal));
+            if (target == "ios")
+                Assert.That(ResultJson(code, target), Does.Contain("\"iosSdk\":\"" + (argument ?? "device") + "\""));
+        }
+
+        // The values may already be back (unity_build_player repairs the file itself), or
+        // someone may have set others since. Neither is the journal's to undo, then or later.
+        [Test]
+        public void TheRecovery_TouchesOnlyWhatTheBuildStillOverrides_AndRunsOnce()
+        {
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
+            PlayerSettings.iOS.simulatorSdkArchitecture = AppleMobileArchitectureSimulator.Universal;
+            _ = new StradaPlayerBuilder.IosSdkOverride("simulator");
+            var setSince = PlayerSettings.iOS.simulatorSdkArchitecture == AppleMobileArchitectureSimulator.ARM64
+                ? AppleMobileArchitectureSimulator.X86_64 : AppleMobileArchitectureSimulator.ARM64;
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.DeviceSDK;
+            PlayerSettings.iOS.simulatorSdkArchitecture = setSince;
+
+            StradaPlayerBuilder.RestoreInterruptedIosSdk();
+
+            Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.DeviceSDK));
+            Assert.That(PlayerSettings.iOS.simulatorSdkArchitecture, Is.EqualTo(setSince));
+            Assert.That(File.Exists(StradaPlayerBuilder.IosSdkJournalPath), Is.False);
+        }
+
+        [Test]
+        public void AFinishedBuild_LeavesNoJournal_AndACutShortOneChangesNothing()
+        {
+            using (new StradaPlayerBuilder.IosSdkOverride("simulator"))
+                Assert.That(File.Exists(StradaPlayerBuilder.IosSdkJournalPath), Is.True);
+            Assert.That(File.Exists(StradaPlayerBuilder.IosSdkJournalPath), Is.False);
+
+            PlayerSettings.iOS.sdkVersion = iOSSdkVersion.SimulatorSDK;
+            File.WriteAllText(StradaPlayerBuilder.IosSdkJournalPath, "988 ");
+            StradaPlayerBuilder.RestoreInterruptedIosSdk();
+
+            Assert.That(PlayerSettings.iOS.sdkVersion, Is.EqualTo(iOSSdkVersion.SimulatorSDK));
+            Assert.That(File.Exists(StradaPlayerBuilder.IosSdkJournalPath), Is.False);
         }
 
         [TestCase("Apple M1 Pro", RuntimePlatform.OSXEditor, AppleMobileArchitectureSimulator.ARM64)]

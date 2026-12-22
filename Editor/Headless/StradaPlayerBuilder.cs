@@ -29,6 +29,12 @@ namespace Strada.Core.Editor.Headless
     /// the project's own values back afterwards. Without it the project's Target SDK
     /// decides; the result file states the SDK either way.
     ///
+    /// The limit: an editor that is killed or crashes mid-build runs no more code, and
+    /// Unity may already have written the overridden values to ProjectSettings.asset.
+    /// They stay there until this project next loads in an editor (or runs a build
+    /// here), which puts them back from a journal in Library/. Deleting Library/
+    /// before that loses the journal.
+    ///
     /// No -quit: the builder owns EditorApplication.Exit and its code carries
     /// the verdict. The result file names what was built, how big it is, how
     /// long it took, and every error the build report holds.
@@ -96,6 +102,8 @@ namespace Strada.Core.Editor.Headless
 
         internal static int Run(string targetName, string output, bool playthrough, string iosSdk, out string outputPath, out long sizeBytes, List<string> scenes, out string resolvedTarget)
         {
+            // First: everything below reads the project's settings as its own.
+            RestoreInterruptedIosSdk();
             _playthrough = playthrough;
             _iosSdk = string.Empty;
             outputPath = null;
@@ -249,6 +257,40 @@ namespace Strada.Core.Editor.Headless
             return editor == RuntimePlatform.OSXEditor ? AppleMobileArchitectureSimulator.X86_64 : AppleMobileArchitectureSimulator.Universal;
         }
 
+        /// <summary>Exists only while a build overrides the iOS SDK, or after an editor died doing it.</summary>
+        internal static string IosSdkJournalPath =>
+            Path.Combine(Application.dataPath, "..", "Library", "StradaIosSdkOverride.txt");
+
+        /// <summary>
+        /// Puts back what an editor that died mid-build left overridden. Only a value that
+        /// still is the overridden one is touched: any other was set since then.
+        /// </summary>
+        internal static void RestoreInterruptedIosSdk()
+        {
+            var path = IosSdkJournalPath;
+            if (!File.Exists(path)) return;
+            // The project's sdk and architecture, then the ones the build set.
+            var fields = File.ReadAllText(path).Split(' ');
+            var v = new int[4];
+            // An unreadable journal was cut short while being written, before anything changed.
+            if (fields.Length == v.Length && fields.Select((f, i) => int.TryParse(f, out v[i])).All(ok => ok))
+            {
+                if ((int)PlayerSettings.iOS.sdkVersion == v[2]) PlayerSettings.iOS.sdkVersion = (iOSSdkVersion)v[0];
+                if ((int)PlayerSettings.iOS.simulatorSdkArchitecture == v[3])
+                    PlayerSettings.iOS.simulatorSdkArchitecture = (AppleMobileArchitectureSimulator)v[1];
+                AssetDatabase.SaveAssets();
+                Debug.LogWarning("[Strada] A build that overrode the iOS SDK did not finish; the project's own values are back.");
+            }
+            File.Delete(path);
+        }
+
+        [InitializeOnLoadMethod]
+        private static void RestoreOnEditorLoad()
+        {
+            // An asset import worker loads this assembly too, possibly while a build runs.
+            if (!AssetDatabase.IsAssetImportWorkerProcess()) RestoreInterruptedIosSdk();
+        }
+
         /// <summary>The iOS SDK of one build; Dispose puts the project's own values back.</summary>
         internal sealed class IosSdkOverride : IDisposable
         {
@@ -258,9 +300,15 @@ namespace Strada.Core.Editor.Headless
             public IosSdkOverride(string sdk)
             {
                 bool simulator = sdk == IosSdkSimulator;
-                PlayerSettings.iOS.sdkVersion = simulator ? iOSSdkVersion.SimulatorSDK : iOSSdkVersion.DeviceSDK;
-                if (simulator)
-                    PlayerSettings.iOS.simulatorSdkArchitecture = SimulatorArchitectureFor(SystemInfo.processorType, Application.platform);
+                var target = simulator ? iOSSdkVersion.SimulatorSDK : iOSSdkVersion.DeviceSDK;
+                var architecture = simulator
+                    ? SimulatorArchitectureFor(SystemInfo.processorType, Application.platform)
+                    : _architecture;
+                // Before the settings change: a killed editor never reaches Dispose.
+                File.WriteAllText(IosSdkJournalPath,
+                    $"{(int)_sdk} {(int)_architecture} {(int)target} {(int)architecture}");
+                PlayerSettings.iOS.sdkVersion = target;
+                PlayerSettings.iOS.simulatorSdkArchitecture = architecture;
             }
 
             public void Dispose()
@@ -269,6 +317,7 @@ namespace Strada.Core.Editor.Headless
                 PlayerSettings.iOS.simulatorSdkArchitecture = _architecture;
                 // The build may have written the overridden values to disk.
                 AssetDatabase.SaveAssets();
+                File.Delete(IosSdkJournalPath);
             }
         }
 

@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   export, with this Mac's simulator architecture for `simulator`, and puts the project's own
   values back. The result file states the export's SDK in `iosSdk`, with or without the
   argument.
+- An editor killed or crashed during such a build cannot put them back at that moment: the
+  project keeps the overridden values until it next loads in an editor (or runs a
+  `StradaPlayerBuilder` build), which restores them from a journal in `Library/`. Deleting
+  `Library/` before that loses the journal.
 
 ### Correction plan, September 2026 (audit findings BLD/PLAY/DI/ECS/RT/ED/EDX/SG/CFG/DOC, H-01..H-07)
 
